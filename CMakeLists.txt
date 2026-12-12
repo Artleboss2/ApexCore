@@ -99,6 +99,23 @@ target_compile_options(ApexCore PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
+# ---------------------------------------------------------------------------
+# Example games: one executable each, all built only on the public API
+# ---------------------------------------------------------------------------
+set(APEX_GAMES
+  Platformer   # 2D side-scrolling platformer, orthographic camera
+  AimTrainer   # first-person aim trainer, captured cursor
+  Drive        # 3D driving simulator, kinematic bicycle physics
+)
+
+foreach(game ${APEX_GAMES})
+  add_executable(Apex${game} src/games/${game}.cpp)
+  target_link_libraries(Apex${game} PRIVATE apexcore)
+  target_compile_options(Apex${game} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+  )
+endforeach()
+
 # Vendored generated/third-party translation units: silence their warnings,
 # the warnings of our own code stay enabled.
 set_source_files_properties(
