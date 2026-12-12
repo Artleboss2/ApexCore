@@ -1,19 +1,16 @@
-// ApexCore entry point.
-//
-// The executable is a thin shell: build a Config, create the Engine, hand it a
-// Game. All the engine code lives in the apexcore library, so a game project of
-// its own only needs these lines.
+// ApexCore demo: a ring of textured shapes on a lit ground plane.
+// This is the smallest possible game: create an Engine, run a Game.
 
-#include "apex/ApexCore.h"
 #include "demo/DemoGame.h"
 
 int main()
 {
     apex::Config config;
     config.title = "ApexCore | Demo";
-    config.width = 1280;
-    config.height = 720;
-    config.entityCapacity = 1024;
+    config.width = 960;
+    config.height = 540;
+    config.renderWidth = 640;
+    config.renderHeight = 360;
 
     apex::Engine engine;
     if (!engine.init(config)) {
@@ -22,7 +19,6 @@ int main()
 
     apex::demo::DemoGame game;
     const bool ran = engine.run(game);
-
     engine.shutdown();
     return ran ? 0 : 1;
 }
