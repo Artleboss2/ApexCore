@@ -32,7 +32,9 @@ struct Mesh {
 [[nodiscard]] bool uploadMesh(Mesh &mesh, const MeshVertex *vertices, u32 vertexCount,
                               const u32 *indices, u32 indexCount) noexcept;
 
-// Adds a per-instance vertex stream (binding 1, divisor 1) to an existing mesh.
-[[nodiscard]] bool bindInstanceBuffer(Mesh &mesh, u32 buffer) noexcept;
+// Adds a per-instance vertex stream to an existing mesh.
+//   divisor 1: one record per drawn instance (instanced boxes)
+//   divisor 0: the same record for every vertex (static props such as the ground)
+[[nodiscard]] bool bindInstanceBuffer(Mesh &mesh, u32 buffer, u32 divisor = 1) noexcept;
 
 } // namespace apex::renderer
