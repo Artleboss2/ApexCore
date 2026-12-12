@@ -1,0 +1,80 @@
+#pragma once
+
+// Platform window interface.
+//
+// The renderer never talks to an OS API: it writes pixels into a buffer that
+// this window blits. Each platform module (win32, x11, cocoa...) implements the
+// same handful of methods, so the engine code above is OS-agnostic.
+
+#include "core/math.h"
+#include "core/types.h"
+
+namespace apex::platform {
+
+class Window {
+public:
+    Window() = default;
+    ~Window();
+
+    Window(const Window &) = delete;
+    Window &operator=(const Window &) = delete;
+
+    [[nodiscard]] bool create(const char *title, u32 width, u32 height) noexcept;
+    void destroy() noexcept;
+
+    // Processes the OS message queue. Returns false when the window must close.
+    [[nodiscard]] bool pump() noexcept;
+
+    // Asks the loop to stop (the game called Engine::quit).
+    void requestClose() noexcept;
+
+    void setTitle(const char *title) noexcept;
+    [[nodiscard]] u32 width() const noexcept { return width_; }
+    [[nodiscard]] u32 height() const noexcept { return height_; }
+
+    // Virtual key code (the public apex::Key values are Win32 VK codes).
+    [[nodiscard]] bool keyDown(int virtualKey) const noexcept;
+
+    void captureMouse(bool captured) noexcept;
+    [[nodiscard]] f32 mouseDeltaX() const noexcept { return mouseDeltaX_; }
+    [[nodiscard]] f32 mouseDeltaY() const noexcept { return mouseDeltaY_; }
+    [[nodiscard]] bool mouseDown(int button) const noexcept;
+    [[nodiscard]] bool mouseClicked(int button) const noexcept;
+
+    // Returns a zero-copy pointer to the system blit buffer, sized to the asked
+    // resolution. The CPU rasterizer writes its pixels there directly.
+    [[nodiscard]] u32 *backBuffer(u32 width, u32 height) noexcept;
+
+    // Sends the back buffer to the screen, scaled to the client area.
+    void present() noexcept;
+
+    // OS callback entry points. The platform message procedure calls these;
+    // the engine never does.
+    void onResize(u32 width, u32 height) noexcept;
+    void onKey(int virtualKey, bool down) noexcept;
+    void onMouseButton(int button, bool down) noexcept;
+
+private:
+    void *handle_ = nullptr;      // HWND
+    void *deviceContext_ = nullptr; // HDC
+    void *bitmap_ = nullptr;      // HBITMAP
+    u32 *bits_ = nullptr;         // DIB pixels
+
+    u32 width_ = 0;
+    u32 height_ = 0;
+    u32 bufferWidth_ = 0;
+    u32 bufferHeight_ = 0;
+
+    bool keys_[256]{};
+    bool mouseDown_[3]{};
+    bool mousePressed_[3]{};
+    bool captured_ = false;
+    f32 mouseDeltaX_ = 0.0f;
+    f32 mouseDeltaY_ = 0.0f;
+    i32 lastCursorX_ = 0;
+    i32 lastCursorY_ = 0;
+    bool hasLastCursor_ = false;
+    bool closeRequested_ = false;
+};
+
+} // namespace apex::platform
