@@ -1,12 +1,13 @@
 #version 450 core
 
 // One fragment stage, two modes:
-//   uMode == 0 : instanced cube with a single directional light
+//   uMode == 0 : instanced boxes with a single directional light
 //   uMode == 1 : procedural ground grid (no texture, no extra geometry)
 
 in vec3 vWorldPosition;
 in vec3 vNormal;
 in vec3 vLocalPosition;
+in vec3 vColor;
 
 uniform int uMode;
 uniform vec3 uLightDirection;   // direction the light travels towards
@@ -29,9 +30,9 @@ vec3 shadeLit(vec3 albedo)
 void main()
 {
     if (uMode == 0) {
-        // Cheap two-tone material: the gradient follows local Y, no texture.
-        const vec3 base = mix(vec3(0.16, 0.42, 0.86), vec3(0.92, 0.45, 0.16),
-                              clamp(vLocalPosition.y + 0.5, 0.0, 1.0));
+        // The entity colour gives the material; local Y adds a soft shade so
+        // the boxes keep their volume without any texture.
+        const vec3 base = vColor * (0.72 + 0.42 * clamp(vLocalPosition.y + 0.5, 0.0, 1.0));
         oColor = vec4(shadeLit(base), 1.0);
         return;
     }
