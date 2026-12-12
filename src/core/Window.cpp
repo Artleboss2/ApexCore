@@ -45,7 +45,7 @@ bool Window::create(u32 width, u32 height, const char *title) noexcept
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     // No MSAA: a 4x depth+colour multisample buffer at 1280x720 costs several
-    // MB of VRAM for no information the grid and cubes need.
+    // MB of VRAM for no information the boxes and the grid need.
     glfwWindowHint(GLFW_SAMPLES, 0);
     glfwWindowHint(GLFW_DEPTH_BITS, 24);
     glfwWindowHint(GLFW_STENCIL_BITS, 0);
@@ -82,6 +82,8 @@ bool Window::create(u32 width, u32 height, const char *title) noexcept
     glfwGetFramebufferSize(handle_, &fbWidth, &fbHeight);
     width_ = static_cast<u32>(fbWidth > 0 ? fbWidth : 1);
     height_ = static_cast<u32>(fbHeight > 0 ? fbHeight : 1);
+
+    glfwGetCursorPos(handle_, &mouseX_, &mouseY_);
     return true;
 }
 
@@ -112,6 +114,25 @@ void Window::requestClose() noexcept
 void Window::pollEvents() noexcept
 {
     glfwPollEvents();
+    if (handle_ == nullptr) {
+        return;
+    }
+
+    // Mouse delta since the last poll, in pixels. Read once per frame: the
+    // window system state is queried here, never in the simulation loop.
+    f64 x = 0.0;
+    f64 y = 0.0;
+    glfwGetCursorPos(handle_, &x, &y);
+    mouseDeltaX_ = static_cast<f32>(x - mouseX_);
+    mouseDeltaY_ = static_cast<f32>(y - mouseY_);
+    mouseX_ = x;
+    mouseY_ = y;
+
+    for (int i = 0; i < 3; ++i) {
+        const bool down = glfwGetMouseButton(handle_, i) == GLFW_PRESS;
+        mousePressed_[i] = down && !mouseDown_[i];
+        mouseDown_[i] = down;
+    }
 }
 
 void Window::swapBuffers() noexcept
@@ -131,6 +152,29 @@ void Window::setTitle(const char *title) noexcept
 bool Window::isKeyPressed(int key) const noexcept
 {
     return handle_ != nullptr && glfwGetKey(handle_, key) == GLFW_PRESS;
+}
+
+void Window::setCursorCaptured(bool captured) noexcept
+{
+    if (handle_ == nullptr) {
+        return;
+    }
+    glfwSetInputMode(handle_, GLFW_CURSOR, captured ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    // Re-read the position so the capture itself does not produce one huge
+    // mouse delta on the next frame.
+    glfwGetCursorPos(handle_, &mouseX_, &mouseY_);
+    mouseDeltaX_ = 0.0f;
+    mouseDeltaY_ = 0.0f;
+}
+
+bool Window::isMouseButtonDown(int button) const noexcept
+{
+    return button >= 0 && button < 3 && mouseDown_[button];
+}
+
+bool Window::wasMouseButtonPressed(int button) const noexcept
+{
+    return button >= 0 && button < 3 && mousePressed_[button];
 }
 
 void Window::onFramebufferResize(GLFWwindow *window, int width, int height) noexcept
