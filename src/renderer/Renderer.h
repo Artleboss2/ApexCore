@@ -1,70 +1,76 @@
 #pragma once
 
-#include "core/Types.h"
-#include "core/World.h"
-#include "math/Camera.h"
-#include "memory/StaticPool.h"
-#include "renderer/InstanceData.h"
-#include "renderer/Mesh.h"
-#include "renderer/ShaderProgram.h"
+// Shared rendering front-end: turns the scene into a flat command buffer.
+//
+// This file knows nothing about the OS, the window, or how pixels reach the
+// screen. The same command buffer feeds the CPU rasterizer or a native GPU
+// backend, with identical vertex layouts and matrices.
 
-namespace apex::memory {
-class ArenaAllocator;
+#include "core/camera.h"
+#include "core/math.h"
+#include "core/types.h"
+#include "renderer/mesh.h"
+
+namespace apex {
+class World;
 }
 
 namespace apex::renderer {
 
-// Instanced 3D renderer: one shader program, two meshes (a procedural grid quad
-// and a unit box), one instance stream.
+enum class CommandType : u32 {
+    Clear = 0,
+    SetPipeline = 1,
+    DrawIndexed = 2,
+    Present = 3,
+};
+
+// One draw call. 160 bytes, fixed layout, trivially copyable: the GPU backend
+// and the CPU rasterizer read the exact same struct.
+struct RenderCommand {
+    u32 type = 0;
+    u32 mesh = 0;
+    u32 texture = 0;
+    u32 color = 0;      // 0x00RRGGBB
+    u32 indexCount = 0;
+    u32 firstIndex = 0;
+    u32 firstVertex = 0;
+    u32 instanceCount = 1;
+    // Texture repeat count for this draw: a 60 m road tile must not stretch one
+    // 64 px image across 60 m, it has to tile.
+    f32 uvScaleX = 1.0f;
+    f32 uvScaleY = 1.0f;
+    f32 mvp[16]{};      // view-projection * model
+    f32 model[16]{};    // model matrix, for lighting
+};
+
 class Renderer {
 public:
-    static constexpr u32 kMaxInstances = core::World::kMaxEntities;
-
     Renderer() = default;
-    ~Renderer();
 
-    Renderer(const Renderer &) = delete;
-    Renderer &operator=(const Renderer &) = delete;
+    [[nodiscard]] bool init(memory::ArenaAllocator &arena, u32 maxCommands) noexcept;
 
-    // The arena is used only to hold the shader sources while they are compiled
-    // and is reset before returning. Must be called before World::init().
-    [[nodiscard]] bool init(memory::ArenaAllocator &arena) noexcept;
-    void shutdown() noexcept;
+    // Resets the buffer and pushes the clear colour.
+    void begin(Vec3 clearColor) noexcept;
 
-    // The camera belongs to the game side (Engine::camera), so the renderer
-    // stays stateless apart from its GPU handles.
-    void drawWorld(const core::World &world, f32 alpha, const math::Camera &camera,
-                   u32 framebufferWidth, u32 framebufferHeight) noexcept;
+    // Appends one instanced draw for an entity. The command is skipped when the
+    // entity falls outside the view volume.
+    void draw(const Geometry &geometry, MeshId mesh, TextureId texture, u32 color,
+              const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale) noexcept;
 
-    // 2D games hide the ground grid; 3D games keep it.
-    void setGridVisible(bool visible) noexcept { gridVisible_ = visible; }
-    void setClearColor(f32 r, f32 g, f32 b) noexcept;
+    // Closes the frame: pushes the present command.
+    void end() noexcept;
+
+    [[nodiscard]] const RenderCommand *commands() const noexcept { return commands_; }
+    [[nodiscard]] u32 commandCount() const noexcept { return count_; }
+    [[nodiscard]] u32 clearColor() const noexcept { return clearColor_; }
+    [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
 
 private:
-    ShaderProgram program_;
-    memory::StaticPool<Mesh, 2> meshPool_;
-    Mesh *box_ = nullptr;
-    Mesh *ground_ = nullptr;
-
-    u32 instanceBuffer_ = 0;
-    u32 groundInstanceBuffer_ = 0;
-
-    // Instance staging area: 128 KiB, reserved at start-up. The render loop
-    // writes into this array and uploads it; no per-frame allocation.
-    InstanceData staging_[kMaxInstances];
-
-    i32 uViewProjection_ = -1;
-    i32 uLightDirection_ = -1;
-    i32 uCameraPosition_ = -1;
-    i32 uMode_ = -1;
-
-    f32 clearR_ = 0.020f;
-    f32 clearG_ = 0.026f;
-    f32 clearB_ = 0.035f;
-    bool gridVisible_ = true;
-
-    u32 viewportWidth_ = 0;
-    u32 viewportHeight_ = 0;
+    RenderCommand *commands_ = nullptr;
+    u32 maxCommands_ = 0;
+    u32 count_ = 0;
+    u32 clearColor_ = 0;
+    bool overflowed_ = false;
 };
 
 } // namespace apex::renderer

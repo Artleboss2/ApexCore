@@ -1,291 +1,109 @@
-#include "renderer/Renderer.h"
+#include "renderer/renderer.h"
 
-#include <cstdio>
+#include <cmath>
 
-#include <glm/gtc/type_ptr.hpp>
-
-#include "memory/ArenaAllocator.h"
-#include "renderer/GL.h"
-
-#ifndef APEX_SHADER_DIR
-#define APEX_SHADER_DIR "shaders"
-#endif
+#include "core/arena.h"
+#include "core/world.h"
 
 namespace apex::renderer {
 
-namespace {
-
-// 24 vertices / 36 indices: every face keeps its own normal, so a single
-// forward-lit pass needs no normal-map tangent frame.
-constexpr MeshVertex kBoxVertices[24] = {
-    // +X
-    {0.5f, -0.5f, -0.5f, 1.0f, 0.0f, 0.0f},
-    {0.5f, 0.5f, -0.5f, 1.0f, 0.0f, 0.0f},
-    {0.5f, 0.5f, 0.5f, 1.0f, 0.0f, 0.0f},
-    {0.5f, -0.5f, 0.5f, 1.0f, 0.0f, 0.0f},
-    // -X
-    {-0.5f, -0.5f, 0.5f, -1.0f, 0.0f, 0.0f},
-    {-0.5f, 0.5f, 0.5f, -1.0f, 0.0f, 0.0f},
-    {-0.5f, 0.5f, -0.5f, -1.0f, 0.0f, 0.0f},
-    {-0.5f, -0.5f, -0.5f, -1.0f, 0.0f, 0.0f},
-    // +Y
-    {-0.5f, 0.5f, -0.5f, 0.0f, 1.0f, 0.0f},
-    {-0.5f, 0.5f, 0.5f, 0.0f, 1.0f, 0.0f},
-    {0.5f, 0.5f, 0.5f, 0.0f, 1.0f, 0.0f},
-    {0.5f, 0.5f, -0.5f, 0.0f, 1.0f, 0.0f},
-    // -Y
-    {-0.5f, -0.5f, 0.5f, 0.0f, -1.0f, 0.0f},
-    {-0.5f, -0.5f, -0.5f, 0.0f, -1.0f, 0.0f},
-    {0.5f, -0.5f, -0.5f, 0.0f, -1.0f, 0.0f},
-    {0.5f, -0.5f, 0.5f, 0.0f, -1.0f, 0.0f},
-    // +Z
-    {-0.5f, -0.5f, 0.5f, 0.0f, 0.0f, 1.0f},
-    {0.5f, -0.5f, 0.5f, 0.0f, 0.0f, 1.0f},
-    {0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 1.0f},
-    {-0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 1.0f},
-    // -Z
-    {0.5f, -0.5f, -0.5f, 0.0f, 0.0f, -1.0f},
-    {-0.5f, -0.5f, -0.5f, 0.0f, 0.0f, -1.0f},
-    {-0.5f, 0.5f, -0.5f, 0.0f, 0.0f, -1.0f},
-    {0.5f, 0.5f, -0.5f, 0.0f, 0.0f, -1.0f},
-};
-
-constexpr u32 kBoxIndices[36] = {
-    0,  1,  2,  0,  2,  3,  4,  5,  6,  4,  6,  7,  8,  9,  10, 8,  10, 11,
-    12, 13, 14, 12, 14, 15, 16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23,
-};
-
-// The ground is a single quad: 4 vertices, 6 indices, 96 bytes on the CPU. The
-// grid lines come from the fragment shader, so no texture and no dense line
-// geometry is needed.
-constexpr f32 kGroundExtent = 60.0f;
-constexpr MeshVertex kGroundVertices[4] = {
-    {-kGroundExtent, 0.0f, -kGroundExtent, 0.0f, 1.0f, 0.0f},
-    {kGroundExtent, 0.0f, -kGroundExtent, 0.0f, 1.0f, 0.0f},
-    {kGroundExtent, 0.0f, kGroundExtent, 0.0f, 1.0f, 0.0f},
-    {-kGroundExtent, 0.0f, kGroundExtent, 0.0f, 1.0f, 0.0f},
-};
-constexpr u32 kGroundIndices[6] = {0, 1, 2, 0, 2, 3};
-
-constexpr const char *kVertexShaderPaths[] = {
-    "shaders/basic.vert",
-    "../shaders/basic.vert",
-    APEX_SHADER_DIR "/basic.vert",
-};
-
-constexpr const char *kFragmentShaderPaths[] = {
-    "shaders/basic.frag",
-    "../shaders/basic.frag",
-    APEX_SHADER_DIR "/basic.frag",
-};
-
-// Reads a text file straight into the arena. The returned buffer is valid until
-// the arena is reset, which happens right after the shader is compiled.
-char *readTextFile(memory::ArenaAllocator &arena, const char *path, usize &outSize) noexcept
+bool Renderer::init(memory::ArenaAllocator &arena, u32 maxCommands) noexcept
 {
-    std::FILE *file = std::fopen(path, "rb");
-    if (file == nullptr) {
-        return nullptr;
-    }
-
-    std::fseek(file, 0, SEEK_END);
-    const long size = std::ftell(file);
-    std::fseek(file, 0, SEEK_SET);
-    if (size <= 0) {
-        std::fclose(file);
-        return nullptr;
-    }
-
-    // size + 1 for the terminating zero, so the source can be passed directly
-    // to glShaderSource and printed in an error message.
-    char *buffer = arena.allocateArray<char>(static_cast<usize>(size) + 1u);
-    if (buffer == nullptr) {
-        std::fclose(file);
-        return nullptr;
-    }
-
-    const usize read = std::fread(buffer, 1, static_cast<usize>(size), file);
-    std::fclose(file);
-    if (read != static_cast<usize>(size)) {
-        return nullptr;
-    }
-
-    buffer[size] = '\0';
-    outSize = static_cast<usize>(size);
-    return buffer;
-}
-
-template <usize N>
-char *readFirstAvailable(memory::ArenaAllocator &arena, const char *const (&paths)[N],
-                         usize &outSize) noexcept
-{
-    for (usize i = 0; i < N; ++i) {
-        char *source = readTextFile(arena, paths[i], outSize);
-        if (source != nullptr) {
-            return source;
-        }
-    }
-    return nullptr;
-}
-
-} // namespace
-
-Renderer::~Renderer()
-{
-    shutdown();
-}
-
-bool Renderer::init(memory::ArenaAllocator &arena) noexcept
-{
-    // ---- Shaders: read into the arena, compiled, then the arena is reset so the
-    // ---- sources never stay in system RAM.
-    usize vertexSize = 0;
-    usize fragmentSize = 0;
-    char *vertexSource = readFirstAvailable(arena, kVertexShaderPaths, vertexSize);
-    char *fragmentSource = readFirstAvailable(arena, kFragmentShaderPaths, fragmentSize);
-
-    if (vertexSource == nullptr || fragmentSource == nullptr) {
-        std::fprintf(stderr, "[ApexCore] shader sources not found (looked in shaders/)\n");
-        arena.reset();
+    commands_ = arena.allocateArray<RenderCommand>(maxCommands);
+    if (commands_ == nullptr) {
         return false;
     }
-
-    const bool compiled = program_.compile(vertexSource, fragmentSource);
-    arena.reset(); // RAM cost of the GLSL text: only during start-up
-    if (!compiled) {
-        return false;
-    }
-
-    uViewProjection_ = program_.uniformLocation("uViewProjection");
-    uLightDirection_ = program_.uniformLocation("uLightDirection");
-    uCameraPosition_ = program_.uniformLocation("uCameraPosition");
-    uMode_ = program_.uniformLocation("uMode");
-
-    // ---- Meshes come from a static pool: no heap, stable handles.
-    box_ = meshPool_.create();
-    ground_ = meshPool_.create();
-    if (box_ == nullptr || ground_ == nullptr) {
-        shutdown();
-        return false;
-    }
-
-    if (!uploadMesh(*box_, kBoxVertices, 24, kBoxIndices, 36) ||
-        !uploadMesh(*ground_, kGroundVertices, 4, kGroundIndices, 6)) {
-        shutdown();
-        return false;
-    }
-
-    // ---- Instance stream.
-    // Immutable size, dynamic content. The driver may keep this allocation in
-    // VRAM only; we never create or grow a buffer per frame.
-    glCreateBuffers(1, &instanceBuffer_);
-    glNamedBufferStorage(instanceBuffer_,
-                         static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceData)),
-                         nullptr, GL_DYNAMIC_STORAGE_BIT);
-    if (!bindInstanceBuffer(*box_, instanceBuffer_, 1)) {
-        shutdown();
-        return false;
-    }
-
-    // The ground uses one constant record (identity transform, white): it is
-    // data, not a generic vertex attribute, so no global GL state is involved.
-    const InstanceData identity{0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0xFFFFFFFFu};
-    glCreateBuffers(1, &groundInstanceBuffer_);
-    glNamedBufferStorage(groundInstanceBuffer_, static_cast<GLsizeiptr>(sizeof(InstanceData)),
-                         &identity, 0);
-    if (!bindInstanceBuffer(*ground_, groundInstanceBuffer_, 0)) {
-        shutdown();
-        return false;
-    }
-
-    // ---- Fixed pipeline state, set once. Direct State Access keeps the calls
-    // local instead of relying on the current binding.
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-    glDisable(GL_BLEND);
-    // Culling stays off: the demo geometry has no material that needs it, and
-    // two-sided draws avoid winding mistakes on the ground quad.
-    glDisable(GL_CULL_FACE);
-    glClearColor(clearR_, clearG_, clearB_, 1.0f);
-
+    maxCommands_ = maxCommands;
     return true;
 }
 
-void Renderer::shutdown() noexcept
+void Renderer::begin(Vec3 clearColor) noexcept
 {
-    if (instanceBuffer_ != 0) {
-        glDeleteBuffers(1, &instanceBuffer_);
-        instanceBuffer_ = 0;
-    }
-    if (groundInstanceBuffer_ != 0) {
-        glDeleteBuffers(1, &groundInstanceBuffer_);
-        groundInstanceBuffer_ = 0;
-    }
-    if (box_ != nullptr) {
-        box_->destroy();
-        meshPool_.destroy(box_);
-        box_ = nullptr;
-    }
-    if (ground_ != nullptr) {
-        ground_->destroy();
-        meshPool_.destroy(ground_);
-        ground_ = nullptr;
-    }
-    program_.destroy();
+    count_ = 0;
+    overflowed_ = false;
+    clearColor_ = packColor(clearColor);
+
+    RenderCommand &clear = commands_[count_++];
+    clear = RenderCommand{};
+    clear.type = static_cast<u32>(CommandType::Clear);
+    clear.color = clearColor_;
+
+    RenderCommand &pipeline = commands_[count_++];
+    pipeline = RenderCommand{};
+    pipeline.type = static_cast<u32>(CommandType::SetPipeline);
+    pipeline.mesh = 0; // the only pipeline: lit, textured, opaque
 }
 
-void Renderer::setClearColor(f32 r, f32 g, f32 b) noexcept
+void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u32 color,
+                    const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale) noexcept
 {
-    clearR_ = r;
-    clearG_ = g;
-    clearB_ = b;
+    // Two commands are reserved for the frame markers, one for the present.
+    if (count_ + 2 >= maxCommands_) {
+        overflowed_ = true;
+        return;
+    }
+
+    const u32 meshIndex = static_cast<u32>(mesh);
+    if (meshIndex >= kMeshCount) {
+        return;
+    }
+    const MeshRange &range = geometry.meshes[meshIndex];
+    if (range.indexCount == 0) {
+        return;
+    }
+
+    const Mat4 mvp = viewProjection * model;
+
+    // View culling: the entity centre must land inside the clip volume. Huge
+    // objects (a 400 m ground plane) skip the test: their centre is usually far
+    // outside the view even when they cover the screen.
+    const f32 columnX = std::sqrt(model.m[0] * model.m[0] + model.m[1] * model.m[1] +
+                                  model.m[2] * model.m[2]);
+    const f32 columnY = std::sqrt(model.m[4] * model.m[4] + model.m[5] * model.m[5] +
+                                  model.m[6] * model.m[6]);
+    const f32 columnZ = std::sqrt(model.m[8] * model.m[8] + model.m[9] * model.m[9] +
+                                  model.m[10] * model.m[10]);
+    const f32 maxScale = std::fmax(columnX, std::fmax(columnY, columnZ));
+
+    if (maxScale <= 24.0f) {
+        const Vec4 centre = transform(mvp, Vec4(0.0f, 0.0f, 0.0f, 1.0f));
+        // Margin in clip space, about the object's half extent.
+        const f32 radius = 0.9f * maxScale;
+        if (centre.w <= 0.001f || centre.x < -(centre.w + radius) ||
+            centre.x > (centre.w + radius) || centre.y < -(centre.w + radius) ||
+            centre.y > (centre.w + radius) || centre.z < -(centre.w + radius) ||
+            centre.z > (centre.w + radius)) {
+            return;
+        }
+    }
+
+    RenderCommand &command = commands_[count_++];
+    command = RenderCommand{};
+    command.type = static_cast<u32>(CommandType::DrawIndexed);
+    command.mesh = meshIndex;
+    command.texture = static_cast<u32>(texture);
+    command.color = color;
+    command.indexCount = range.indexCount;
+    command.firstIndex = range.firstIndex;
+    command.firstVertex = range.firstVertex;
+    command.instanceCount = 1;
+    command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
+    command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
+    for (u32 i = 0; i < 16; ++i) {
+        command.mvp[i] = mvp.m[i];
+        command.model[i] = model.m[i];
+    }
 }
 
-void Renderer::drawWorld(const core::World &world, f32 alpha, const math::Camera &camera,
-                         u32 framebufferWidth, u32 framebufferHeight) noexcept
+void Renderer::end() noexcept
 {
-    const u32 width = framebufferWidth > 0 ? framebufferWidth : 1;
-    const u32 height = framebufferHeight > 0 ? framebufferHeight : 1;
-
-    if (width != viewportWidth_ || height != viewportHeight_) {
-        viewportWidth_ = width;
-        viewportHeight_ = height;
-        glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+    if (count_ < maxCommands_) {
+        RenderCommand &present = commands_[count_++];
+        present = RenderCommand{};
+        present.type = static_cast<u32>(CommandType::Present);
+        return;
     }
-
-    glClearColor(clearR_, clearG_, clearB_, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    program_.bind();
-    glUniformMatrix4fv(uViewProjection_, 1, GL_FALSE,
-                       glm::value_ptr(camera.viewProjection()));
-    glUniform3f(uLightDirection_, 0.35f, -0.85f, 0.25f);
-    const glm::vec3 &eye = camera.position();
-    glUniform3f(uCameraPosition_, eye.x, eye.y, eye.z);
-
-    // ---- Ground grid: one draw, no instancing.
-    if (gridVisible_) {
-        glUniform1i(uMode_, 1);
-        glBindVertexArray(ground_->vao);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(ground_->indexCount),
-                       GL_UNSIGNED_INT, nullptr);
-    }
-
-    // ---- Boxes: fill the staging array, upload once, draw instanced.
-    const u32 count = world.count();
-    if (count > 0 && count <= kMaxInstances) {
-        world.writeInstances(staging_, alpha);
-        glNamedBufferSubData(instanceBuffer_, 0,
-                             static_cast<GLsizeiptr>(count * sizeof(InstanceData)),
-                             staging_);
-
-        glUniform1i(uMode_, 0);
-        glBindVertexArray(box_->vao);
-        glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(box_->indexCount),
-                                GL_UNSIGNED_INT, nullptr, static_cast<GLsizei>(count));
-    }
-
-    glBindVertexArray(0);
+    overflowed_ = true;
 }
 
 } // namespace apex::renderer

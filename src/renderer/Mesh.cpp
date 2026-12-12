@@ -1,96 +1,279 @@
-#include "renderer/Mesh.h"
+#include "renderer/mesh.h"
 
-#include <cstddef>
+#include <cmath>
 
-#include "renderer/InstanceData.h"
+#include "core/arena.h"
 
 namespace apex::renderer {
 
-void Mesh::destroy() noexcept
+namespace {
+
+constexpr u32 kMaxVertices = 8192;
+constexpr u32 kMaxIndices = 24576;
+
+struct Builder {
+    Vertex *vertices;
+    u32 *indices;
+    u32 vertexCount = 0;
+    u32 indexCount = 0;
+
+    u32 addVertex(Vec3 position, Vec3 normal, f32 u, f32 v) noexcept
+    {
+        vertices[vertexCount] = Vertex{position, normal, Vec2(u, v)};
+        return vertexCount++;
+    }
+
+    void addTriangle(u32 a, u32 b, u32 c) noexcept
+    {
+        indices[indexCount++] = a;
+        indices[indexCount++] = b;
+        indices[indexCount++] = c;
+    }
+};
+
+void buildBox(Builder &b, MeshRange &range) noexcept
 {
-    if (vao != 0) {
-        glDeleteVertexArrays(1, &vao);
-        vao = 0;
+    range.firstVertex = b.vertexCount;
+    range.firstIndex = b.indexCount;
+
+    // Six faces, four vertices each: every face keeps its own normal and its
+    // own 0..1 texture coordinates.
+    const Vec3 normals[6] = {Vec3(1, 0, 0),  Vec3(-1, 0, 0), Vec3(0, 1, 0),
+                             Vec3(0, -1, 0), Vec3(0, 0, 1),  Vec3(0, 0, -1)};
+    // Two tangent axes per face, so a quad can be generated from the normal.
+    for (u32 face = 0; face < 6; ++face) {
+        const Vec3 n = normals[face];
+        const Vec3 uAxis = (face < 2) ? Vec3(0, 0, 1) : Vec3(1, 0, 0);
+        const Vec3 vAxis = (face < 4) ? Vec3(0, 1, 0) : Vec3(0, 0, 1);
+        const Vec3 center = n * 0.5f;
+        const u32 base = b.vertexCount;
+        b.addVertex(center - uAxis * 0.5f - vAxis * 0.5f, n, 0.0f, 0.0f);
+        b.addVertex(center + uAxis * 0.5f - vAxis * 0.5f, n, 1.0f, 0.0f);
+        b.addVertex(center + uAxis * 0.5f + vAxis * 0.5f, n, 1.0f, 1.0f);
+        b.addVertex(center - uAxis * 0.5f + vAxis * 0.5f, n, 0.0f, 1.0f);
+        b.addTriangle(base + 0, base + 1, base + 2);
+        b.addTriangle(base + 0, base + 2, base + 3);
     }
-    if (vbo != 0) {
-        glDeleteBuffers(1, &vbo);
-        vbo = 0;
-    }
-    if (ibo != 0) {
-        glDeleteBuffers(1, &ibo);
-        ibo = 0;
-    }
-    indexCount = 0;
+
+    range.vertexCount = b.vertexCount - range.firstVertex;
+    range.indexCount = b.indexCount - range.firstIndex;
 }
 
-bool uploadMesh(Mesh &mesh, const MeshVertex *vertices, u32 vertexCount,
-                const u32 *indices, u32 indexCount) noexcept
+void buildSphere(Builder &b, MeshRange &range) noexcept
 {
-    if (vertices == nullptr || indices == nullptr || vertexCount == 0 || indexCount == 0) {
+    range.firstVertex = b.vertexCount;
+    range.firstIndex = b.indexCount;
+
+    constexpr u32 kSegments = 20;
+    constexpr u32 kRings = 12;
+
+    for (u32 ring = 0; ring <= kRings; ++ring) {
+        const f32 v = static_cast<f32>(ring) / static_cast<f32>(kRings);
+        const f32 phi = v * kPi;
+        for (u32 segment = 0; segment <= kSegments; ++segment) {
+            const f32 u = static_cast<f32>(segment) / static_cast<f32>(kSegments);
+            const f32 theta = u * 2.0f * kPi;
+            const Vec3 n(std::sin(phi) * std::cos(theta), std::cos(phi),
+                         std::sin(phi) * std::sin(theta));
+            b.addVertex(n * 0.5f, n, u, v);
+        }
+    }
+
+    const u32 stride = kSegments + 1;
+    for (u32 ring = 0; ring < kRings; ++ring) {
+        for (u32 segment = 0; segment < kSegments; ++segment) {
+            const u32 a = range.firstVertex + ring * stride + segment;
+            const u32 bb = a + stride;
+            b.addTriangle(a, a + 1, bb);
+            b.addTriangle(a + 1, bb + 1, bb);
+        }
+    }
+
+    range.vertexCount = b.vertexCount - range.firstVertex;
+    range.indexCount = b.indexCount - range.firstIndex;
+}
+
+void buildCylinder(Builder &b, MeshRange &range) noexcept
+{
+    range.firstVertex = b.vertexCount;
+    range.firstIndex = b.indexCount;
+
+    constexpr u32 kSides = 18;
+
+    // Side wall (smooth normals around Y).
+    for (u32 side = 0; side <= kSides; ++side) {
+        const f32 u = static_cast<f32>(side) / static_cast<f32>(kSides);
+        const f32 angle = u * 2.0f * kPi;
+        const Vec3 n(std::cos(angle), 0.0f, std::sin(angle));
+        b.addVertex(Vec3(n.x * 0.5f, -0.5f, n.z * 0.5f), n, u, 1.0f);
+        b.addVertex(Vec3(n.x * 0.5f, 0.5f, n.z * 0.5f), n, u, 0.0f);
+    }
+    for (u32 side = 0; side < kSides; ++side) {
+        const u32 a = range.firstVertex + side * 2;
+        b.addTriangle(a, a + 2, a + 1);
+        b.addTriangle(a + 1, a + 2, a + 3);
+    }
+
+    // Caps: a triangle fan per end, each with its own flat normal.
+    for (u32 cap = 0; cap < 2; ++cap) {
+        const f32 y = cap == 0 ? -0.5f : 0.5f;
+        const Vec3 normal(0.0f, cap == 0 ? -1.0f : 1.0f, 0.0f);
+        const u32 center = b.addVertex(Vec3(0.0f, y, 0.0f), normal, 0.5f, 0.5f);
+        const u32 first = b.vertexCount;
+        for (u32 side = 0; side < kSides; ++side) {
+            const f32 angle = (static_cast<f32>(side) / static_cast<f32>(kSides)) * 2.0f * kPi;
+            const f32 cx = std::cos(angle) * 0.5f;
+            const f32 cz = std::sin(angle) * 0.5f;
+            b.addVertex(Vec3(cx, y, cz), normal, cx + 0.5f, cz + 0.5f);
+        }
+        for (u32 side = 0; side < kSides; ++side) {
+            const u32 a = first + side;
+            const u32 c = first + (side + 1) % kSides;
+            if (cap == 0) {
+                b.addTriangle(center, c, a);
+            } else {
+                b.addTriangle(center, a, c);
+            }
+        }
+    }
+
+    range.vertexCount = b.vertexCount - range.firstVertex;
+    range.indexCount = b.indexCount - range.firstIndex;
+}
+
+void buildQuad(Builder &b, MeshRange &range) noexcept
+{
+    range.firstVertex = b.vertexCount;
+    range.firstIndex = b.indexCount;
+
+    // Ground plane, 1 unit wide, facing up. UVs stay 0..1: the front-end sends
+    // the repeat count per draw (uvScale), so the tile size follows the scale.
+    const Vec3 normal(0.0f, 1.0f, 0.0f);
+    const u32 base = b.vertexCount;
+    b.addVertex(Vec3(-0.5f, 0.0f, -0.5f), normal, 0.0f, 0.0f);
+    b.addVertex(Vec3(0.5f, 0.0f, -0.5f), normal, 1.0f, 0.0f);
+    b.addVertex(Vec3(0.5f, 0.0f, 0.5f), normal, 1.0f, 1.0f);
+    b.addVertex(Vec3(-0.5f, 0.0f, 0.5f), normal, 0.0f, 1.0f);
+    b.addTriangle(base + 0, base + 2, base + 1);
+    b.addTriangle(base + 0, base + 3, base + 2);
+
+    range.vertexCount = b.vertexCount - range.firstVertex;
+    range.indexCount = b.indexCount - range.firstIndex;
+}
+
+// ---- Procedural texture tiles -------------------------------------------
+
+u32 tilePixel(TextureId id, u32 x, u32 y) noexcept
+{
+    const f32 fx = static_cast<f32>(x) + 0.5f;
+    const f32 fy = static_cast<f32>(y) + 0.5f;
+    const f32 u = fx / static_cast<f32>(kTileSize);
+    const f32 v = fy / static_cast<f32>(kTileSize);
+
+    auto pack = [](f32 r, f32 g, f32 b) noexcept -> u32 {
+        return (static_cast<u32>(clampf(r, 0.0f, 1.0f) * 255.0f) << 16) |
+               (static_cast<u32>(clampf(g, 0.0f, 1.0f) * 255.0f) << 8) |
+               static_cast<u32>(clampf(b, 0.0f, 1.0f) * 255.0f);
+    };
+
+    switch (id) {
+    case TextureId::White:
+        return pack(1.0f, 1.0f, 1.0f);
+    case TextureId::Checker: {
+        const u32 cell = (static_cast<u32>(u * 8.0f) + static_cast<u32>(v * 8.0f)) & 1u;
+        const f32 tone = cell != 0 ? 0.86f : 0.62f;
+        return pack(tone, tone, tone);
+    }
+    case TextureId::Brick: {
+        const f32 rows = 8.0f;
+        const f32 row = v * rows;
+        const f32 offset = (static_cast<u32>(row) & 1u) != 0 ? 0.5f : 0.0f;
+        const f32 col = (u + offset) * 4.0f;
+        const f32 mortarU = std::fabs(col - std::floor(col) - 0.5f);
+        const f32 mortarV = std::fabs((row - std::floor(row)) - 0.5f);
+        const bool mortar = std::floor(col) != std::floor(col + 0.02f) || mortarU > 0.44f ||
+                            mortarV > 0.40f;
+        if (mortar) {
+            return pack(0.78f, 0.75f, 0.70f);
+        }
+        const u32 brickRow = static_cast<u32>(row);
+        const u32 brickCol = static_cast<u32>(col);
+        const f32 noise = hash01(brickRow * 31u + brickCol, 7u) * 0.10f;
+        return pack(0.62f + noise, 0.30f + noise * 0.5f, 0.24f + noise * 0.4f);
+    }
+    case TextureId::Grass: {
+        const f32 blade = hash01(static_cast<u32>(fx * 0.8f), static_cast<u32>(fy * 0.8f)) * 0.22f;
+        const f32 clump = hash01(static_cast<u32>(fx * 0.18f), static_cast<u32>(fy * 0.18f)) * 0.18f;
+        return pack(0.24f + blade + clump * 0.6f, 0.50f + blade + clump, 0.22f + blade * 0.5f);
+    }
+    case TextureId::Asphalt: {
+        const f32 noise = hash01(static_cast<u32>(fx * 1.3f), static_cast<u32>(fy * 1.3f)) * 0.16f;
+        return pack(0.34f + noise, 0.35f + noise, 0.38f + noise);
+    }
+    case TextureId::Metal: {
+        const f32 brushed = hash01(static_cast<u32>(fy * 2.0f), 3u) * 0.10f;
+        const f32 highlight = std::sin(v * 24.0f) * 0.03f;
+        const f32 tone = 0.55f + brushed + highlight;
+        return pack(tone, tone * 1.02f, tone * 1.06f);
+    }
+    case TextureId::Target: {
+        const f32 dx = u - 0.5f;
+        const f32 dy = v - 0.5f;
+        const f32 radius = std::sqrt(dx * dx + dy * dy) * 2.0f;
+        if (radius > 1.0f) {
+            return pack(0.10f, 0.10f, 0.12f);
+        }
+        const u32 band = static_cast<u32>(radius * 4.0f) & 1u;
+        return band != 0 ? pack(0.92f, 0.20f, 0.16f) : pack(0.95f, 0.94f, 0.90f);
+    }
+    case TextureId::Wood: {
+        const f32 grain = std::sin((u * 6.0f + hash01(static_cast<u32>(fx * 0.5f), 11u) * 0.6f) * kPi) * 0.5f + 0.5f;
+        return pack(0.42f + grain * 0.18f, 0.28f + grain * 0.12f, 0.14f + grain * 0.06f);
+    }
+    default:
+        return pack(1.0f, 1.0f, 1.0f);
+    }
+}
+
+} // namespace
+
+bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
+{
+    geometry.vertices = arena.allocateArray<Vertex>(kMaxVertices);
+    geometry.indices = arena.allocateArray<u32>(kMaxIndices);
+    if (geometry.vertices == nullptr || geometry.indices == nullptr) {
         return false;
     }
 
-    glCreateVertexArrays(1, &mesh.vao);
-    glCreateBuffers(1, &mesh.vbo);
-    glCreateBuffers(1, &mesh.ibo);
+    Builder b{geometry.vertices, geometry.indices};
+    buildBox(b, geometry.meshes[static_cast<u32>(MeshId::Box)]);
+    buildSphere(b, geometry.meshes[static_cast<u32>(MeshId::Sphere)]);
+    buildCylinder(b, geometry.meshes[static_cast<u32>(MeshId::Cylinder)]);
+    buildQuad(b, geometry.meshes[static_cast<u32>(MeshId::Quad)]);
 
-    // Immutable storage with no mapping flag: the driver is free to keep the
-    // data GPU-side only and to drop its CPU shadow copy. Geometry is uploaded
-    // once, so a mappable or dynamic buffer would only waste RAM.
-    glNamedBufferStorage(mesh.vbo, static_cast<GLsizeiptr>(vertexCount * sizeof(MeshVertex)),
-                         vertices, 0);
-    glNamedBufferStorage(mesh.ibo, static_cast<GLsizeiptr>(indexCount * sizeof(u32)),
-                         indices, 0);
-
-    // Direct State Access: the VAO is edited without being bound.
-    glVertexArrayVertexBuffer(mesh.vao, 0, mesh.vbo, 0,
-                              static_cast<GLsizei>(sizeof(MeshVertex)));
-    glVertexArrayElementBuffer(mesh.vao, mesh.ibo);
-
-    glEnableVertexArrayAttrib(mesh.vao, 0);
-    glVertexArrayAttribFormat(mesh.vao, 0, 3, GL_FLOAT, GL_FALSE,
-                              static_cast<GLuint>(offsetof(MeshVertex, px)));
-    glVertexArrayAttribBinding(mesh.vao, 0, 0);
-
-    glEnableVertexArrayAttrib(mesh.vao, 1);
-    glVertexArrayAttribFormat(mesh.vao, 1, 3, GL_FLOAT, GL_FALSE,
-                              static_cast<GLuint>(offsetof(MeshVertex, nx)));
-    glVertexArrayAttribBinding(mesh.vao, 1, 0);
-
-    mesh.indexCount = indexCount;
-    return true;
+    geometry.vertexCount = b.vertexCount;
+    geometry.indexCount = b.indexCount;
+    return geometry.vertexCount < kMaxVertices && geometry.indexCount < kMaxIndices;
 }
 
-bool bindInstanceBuffer(Mesh &mesh, u32 buffer, u32 divisor) noexcept
+u32 *buildTextureAtlas(memory::ArenaAllocator &arena) noexcept
 {
-    if (mesh.vao == 0 || buffer == 0) {
-        return false;
+    u32 *pixels = arena.allocateArray<u32>(kAtlasSize * kAtlasSize);
+    if (pixels == nullptr) {
+        return nullptr;
     }
 
-    glVertexArrayVertexBuffer(mesh.vao, 1, buffer, 0,
-                              static_cast<GLsizei>(sizeof(InstanceData)));
-
-    // location 2: vec4 world position + rotation around Y
-    glEnableVertexArrayAttrib(mesh.vao, 2);
-    glVertexArrayAttribFormat(mesh.vao, 2, 4, GL_FLOAT, GL_FALSE, 0);
-    glVertexArrayAttribBinding(mesh.vao, 2, 1);
-
-    // location 3: vec3 scale
-    glEnableVertexArrayAttrib(mesh.vao, 3);
-    glVertexArrayAttribFormat(mesh.vao, 3, 3, GL_FLOAT, GL_FALSE,
-                              static_cast<GLuint>(offsetof(InstanceData, scaleX)));
-    glVertexArrayAttribBinding(mesh.vao, 3, 1);
-
-    // location 4: RGBA colour packed in four bytes, normalised by the GPU
-    glEnableVertexArrayAttrib(mesh.vao, 4);
-    glVertexArrayAttribFormat(mesh.vao, 4, 4, GL_UNSIGNED_BYTE, GL_TRUE,
-                              static_cast<GLuint>(offsetof(InstanceData, color)));
-    glVertexArrayAttribBinding(mesh.vao, 4, 1);
-
-    // Divisor applies to the whole instance binding (DSA form).
-    glVertexArrayBindingDivisor(mesh.vao, 1, divisor);
-
-    return true;
+    for (u32 id = 0; id < kTextureCount; ++id) {
+        const u32 tileX = (id % 4u) * kTileSize;
+        const u32 tileY = (id / 4u) * kTileSize;
+        for (u32 y = 0; y < kTileSize; ++y) {
+            for (u32 x = 0; x < kTileSize; ++x) {
+                pixels[(tileY + y) * kAtlasSize + tileX + x] =
+                    tilePixel(static_cast<TextureId>(id), x, y);
+            }
+        }
+    }
+    return pixels;
 }
 
 } // namespace apex::renderer
