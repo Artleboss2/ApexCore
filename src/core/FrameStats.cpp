@@ -34,10 +34,18 @@ bool FrameStats::titleDue() noexcept
 }
 
 void formatWindowTitle(char *out, usize capacity, u32 fps, f32 frameMs,
-                       usize arenaBytes) noexcept
+                       usize arenaBytes, const char *status) noexcept
 {
     // "Mo" = mega-octets (MiB): the arena bytes really in use.
     const f64 arenaMiB = static_cast<f64>(arenaBytes) / (1024.0 * 1024.0);
+
+    if (status != nullptr && status[0] != '\0') {
+        std::snprintf(out, capacity,
+                      "ApexCore | FPS: %u | Frame: %.2f ms | RAM Arena: %.2f Mo | %s",
+                      fps, static_cast<f64>(frameMs), arenaMiB, status);
+        return;
+    }
+
     std::snprintf(out, capacity, "ApexCore | FPS: %u | Frame: %.2f ms | RAM Arena: %.2f Mo",
                   fps, static_cast<f64>(frameMs), arenaMiB);
 }
