@@ -158,6 +158,21 @@ bool Engine::init(const Config &config) noexcept
         cfg.title = "ApexCore";
     }
 
+    // Documentation hook: APEX_RENDER_WIDTH / APEX_RENDER_HEIGHT let a capture
+    // script raise the internal resolution without touching game code.
+    if (const char *rw = std::getenv("APEX_RENDER_WIDTH")) {
+        const int parsed = std::atoi(rw);
+        if (parsed > 0 && parsed <= 1920) {
+            cfg.renderWidth = static_cast<u32>(parsed);
+        }
+    }
+    if (const char *rh = std::getenv("APEX_RENDER_HEIGHT")) {
+        const int parsed = std::atoi(rh);
+        if (parsed > 0 && parsed <= 1080) {
+            cfg.renderHeight = static_cast<u32>(parsed);
+        }
+    }
+
     auto *impl = new Impl(cfg);
 
     if (!impl->window.create(cfg.title, cfg.width, cfg.height)) {
@@ -292,6 +307,7 @@ bool Engine::run(Game &game) noexcept
 
         engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
                               engine.target, engine.geometry, engine.atlas, engine.clearColor);
+        game.onOverlay(*this);
         engine.window.present();
 
         if (engine.shotPath != nullptr && ++engine.shotCounter >= engine.shotFrames) {
@@ -391,6 +407,33 @@ u32 Engine::fps() const noexcept
 f32 Engine::frameMs() const noexcept
 {
     return impl_ != nullptr ? impl_->stats.frameMs() : 0.0f;
+}
+
+void Engine::fillRect(i32 x, i32 y, i32 width, i32 height, Vec3 color) noexcept
+{
+    if (impl_ == nullptr) {
+        return;
+    }
+    impl_->window.fillRect(x, y, width, height, packColor(color));
+}
+
+void Engine::drawText(i32 x, i32 y, Vec3 color, const char *text, i32 pixelSize,
+                      bool bold) noexcept
+{
+    if (impl_ == nullptr) {
+        return;
+    }
+    impl_->window.drawText(x, y, packColor(color), text, pixelSize, bold);
+}
+
+i32 Engine::textWidth(const char *text, i32 pixelSize) const noexcept
+{
+    return impl_ != nullptr ? impl_->window.textWidth(text, pixelSize) : 0;
+}
+
+char Engine::nextChar() noexcept
+{
+    return impl_ != nullptr ? impl_->window.nextChar() : 0;
 }
 
 usize Engine::arenaUsedBytes() const noexcept
