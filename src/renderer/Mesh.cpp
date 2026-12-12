@@ -61,7 +61,7 @@ bool uploadMesh(Mesh &mesh, const MeshVertex *vertices, u32 vertexCount,
     return true;
 }
 
-bool bindInstanceBuffer(Mesh &mesh, u32 buffer) noexcept
+bool bindInstanceBuffer(Mesh &mesh, u32 buffer, u32 divisor) noexcept
 {
     if (mesh.vao == 0 || buffer == 0) {
         return false;
@@ -70,19 +70,25 @@ bool bindInstanceBuffer(Mesh &mesh, u32 buffer) noexcept
     glVertexArrayVertexBuffer(mesh.vao, 1, buffer, 0,
                               static_cast<GLsizei>(sizeof(InstanceData)));
 
-    // location 2: vec4 position + scale, advanced once per instance
+    // location 2: vec4 world position + rotation around Y
     glEnableVertexArrayAttrib(mesh.vao, 2);
     glVertexArrayAttribFormat(mesh.vao, 2, 4, GL_FLOAT, GL_FALSE, 0);
     glVertexArrayAttribBinding(mesh.vao, 2, 1);
 
-    // location 3: float rotation around Y, advanced once per instance
+    // location 3: vec3 scale
     glEnableVertexArrayAttrib(mesh.vao, 3);
-    glVertexArrayAttribFormat(mesh.vao, 3, 1, GL_FLOAT, GL_FALSE,
-                              static_cast<GLuint>(offsetof(InstanceData, rotation)));
+    glVertexArrayAttribFormat(mesh.vao, 3, 3, GL_FLOAT, GL_FALSE,
+                              static_cast<GLuint>(offsetof(InstanceData, scaleX)));
     glVertexArrayAttribBinding(mesh.vao, 3, 1);
 
+    // location 4: RGBA colour packed in four bytes, normalised by the GPU
+    glEnableVertexArrayAttrib(mesh.vao, 4);
+    glVertexArrayAttribFormat(mesh.vao, 4, 4, GL_UNSIGNED_BYTE, GL_TRUE,
+                              static_cast<GLuint>(offsetof(InstanceData, color)));
+    glVertexArrayAttribBinding(mesh.vao, 4, 1);
+
     // Divisor applies to the whole instance binding (DSA form).
-    glVertexArrayBindingDivisor(mesh.vao, 1, 1);
+    glVertexArrayBindingDivisor(mesh.vao, 1, divisor);
 
     return true;
 }
