@@ -71,6 +71,12 @@ target_include_directories(apexcore
 
 target_link_libraries(apexcore PUBLIC glfw)
 
+# MinGW: link the C++ runtime into the executable. A release zip then needs no
+# libstdc++/libgcc/winpthread DLL next to the binaries.
+if(WIN32 AND MINGW)
+  target_link_options(apexcore INTERFACE -static -static-libgcc -static-libstdc++)
+endif()
+
 # Low-level engine flags:
 #   -O3                 throughput for the simulation and render code
 #   -fno-exceptions     no unwinding tables, no throw paths, smaller binary
