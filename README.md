@@ -5,7 +5,8 @@ d'OpenGL, pas de GLFW, pas de GLM, pas de stb. Le rendu est un rastraiser
 logiciel qui dessine directement dans la mémoire de la fenêtre, donc il tourne
 sur n'importe quel PC, même sans pilote graphique correct.
 
-C++20, une seule bibliothèque statique (`apexcore`), quatre exécutables jouables.
+C++20, une seule bibliothèque statique (`apexcore`), trois jeux, une démo et un
+éditeur.
 
 ![Démo](docs/demo.png)
 
@@ -53,9 +54,60 @@ de châssis, cabine, capot, coffre, quatre roues avec jantes, phares et feux.
 | --- | --- | --- |
 | ![Plateforme](docs/platformer.png) | ![Aim trainer](docs/aim-trainer.png) | ![Conduite](docs/drive.png) |
 
-Les quatre images sont des captures réelles du mode CPU, en 640×360 (la
-résolution interne), prises avec `APEX_SHOT` (voir plus bas). Elles ne sont pas
-retouchées.
+Ces images sont des captures réelles du mode CPU, en 960×540, prises avec
+`APEX_SHOT` (voir plus bas). Elles ne sont pas retouchées et elles ne montrent
+que la fenêtre du jeu : la capture lit le tampon de pixels de l'application, il
+n'y a jamais de bureau autour.
+
+## L'éditeur
+
+`ApexEditor` est la fenêtre où on code la scène et où on la voit tout de suite.
+Pas de fichier à ouvrir à la main, pas de recompilation : on écrit le texte à
+droite, on appuie sur **F5**, le monde est reconstruit et le rendu apparaît à
+gauche.
+
+![Éditeur](docs/editor.png)
+
+La fenêtre a quatre zones : la liste des entités à gauche (mise à jour en
+direct), le rendu 3D au centre, l'éditeur de code à droite, et la barre d'état en
+bas (ligne, colonne, nombre d'entités, état du fichier).
+
+| Zone | Rôle |
+| --- | --- |
+| `SCENE` | une ligne par entité : maillage et position |
+| viewport | le rendu du monde, caméra perspective |
+| `scene.apex` | le texte de la scène, coloré : commentaires, nombres, mots-clés |
+| barre d'état | ligne et colonne du curseur, nombre d'entités, `F5` |
+
+![Panneau de code](docs/editor-code.png)
+
+Les commandes : taper du texte, `Entrée` pour une nouvelle ligne, `Retour`
+(backspace) pour effacer, flèches gauche/droite pour déplacer le curseur, `Tab`
+pour deux espaces, `F5` pour relancer la scène.
+
+Une scène est une ligne par entité :
+
+```text
+<maillage> <x> <y> <z> <tailleX> <tailleY> <tailleZ> <texture> [r g b]
+```
+
+- `<maillage>` : `box`, `sphere`, `cylinder` ou `quad`.
+- `<texture>` : `white`, `checker`, `brick`, `grass`, `asphalt`, `metal`,
+  `target` ou `wood`.
+- `[r g b]` : couleur de 0 à 1, facultative (blanc par défaut).
+- `#` commence un commentaire.
+
+```text
+quad 0 0 0 300 1 300 grass
+box 0 .5 0 9 1 9 brick .92 .58 .48
+sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95
+```
+
+L'éditeur lit le texte dans un tampon fixe de 4 Kio, reconstruit le monde avec
+`World::clear()` puis `World::spawn()`, et ne fait aucune allocation dans la
+boucle. Le texte de l'interface est dessiné par la couche plateforme (GDI sur le
+tampon de la fenêtre, donc sans copie) ; les jeux, eux, n'utilisent pas cette
+couche.
 
 ## Compiler et lancer
 
@@ -69,6 +121,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/ApexCore.exe        # démo
+./build/ApexEditor.exe      # éditeur : code à droite, rendu à gauche
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
@@ -212,8 +265,8 @@ int main() {
 | Élément | Rôle |
 | --- | --- |
 | `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
-| `apex::Game` | `onStart`, `onFixedUpdate`, `onShutdown` |
-| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `setMouseCaptured`, `mouseDelta`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `fps`, `frameMs`, `arenaUsedBytes` |
+| `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
+| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, taille)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
 | `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
 | `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad` |
@@ -256,12 +309,15 @@ target_link_libraries(MonJeu PRIVATE apexcore)
 - Compilation Windows complète (MSYS2 UCRT64, g++ 15.2, CMake 4.2, Ninja) en
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
   avertissement.
-- Les quatre exécutables tournent en mode CPU sur la machine de test (Intel HD
+- Les cinq exécutables tournent en mode CPU sur la machine de test (Intel HD
   5500, pilote OpenGL 4.4) : environ 340 images par seconde en 640×360 pour la
   démo et la conduite, 226 pour la plateforme, 150 à 200 pour l'aim trainer.
-- Images vérifiées : `docs/*.png` sortent du rastraiser CPU (`APEX_SHOT`) et
-  montrent l'herbe, l'asphalte, les briques, les roues et les cibles à leur
-  place.
+- L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net) :
+  environ 20 images par seconde sur cette machine. C'est le coût du rastraiser
+  logiciel en 720p, pas celui de l'interface.
+- Images vérifiées : `docs/*.png` sortent du tampon du moteur (`APEX_SHOT`) et
+  montrent l'herbe, l'asphalte, les briques, les roues, les cibles, la barre de
+  titre de l'éditeur et le texte coloré du panneau de code.
 - Entrées clavier et souris non testées par envoi de frappes (aucune frappe
   n'est envoyée sur la machine) ; elles ont été validées en jouant à la main.
 - Le mode GPU natif n'existe pas encore : tout passe par le rastraiser CPU.
