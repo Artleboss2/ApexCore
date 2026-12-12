@@ -3,81 +3,105 @@
 #include <cmath>
 
 #include "memory/ArenaAllocator.h"
+#include "renderer/InstanceData.h"
 
 namespace apex::core {
 
-namespace {
-
-// Golden angle (pi * (3 - sqrt(5))): spreads N points evenly over a disc without
-// any storage for positions.
-constexpr f32 kGoldenAngle = 2.399963229728653f;
-
-// Integer hash, so the layout is identical on every platform and every run.
-// No std::random and no per-entity RNG state: determinism is part of the design.
-f32 hash01(u32 index, u32 salt) noexcept
+bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
 {
-    u32 x = index * 747796405u + salt * 2891336453u;
-    x ^= x >> 16;
-    x *= 2246822519u;
-    x ^= x >> 13;
-    x *= 3266489917u;
-    x ^= x >> 16;
-    return static_cast<f32>(x & 0x00FFFFFFu) / static_cast<f32>(0x01000000u);
-}
-
-} // namespace
-
-bool World::init(memory::ArenaAllocator &arena, u32 entityCount) noexcept
-{
-    if (entityCount > kMaxEntities) {
-        entityCount = kMaxEntities;
+    if (capacity > kMaxEntities) {
+        capacity = kMaxEntities;
     }
-    if (entityCount == 0) {
+    if (capacity == 0) {
         return false;
     }
 
-    // One contiguous carve per field. All eight fields together are 32 bytes per
-    // entity, so 1024 entities cost 32 KiB for the whole world.
-    angle_ = arena.allocateArray<f32>(entityCount);
-    previousAngle_ = arena.allocateArray<f32>(entityCount);
-    spin_ = arena.allocateArray<f32>(entityCount);
-    previousSpin_ = arena.allocateArray<f32>(entityCount);
-    radius_ = arena.allocateArray<f32>(entityCount);
-    orbitSpeed_ = arena.allocateArray<f32>(entityCount);
-    spinSpeed_ = arena.allocateArray<f32>(entityCount);
-    scale_ = arena.allocateArray<f32>(entityCount);
+    // Nine arrays * 4 bytes = 36 bytes per entity, carved once. Nothing is
+    // allocated afterwards, whatever the game does.
+    positionX_ = arena.allocateArray<f32>(capacity);
+    positionY_ = arena.allocateArray<f32>(capacity);
+    positionZ_ = arena.allocateArray<f32>(capacity);
+    rotationY_ = arena.allocateArray<f32>(capacity);
+    scale_ = arena.allocateArray<f32>(capacity);
+    previousX_ = arena.allocateArray<f32>(capacity);
+    previousY_ = arena.allocateArray<f32>(capacity);
+    previousZ_ = arena.allocateArray<f32>(capacity);
+    previousRotationY_ = arena.allocateArray<f32>(capacity);
 
-    if (angle_ == nullptr || previousAngle_ == nullptr || spin_ == nullptr ||
-        previousSpin_ == nullptr || radius_ == nullptr || orbitSpeed_ == nullptr ||
-        spinSpeed_ == nullptr || scale_ == nullptr) {
+    if (positionX_ == nullptr || positionY_ == nullptr || positionZ_ == nullptr ||
+        rotationY_ == nullptr || scale_ == nullptr || previousX_ == nullptr ||
+        previousY_ == nullptr || previousZ_ == nullptr || previousRotationY_ == nullptr) {
         return false;
     }
 
-    count_ = entityCount;
-
-    for (u32 i = 0; i < count_; ++i) {
-        radius_[i] = 3.0f + 9.0f * hash01(i, 1u);
-        angle_[i] = static_cast<f32>(i) * kGoldenAngle + hash01(i, 2u) * 0.5f;
-        previousAngle_[i] = angle_[i];
-        orbitSpeed_[i] = 0.08f + 0.22f * hash01(i, 3u);
-        spin_[i] = 0.0f;
-        previousSpin_[i] = 0.0f;
-        spinSpeed_[i] = 0.5f + 1.5f * hash01(i, 4u);
-        scale_[i] = 0.35f + 0.55f * hash01(i, 5u);
-    }
-
+    capacity_ = capacity;
+    count_ = 0;
     return true;
 }
 
-void World::update(f32 fixedDeltaSeconds) noexcept
+usize World::byteSize() const noexcept
 {
-    // Straight-line pass over contiguous arrays: no branches, no pointers, no
-    // allocation. The previous values are kept for interpolation only.
+    return static_cast<usize>(capacity_) * 9u * sizeof(f32);
+}
+
+bool World::spawn(f32 x, f32 y, f32 z, f32 scale) noexcept
+{
+    if (count_ >= capacity_) {
+        return false;
+    }
+
+    const u32 index = count_;
+    positionX_[index] = x;
+    positionY_[index] = y;
+    positionZ_[index] = z;
+    rotationY_[index] = 0.0f;
+    scale_[index] = scale;
+    // The previous state starts equal to the current one, so the first frame
+    // does not interpolate from the origin.
+    previousX_[index] = x;
+    previousY_[index] = y;
+    previousZ_[index] = z;
+    previousRotationY_[index] = 0.0f;
+
+    ++count_;
+    return true;
+}
+
+void World::setPosition(u32 index, f32 x, f32 y, f32 z) noexcept
+{
+    if (index >= count_) {
+        return;
+    }
+    positionX_[index] = x;
+    positionY_[index] = y;
+    positionZ_[index] = z;
+}
+
+void World::setRotationY(u32 index, f32 radians) noexcept
+{
+    if (index >= count_) {
+        return;
+    }
+    rotationY_[index] = radians;
+}
+
+void World::setScale(u32 index, f32 scale) noexcept
+{
+    if (index >= count_) {
+        return;
+    }
+    scale_[index] = scale;
+}
+
+void World::beginStep() noexcept
+{
+    // One sequential pass, no branch: the previous state is a memory copy the
+    // hardware does at full bandwidth.
     for (u32 i = 0; i < count_; ++i) {
-        previousAngle_[i] = angle_[i];
-        angle_[i] += orbitSpeed_[i] * fixedDeltaSeconds;
-        previousSpin_[i] = spin_[i];
-        spin_[i] += spinSpeed_[i] * fixedDeltaSeconds;
+        previousX_[i] = positionX_[i];
+        previousY_[i] = positionY_[i];
+        previousZ_[i] = positionZ_[i];
+        previousRotationY_[i] = rotationY_[i];
     }
 }
 
@@ -87,29 +111,19 @@ void World::writeInstances(renderer::InstanceData *out, f32 alpha) const noexcep
     const u32 n = count_;
 
     for (u32 i = 0; i < n; ++i) {
-        const f32 a = previousAngle_[i] + (angle_[i] - previousAngle_[i]) * t;
-        const f32 s = previousSpin_[i] + (spin_[i] - previousSpin_[i]) * t;
-        const f32 r = radius_[i];
-        const f32 sc = scale_[i];
-
-        // Written in place into the renderer staging array: 32 bytes per
-        // instance, sequential, no temporary container.
+        // 32 bytes per instance, written in place into the renderer staging
+        // array: no temporary container, no allocation.
         out[i] = renderer::InstanceData{
-            std::cos(a) * r, // x
-            sc * 0.5f,       // y: cube rests on the ground plane
-            std::sin(a) * r, // z
-            sc,              // scale
-            s,               // rotation around Y
+            previousX_[i] + (positionX_[i] - previousX_[i]) * t,
+            previousY_[i] + (positionY_[i] - previousY_[i]) * t,
+            previousZ_[i] + (positionZ_[i] - previousZ_[i]) * t,
+            scale_[i],
+            previousRotationY_[i] + (rotationY_[i] - previousRotationY_[i]) * t,
             0.0f,
             0.0f,
             0.0f,
         };
     }
-}
-
-usize World::byteSize() const noexcept
-{
-    return static_cast<usize>(count_) * 8u * sizeof(f32);
 }
 
 } // namespace apex::core
