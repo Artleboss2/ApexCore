@@ -4,6 +4,10 @@ project(ApexCore LANGUAGES C CXX)
 # ---------------------------------------------------------------------------
 # ApexCore: minimal, deterministic, low-memory 3D engine core.
 # Third-party code is vendored in third_party/ so the build needs no network.
+#
+# Two targets:
+#   apexcore  static library: the engine, used by game code
+#   ApexCore  executable:    the demo game (src/main.cpp + src/demo)
 # ---------------------------------------------------------------------------
 
 set(CMAKE_CXX_STANDARD 20)
@@ -33,8 +37,11 @@ set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
 set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/glfw EXCLUDE_FROM_ALL)
 
-add_executable(ApexCore
-  src/main.cpp
+# ---------------------------------------------------------------------------
+# Engine library
+# ---------------------------------------------------------------------------
+add_library(apexcore STATIC
+  src/core/Engine.cpp
   src/core/Window.cpp
   src/core/FixedTimestep.cpp
   src/core/FrameStats.cpp
@@ -49,16 +56,20 @@ add_executable(ApexCore
   third_party/glad/src/gl.c
 )
 
-target_include_directories(ApexCore PRIVATE
-  src
-  third_party/glad/include
-  third_party/glfw/include
-  third_party/glm
-  third_party/cgltf
-  third_party/stb
+# include/ is the only include path a game needs; the rest is engine-side.
+target_include_directories(apexcore
+  PUBLIC
+    include
+    src
+    third_party/glm
+  PRIVATE
+    third_party/glad/include
+    third_party/glfw/include
+    third_party/cgltf
+    third_party/stb
 )
 
-target_link_libraries(ApexCore PRIVATE glfw)
+target_link_libraries(apexcore PUBLIC glfw)
 
 # Low-level engine flags:
 #   -O3                 throughput for the simulation and render code
@@ -66,13 +77,26 @@ target_link_libraries(ApexCore PRIVATE glfw)
 #   -fno-rtti           no type_info objects, no vtable-based dispatch
 #   -Wall -Wextra       all useful warnings
 #   -Werror             a warning is a build failure, so the tree stays clean
-target_compile_options(ApexCore PRIVATE
+target_compile_options(apexcore PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
 # Shader sources are read from disk once at start-up, then released.
-target_compile_definitions(ApexCore PRIVATE
+target_compile_definitions(apexcore PRIVATE
   APEX_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+)
+
+# ---------------------------------------------------------------------------
+# Demo executable
+# ---------------------------------------------------------------------------
+add_executable(ApexCore
+  src/main.cpp
+  src/demo/DemoGame.cpp
+)
+
+target_link_libraries(ApexCore PRIVATE apexcore)
+target_compile_options(ApexCore PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
 # Vendored generated/third-party translation units: silence their warnings,
