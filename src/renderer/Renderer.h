@@ -31,8 +31,10 @@ public:
     [[nodiscard]] bool init(memory::ArenaAllocator &arena) noexcept;
     void shutdown() noexcept;
 
-    void drawWorld(const core::World &world, f32 alpha, u32 framebufferWidth,
-                   u32 framebufferHeight) noexcept;
+    // The camera belongs to the game side (Engine::camera), so the renderer
+    // stays stateless apart from its GPU handles.
+    void drawWorld(const core::World &world, f32 alpha, const math::Camera &camera,
+                   u32 framebufferWidth, u32 framebufferHeight) noexcept;
 
 private:
     ShaderProgram program_;
@@ -51,7 +53,6 @@ private:
     i32 uCameraPosition_ = -1;
     i32 uMode_ = -1;
 
-    math::Camera camera_;
     u32 viewportWidth_ = 0;
     u32 viewportHeight_ = 0;
 };
