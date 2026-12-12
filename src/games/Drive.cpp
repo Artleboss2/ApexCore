@@ -1,8 +1,11 @@
 // ApexDrive: 3D driving simulator written with the public API.
 //
-// Physics: a kinematic bicycle model. Engine force fights aerodynamic and
-// rolling drag, the steering angle shrinks with speed, and the heading turns by
-// speed / wheelbase * tan(steer). Off the road the car loses speed fast.
+// Physics: kinematic bicycle model. Engine force fights a quadratic drag, the
+// steering lock shrinks with speed, and the heading turns by
+// speed / wheelbase * tan(steer). Off the asphalt the car loses speed fast.
+//
+// The car is an assembly of textured boxes and cylinders: chassis, cabin, hood,
+// trunk, four wheels, headlights and tail lights.
 //
 // W/Up to accelerate, S/Down to brake and reverse, A/D to steer, R to restart.
 
@@ -13,20 +16,14 @@
 
 namespace {
 
-constexpr apex::u32 kEntityCapacity = 192;
-constexpr apex::u32 kRoadTiles = 64;
-constexpr apex::f32 kRadiusX = 45.0f;
-constexpr apex::f32 kRadiusZ = 30.0f;
-constexpr apex::f32 kRoadWidth = 7.0f;
-constexpr apex::f32 kMaxSpeed = 55.0f;   // m/s, about 198 km/h
-constexpr apex::f32 kMaxReverse = 8.0f;  // m/s
-constexpr apex::f32 kWheelbase = 2.6f;
-constexpr apex::f32 kPi = 3.14159265358979f;
-
-apex::f32 clampf(apex::f32 v, apex::f32 lo, apex::f32 hi) noexcept
-{
-    return v < lo ? lo : (v > hi ? hi : v);
-}
+constexpr apex::u32 kEntityCapacity = 256;
+constexpr apex::u32 kRoadTiles = 72;
+constexpr apex::f32 kRadiusX = 46.0f;
+constexpr apex::f32 kRadiusZ = 31.0f;
+constexpr apex::f32 kRoadWidth = 8.0f;
+constexpr apex::f32 kMaxSpeed = 55.0f;
+constexpr apex::f32 kMaxReverse = 8.0f;
+constexpr apex::f32 kWheelbase = 2.7f;
 
 class Drive final : public apex::Game {
 public:
@@ -43,14 +40,20 @@ private:
     apex::f32 heading_ = 0.0f;
     apex::f32 speed_ = 0.0f;
     apex::f32 distance_ = 0.0f;
+    apex::f32 wheelSpin_ = 0.0f;
     apex::f32 cameraX_ = 0.0f;
     apex::f32 cameraY_ = 5.0f;
     apex::f32 cameraZ_ = 0.0f;
     bool offRoad_ = false;
 
-    apex::u32 body_ = apex::World::kInvalidEntity;
-    apex::u32 roof_ = apex::World::kInvalidEntity;
+    apex::u32 chassis_ = apex::World::kInvalidEntity;
+    apex::u32 cabin_ = apex::World::kInvalidEntity;
+    apex::u32 hood_ = apex::World::kInvalidEntity;
+    apex::u32 trunk_ = apex::World::kInvalidEntity;
+    apex::u32 headlight_[2]{};
+    apex::u32 taillight_[2]{};
     apex::u32 wheel_[4]{};
+    apex::u32 rim_[4]{};
     char status_[80]{};
 };
 
@@ -61,25 +64,38 @@ void Drive::restart() noexcept
     heading_ = 0.0f;
     speed_ = 0.0f;
     distance_ = 0.0f;
+    wheelSpin_ = 0.0f;
     offRoad_ = false;
     cameraX_ = x_ - std::sin(heading_) * 9.0f;
-    cameraY_ = 5.0f;
+    cameraY_ = 3.8f;
     cameraZ_ = z_ - std::cos(heading_) * 9.0f;
 }
 
 void Drive::onStart(apex::Engine &engine) noexcept
 {
-    engine.setGridVisible(true);
-    engine.setClearColor(glm::vec3(0.09f, 0.12f, 0.17f));
+    engine.setClearColor(apex::Vec3(0.50f, 0.66f, 0.85f));
     engine.camera().setPerspective(55.0f);
 
     apex::World &world = engine.world();
 
-    // ---- Oval track: 64 flat tiles laid on the ellipse, each rotated to its
-    // ---- tangent so the road reads as one continuous surface.
-    const apex::f32 tileLength = (2.0f * kPi * 0.5f * (kRadiusX + kRadiusZ) / kRoadTiles) * 1.20f;
+    auto part = [&](apex::Mesh mesh, apex::Vec3 position, apex::Vec3 size,
+                    apex::Vec3 color, apex::Texture texture) -> apex::u32 {
+        const apex::u32 index = world.spawn(mesh, position, size);
+        world.setColor(index, color);
+        world.setTexture(index, texture);
+        return index;
+    };
+
+    // Grass ground.
+    const apex::u32 ground = part(apex::Mesh::Quad, apex::Vec3(0.0f, 0.0f, 0.0f),
+                                  apex::Vec3(400.0f, 1.0f, 400.0f),
+                                  apex::Vec3(0.80f, 0.88f, 0.78f), apex::Texture::Grass);
+
+    // Oval asphalt track, each tile rotated to its tangent.
+    const apex::f32 tileLength = (2.0f * apex::kPi * 0.5f * (kRadiusX + kRadiusZ) /
+                                  static_cast<apex::f32>(kRoadTiles)) * 1.20f;
     for (apex::u32 i = 0; i < kRoadTiles; ++i) {
-        const apex::f32 t = (2.0f * kPi * static_cast<apex::f32>(i)) /
+        const apex::f32 t = (2.0f * apex::kPi * static_cast<apex::f32>(i)) /
                             static_cast<apex::f32>(kRoadTiles);
         const apex::f32 px = std::cos(t) * kRadiusX;
         const apex::f32 pz = std::sin(t) * kRadiusZ;
@@ -87,42 +103,69 @@ void Drive::onStart(apex::Engine &engine) noexcept
         const apex::f32 tz = kRadiusZ * std::cos(t);
         const apex::f32 yaw = std::atan2(-tz, tx);
 
-        const apex::u32 index = world.spawn(glm::vec3(px, 0.02f, pz),
-                                            glm::vec3(tileLength, 0.06f, kRoadWidth));
-        if (index == apex::World::kInvalidEntity) {
-            break;
-        }
-        world.setRotationY(index, yaw);
-        // Alternate two asphalt tones: the stripes give the speed a reference.
-        world.setColor(index, (i % 2u) == 0u ? glm::vec3(0.15f, 0.16f, 0.18f)
-                                             : glm::vec3(0.19f, 0.20f, 0.22f));
+        const apex::u32 tile = part(apex::Mesh::Box, apex::Vec3(px, 0.02f, pz),
+                                    apex::Vec3(tileLength, 0.08f, kRoadWidth),
+                                    apex::Vec3(0.95f, 0.95f, 0.95f), apex::Texture::Asphalt);
+        world.setRotationY(tile, yaw);
 
-        // Kerb markers every eighth tile, on the outer edge.
-        if ((i % 8u) == 0u) {
-            const apex::f32 outer = 1.0f + (kRoadWidth * 0.5f + 1.0f) /
-                                               std::sqrt((px / kRadiusX) * (px / kRadiusX) +
-                                                         (pz / kRadiusZ) * (pz / kRadiusZ));
-            const apex::u32 kerb = world.spawn(
-                glm::vec3(px * outer, 0.06f, pz * outer), glm::vec3(1.6f, 0.12f, 1.6f));
-            world.setColor(kerb, glm::vec3(0.85f, 0.30f, 0.22f));
+        // Kerbs: red and white blocks on both edges, every fourth tile. They sit
+        // on the ellipse normal, so they follow the curve instead of scaling.
+        if ((i % 4u) == 0u) {
+            const apex::f32 nx = px / (kRadiusX * kRadiusX);
+            const apex::f32 nz = pz / (kRadiusZ * kRadiusZ);
+            const apex::f32 invNormal = 1.0f / std::sqrt(nx * nx + nz * nz);
+            const apex::f32 offset = kRoadWidth * 0.5f + 0.45f;
+            for (int edge = 0; edge < 2; ++edge) {
+                const apex::f32 sign = edge == 0 ? 1.0f : -1.0f;
+                const apex::f32 kx = px + nx * invNormal * offset * sign;
+                const apex::f32 kz = pz + nz * invNormal * offset * sign;
+                const apex::u32 kerb = part(
+                    apex::Mesh::Box, apex::Vec3(kx, 0.10f, kz),
+                    apex::Vec3(tileLength * 1.1f, 0.18f, 0.45f),
+                    edge == 0 ? apex::Vec3(0.90f, 0.25f, 0.22f) : apex::Vec3(0.95f, 0.95f, 0.95f),
+                    apex::Texture::White);
+                world.setRotationY(kerb, yaw);
+            }
         }
     }
+    (void)ground;
 
     // Start line.
-    const apex::u32 startLine = world.spawn(glm::vec3(kRadiusX, 0.07f, 0.0f),
-                                            glm::vec3(1.0f, 0.08f, kRoadWidth));
-    world.setColor(startLine, glm::vec3(0.92f, 0.92f, 0.85f));
+    part(apex::Mesh::Box, apex::Vec3(kRadiusX, 0.09f, 0.0f),
+         apex::Vec3(1.1f, 0.10f, kRoadWidth), apex::Vec3(0.96f, 0.96f, 0.90f),
+         apex::Texture::White);
 
-    // ---- Car: body, roof and four wheels.
-    body_ = world.spawn(glm::vec3(x_, 0.75f, z_), glm::vec3(4.2f, 0.9f, 2.0f));
-    world.setColor(body_, glm::vec3(0.85f, 0.16f, 0.12f));
+    // Car.
+    // Proportions of a small hatchback: 4.2 m long, 1.8 m wide, 1.45 m high,
+    // wheels at the four corners, headlights and tail lights on the bumpers.
+    chassis_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.66f, z_), apex::Vec3(4.2f, 0.58f, 1.80f),
+                    apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
+    cabin_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.16f, z_ - 0.10f), apex::Vec3(1.95f, 0.56f, 1.66f),
+                  apex::Vec3(0.14f, 0.16f, 0.20f), apex::Texture::White);
+    hood_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.84f, z_ + 1.45f), apex::Vec3(1.25f, 0.20f, 1.78f),
+                 apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
+    trunk_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.88f, z_ - 1.62f), apex::Vec3(0.95f, 0.24f, 1.78f),
+                  apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
 
-    roof_ = world.spawn(glm::vec3(x_, 1.45f, z_), glm::vec3(2.1f, 0.6f, 1.7f));
-    world.setColor(roof_, glm::vec3(0.10f, 0.12f, 0.16f));
+    for (int i = 0; i < 2; ++i) {
+        const apex::f32 side = i == 0 ? -0.58f : 0.58f;
+        headlight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.74f, z_ + 2.08f),
+                             apex::Vec3(0.46f, 0.20f, 0.09f), apex::Vec3(1.0f, 0.97f, 0.82f),
+                             apex::Texture::White);
+        taillight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.78f, z_ - 2.08f),
+                             apex::Vec3(0.44f, 0.18f, 0.09f), apex::Vec3(0.85f, 0.12f, 0.10f),
+                             apex::Texture::White);
+    }
 
+    // Wheels: a black tyre plus a smaller metal hub, both cylinders turned so
+    // their axis becomes the axle (rotationZ = 90 degrees, set every frame).
     for (apex::u32 i = 0; i < 4; ++i) {
-        wheel_[i] = world.spawn(glm::vec3(x_, 0.35f, z_), glm::vec3(0.7f, 0.7f, 1.1f));
-        world.setColor(wheel_[i], glm::vec3(0.07f, 0.07f, 0.08f));
+        wheel_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.40f, z_),
+                         apex::Vec3(0.80f, 0.26f, 0.80f), apex::Vec3(0.13f, 0.13f, 0.14f),
+                         apex::Texture::White);
+        rim_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.40f, z_),
+                       apex::Vec3(0.48f, 0.28f, 0.48f), apex::Vec3(0.82f, 0.84f, 0.87f),
+                       apex::Texture::Metal);
     }
 
     restart();
@@ -134,23 +177,45 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
 
     const apex::f32 fx = std::sin(heading_);
     const apex::f32 fz = std::cos(heading_);
-    const apex::f32 rx = std::cos(heading_);  // right vector
+    const apex::f32 rx = std::cos(heading_);
     const apex::f32 rz = -std::sin(heading_);
 
-    world.setPosition(body_, glm::vec3(x_, 0.75f, z_));
-    world.setRotationY(body_, heading_);
+    auto place = [&](apex::u32 entity, apex::f32 side, apex::f32 forward, apex::f32 y) {
+        world.setPosition(entity, apex::Vec3(x_ + rx * side + fx * forward, y,
+                                             z_ + rz * side + fz * forward));
+        world.setRotationY(entity, heading_);
+    };
 
-    world.setPosition(roof_, glm::vec3(x_, 1.45f, z_));
-    world.setRotationY(roof_, heading_);
+    place(chassis_, 0.0f, 0.0f, 0.66f);
+    place(cabin_, 0.0f, -0.10f, 1.16f);
+    place(hood_, 0.0f, 1.45f, 0.84f);
+    place(trunk_, 0.0f, -1.62f, 0.88f);
+    place(headlight_[0], -0.58f, 2.08f, 0.74f);
+    place(headlight_[1], 0.58f, 2.08f, 0.74f);
+    place(taillight_[0], -0.58f, -2.08f, 0.78f);
+    place(taillight_[1], 0.58f, -2.08f, 0.78f);
 
-    // Front wheels steer visually, rear wheels stay aligned with the body.
-    const apex::f32 wheelRight[4] = {0.95f, -0.95f, 0.95f, -0.95f};
-    const apex::f32 wheelForward[4] = {1.35f, 1.35f, -1.35f, -1.35f};
+    const apex::f32 wheelSide[4] = {-0.96f, 0.96f, -0.96f, 0.96f};
+    const apex::f32 wheelForward[4] = {1.42f, 1.42f, -1.42f, -1.42f};
     for (apex::u32 i = 0; i < 4; ++i) {
-        const apex::f32 px = x_ + rx * wheelRight[i] + fx * wheelForward[i];
-        const apex::f32 pz = z_ + rz * wheelRight[i] + fz * wheelForward[i];
-        world.setPosition(wheel_[i], glm::vec3(px, 0.35f, pz));
-        world.setRotationY(wheel_[i], heading_ + (i < 2 ? steerAngle : 0.0f));
+        const apex::f32 px = x_ + rx * wheelSide[i] + fx * wheelForward[i];
+        const apex::f32 pz = z_ + rz * wheelSide[i] + fz * wheelForward[i];
+        const apex::f32 wheelYaw = heading_ + (i < 2 ? steerAngle : 0.0f);
+        const apex::u32 parts[2] = {wheel_[i], rim_[i]};
+        for (int p = 0; p < 2; ++p) {
+            world.setPosition(parts[p], apex::Vec3(px, 0.40f, pz));
+            world.setRotationY(parts[p], wheelYaw);
+            world.setRotationX(parts[p], wheelSpin_);
+            // Cylinder axis Y becomes the axle along X.
+            world.setRotationZ(parts[p], apex::kPi * 0.5f);
+        }
+    }
+
+    // Tail lights glow when braking.
+    const bool braking = engine.isKeyDown(apex::Key::S) || engine.isKeyDown(apex::Key::Down);
+    for (int i = 0; i < 2; ++i) {
+        world.setColor(taillight_[i], braking ? apex::Vec3(1.0f, 0.25f, 0.15f)
+                                              : apex::Vec3(0.45f, 0.10f, 0.10f));
     }
 }
 
@@ -158,8 +223,7 @@ void Drive::updateStatus(apex::Engine &engine) noexcept
 {
     const apex::u32 kmh = static_cast<apex::u32>(std::fabs(speed_) * 3.6f + 0.5f);
     std::snprintf(status_, sizeof(status_), "Vitesse: %u km/h | Distance: %u m | %s",
-                  static_cast<unsigned>(kmh),
-                  static_cast<unsigned>(distance_),
+                  static_cast<unsigned>(kmh), static_cast<unsigned>(distance_),
                   offRoad_ ? "HORS PISTE" : "PISTE");
     engine.setStatus(status_);
 }
@@ -170,7 +234,6 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         restart();
     }
 
-    // ---- Driver input.
     apex::f32 steerInput = 0.0f;
     if (engine.isKeyDown(apex::Key::A) || engine.isKeyDown(apex::Key::Left)) {
         steerInput -= 1.0f;
@@ -181,10 +244,9 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     const bool throttle = engine.isKeyDown(apex::Key::W) || engine.isKeyDown(apex::Key::Up);
     const bool brake = engine.isKeyDown(apex::Key::S) || engine.isKeyDown(apex::Key::Down);
 
-    // ---- Longitudinal forces: engine, brakes, drag.
+    // Longitudinal forces.
     apex::f32 acceleration = 0.0f;
     if (throttle) {
-        // Torque falls off near the top speed, like a real gearbox.
         acceleration += 16.0f * (1.0f - 0.55f * (speed_ / kMaxSpeed));
     }
     if (brake) {
@@ -192,50 +254,43 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     }
     acceleration -= 0.32f * speed_ + 0.012f * speed_ * std::fabs(speed_);
     speed_ += acceleration * dt;
-    speed_ = clampf(speed_, -kMaxReverse, kMaxSpeed);
+    speed_ = apex::clampf(speed_, -kMaxReverse, kMaxSpeed);
 
-    // ---- Grip: the road is the ellipse band around the centre line.
+    // Grip: the road is the ellipse band around the centre line.
     const apex::f32 q = std::sqrt((x_ * x_) / (kRadiusX * kRadiusX) +
                                   (z_ * z_) / (kRadiusZ * kRadiusZ));
     const apex::f32 radialOffset = (q - 1.0f) * kRadiusZ;
     offRoad_ = std::fabs(radialOffset) > kRoadWidth * 0.5f;
     if (offRoad_) {
-        // Grass: rolling resistance climbs, the car sinks toward standstill.
-        speed_ *= 1.0f - clampf(1.8f * dt, 0.0f, 1.0f);
+        speed_ *= 1.0f - apex::clampf(1.8f * dt, 0.0f, 1.0f);
     }
 
-    // ---- Steering: less lock at speed, then the bicycle model turns the body.
+    // Steering and the bicycle model.
     const apex::f32 steerAngle = steerInput * 0.55f / (1.0f + std::fabs(speed_) * 0.06f);
     if (std::fabs(speed_) > 0.2f) {
         heading_ += (speed_ / kWheelbase) * std::tan(steerAngle) * dt;
-        if (heading_ > kPi) {
-            heading_ -= 2.0f * kPi;
-        } else if (heading_ < -kPi) {
-            heading_ += 2.0f * kPi;
-        }
     }
 
-    // ---- Integrate the position along the heading.
     const apex::f32 fx = std::sin(heading_);
     const apex::f32 fz = std::cos(heading_);
     x_ += fx * speed_ * dt;
     z_ += fz * speed_ * dt;
     distance_ += std::fabs(speed_) * dt;
+    wheelSpin_ += speed_ * dt * 2.0f;
 
-    // ---- Keep the car inside the world: the ground quad ends at 60 units.
-    x_ = clampf(x_, -58.0f, 58.0f);
-    z_ = clampf(z_, -58.0f, 58.0f);
+    x_ = apex::clampf(x_, -60.0f, 60.0f);
+    z_ = apex::clampf(z_, -60.0f, 60.0f);
 
     updateCarVisuals(engine, steerAngle);
 
-    // ---- Third-person camera: smoothed chase, always looking ahead of the car.
+    // Third-person chase camera.
     const apex::f32 follow = 1.0f - std::exp(-9.0f * dt);
-    cameraX_ += ((x_ - fx * 9.0f) - cameraX_) * follow;
-    cameraZ_ += ((z_ - fz * 9.0f) - cameraZ_) * follow;
-    cameraY_ += (4.8f - cameraY_) * follow;
+    cameraX_ += ((x_ - fx * 8.5f) - cameraX_) * follow;
+    cameraZ_ += ((z_ - fz * 8.5f) - cameraZ_) * follow;
+    cameraY_ += (3.8f - cameraY_) * follow;
 
-    engine.camera().lookFrom(glm::vec3(cameraX_, cameraY_, cameraZ_),
-                             glm::vec3(x_ + fx * 4.0f, 1.2f, z_ + fz * 4.0f));
+    engine.camera().lookFrom(apex::Vec3(cameraX_, cameraY_, cameraZ_),
+                             apex::Vec3(x_ + fx * 4.0f, 1.2f, z_ + fz * 4.0f));
 
     updateStatus(engine);
 }
@@ -246,8 +301,10 @@ int main()
 {
     apex::Config config;
     config.title = "ApexCore | Drive";
-    config.width = 1280;
-    config.height = 720;
+    config.width = 960;
+    config.height = 540;
+    config.renderWidth = 640;
+    config.renderHeight = 360;
     config.entityCapacity = kEntityCapacity;
 
     apex::Engine engine;
