@@ -9,6 +9,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <cstring>
+
 namespace apex::platform {
 
 namespace {
@@ -74,6 +76,13 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
 
 void Window::destroy() noexcept
 {
+    if (memoryDc_ != nullptr) {
+        if (bitmap_ != nullptr) {
+            SelectObject(static_cast<HDC>(memoryDc_), nullptr);
+        }
+        DeleteDC(static_cast<HDC>(memoryDc_));
+        memoryDc_ = nullptr;
+    }
     if (bitmap_ != nullptr) {
         DeleteObject(static_cast<HBITMAP>(bitmap_));
         bitmap_ = nullptr;
@@ -260,11 +269,133 @@ u32 *Window::backBuffer(u32 width, u32 height) noexcept
         return nullptr;
     }
 
+    // A memory DC with the DIB selected lets GDI draw the editor overlay
+    // straight into the same pixels the rasterizer writes: still zero copy.
+    if (memoryDc_ == nullptr) {
+        HDC memory = CreateCompatibleDC(static_cast<HDC>(deviceContext_));
+        if (memory != nullptr) {
+            SelectObject(memory, bitmap);
+            memoryDc_ = memory;
+        }
+    } else {
+        SelectObject(static_cast<HDC>(memoryDc_), bitmap);
+    }
+
     bitmap_ = bitmap;
     bits_ = static_cast<u32 *>(pixels);
     bufferWidth_ = width;
     bufferHeight_ = height;
     return bits_;
+}
+
+void Window::fillRect(i32 x, i32 y, i32 width, i32 height, u32 rgb) noexcept
+{
+    if (memoryDc_ == nullptr || width <= 0 || height <= 0) {
+        return;
+    }
+    RECT rect{};
+    rect.left = x;
+    rect.top = y;
+    rect.right = x + width;
+    rect.bottom = y + height;
+    HBRUSH brush = CreateSolidBrush(RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
+    FillRect(static_cast<HDC>(memoryDc_), &rect, brush);
+    DeleteObject(brush);
+}
+
+namespace {
+
+// One cached font per size, regular and bold: creating an HFONT per string
+// would cost more than the drawing itself.
+HFONT fontFor(i32 pixelSize, bool bold) noexcept
+{
+    struct CachedFont {
+        i32 size = 0;
+        bool bold = false;
+        HFONT font = nullptr;
+    };
+    static CachedFont cache[8]{};
+    static u32 next = 0;
+
+    for (u32 i = 0; i < 8; ++i) {
+        if (cache[i].font != nullptr && cache[i].size == pixelSize && cache[i].bold == bold) {
+            return cache[i].font;
+        }
+    }
+
+    LOGFONTW logFont{};
+    logFont.lfHeight = -pixelSize;
+    logFont.lfWeight = bold ? FW_BOLD : FW_NORMAL;
+    // Antialiased avoids the slow ClearType path when drawing into a DIB.
+    logFont.lfQuality = ANTIALIASED_QUALITY;
+    logFont.lfCharSet = DEFAULT_CHARSET;
+    const wchar_t name[] = L"Consolas";
+    for (u32 i = 0; i < 8 && name[i] != L'\0'; ++i) {
+        logFont.lfFaceName[i] = name[i];
+    }
+
+    HFONT font = CreateFontIndirectW(&logFont);
+    cache[next % 8] = CachedFont{pixelSize, bold, font};
+    ++next;
+    return font;
+}
+
+} // namespace
+
+void Window::drawText(i32 x, i32 y, u32 rgb, const char *text, i32 pixelSize,
+                      bool bold) noexcept
+{
+    if (memoryDc_ == nullptr || text == nullptr || pixelSize <= 0) {
+        return;
+    }
+    HDC dc = static_cast<HDC>(memoryDc_);
+    HFONT font = fontFor(pixelSize, bold);
+    HGDIOBJ previous = font != nullptr ? SelectObject(dc, font) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
+    TextOutA(dc, x, y, text, static_cast<int>(std::strlen(text)));
+    if (previous != nullptr) {
+        SelectObject(dc, previous);
+    }
+}
+
+i32 Window::textWidth(const char *text, i32 pixelSize) const noexcept
+{
+    if (memoryDc_ == nullptr || text == nullptr) {
+        return 0;
+    }
+    HDC dc = static_cast<HDC>(memoryDc_);
+    HFONT font = fontFor(pixelSize, false);
+    HGDIOBJ previous = font != nullptr ? SelectObject(dc, font) : nullptr;
+    SIZE size{};
+    GetTextExtentPoint32A(dc, text, static_cast<int>(std::strlen(text)), &size);
+    if (previous != nullptr) {
+        SelectObject(dc, previous);
+    }
+    return size.cx;
+}
+
+void Window::onChar(u32 codepoint) noexcept
+{
+    if (codepoint == 0 || codepoint > 126) {
+        return;
+    }
+    const u32 next = (charHead_ + 1u) % 256u;
+    if (next == charTail_) {
+        return; // queue full: drop the newest char, never block
+    }
+    charQueue_[charHead_] = static_cast<char>(codepoint);
+    charHead_ = next;
+}
+
+char Window::nextChar() noexcept
+{
+    if (charTail_ == charHead_) {
+        return 0;
+    }
+    const char value = charQueue_[charTail_];
+    charTail_ = (charTail_ + 1u) % 256u;
+    return value;
 }
 
 void Window::present() noexcept
@@ -354,6 +485,9 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
         return 0;
     case WM_MBUTTONUP:
         self->onMouseButton(2, false);
+        return 0;
+    case WM_CHAR:
+        self->onChar(static_cast<u32>(wparam));
         return 0;
     default:
         break;
