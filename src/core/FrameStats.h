@@ -30,9 +30,10 @@ private:
     u32 fps_ = 0;
 };
 
-// Writes "ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo" into out.
+// Writes "ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo" into out,
+// followed by " | <status>" when a game provides a status line.
 // snprintf writes into a caller-provided stack buffer: no std::string, no heap.
 void formatWindowTitle(char *out, usize capacity, u32 fps, f32 frameMs,
-                       usize arenaBytes) noexcept;
+                       usize arenaBytes, const char *status = nullptr) noexcept;
 
 } // namespace apex::core
