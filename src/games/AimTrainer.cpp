@@ -1,40 +1,50 @@
 // ApexAimTrainer: first-person aim trainer written with the public API.
 //
-// Mouse look (cursor captured), click to shoot, six targets that respawn on a
-// hit, a 60 second session and a status line in the title bar.
-// Click to shoot, R to restart the session, Escape to quit.
+// The pistol is a small assembly of textured boxes attached to the camera; the
+// targets are textured spheres on an asphalt range. Mouse look, click to shoot,
+// 60 second session, score and accuracy in the title bar.
 
 #include <cmath>
 #include <cstdio>
-
-#include <glm/geometric.hpp>
 
 #include "apex/ApexCore.h"
 
 namespace {
 
-constexpr apex::u32 kEntityCapacity = 32;
+constexpr apex::u32 kEntityCapacity = 128;
 constexpr apex::u32 kTargetCount = 6;
 constexpr apex::f32 kSensitivity = 0.0022f;
 constexpr apex::f32 kSessionSeconds = 60.0f;
-constexpr glm::vec3 kEye(0.0f, 1.7f, 0.0f);
+constexpr apex::f32 kFlashSeconds = 0.05f;
+constexpr apex::Vec3 kEye(0.0f, 1.7f, 0.0f);
 
-// Deterministic spread, same positions on every run.
-apex::f32 hash01(apex::u32 index, apex::u32 salt) noexcept
+struct Basis {
+    apex::Vec3 forward;
+    apex::Vec3 right;
+    apex::Vec3 up;
+};
+
+Basis cameraBasis(apex::f32 yaw, apex::f32 pitch) noexcept
 {
-    apex::u32 x = index * 747796405u + salt * 2891336453u;
-    x ^= x >> 16;
-    x *= 2246822519u;
-    x ^= x >> 13;
-    x *= 3266489917u;
-    x ^= x >> 16;
-    return static_cast<apex::f32>(x & 0x00FFFFFFu) / static_cast<apex::f32>(0x01000000u);
+    const apex::f32 cp = std::cos(pitch);
+    const apex::f32 sp = std::sin(pitch);
+    const apex::f32 cy = std::cos(yaw);
+    const apex::f32 sy = std::sin(yaw);
+
+    Basis basis;
+    basis.forward = apex::Vec3(-sy * cp, sp, -cy * cp);
+    basis.right = apex::Vec3(cy, 0.0f, -sy);
+    basis.up = apex::normalize(apex::cross(basis.right, basis.forward));
+    return basis;
 }
 
+// A target is a red ball with a white bullseye ball in front: two entities that
+// read as a shooting target from the firing line.
 struct Target {
-    glm::vec3 position{0.0f};
+    apex::Vec3 position{0.0f};
     apex::f32 radius = 0.5f;
-    apex::u32 entity = apex::World::kInvalidEntity;
+    apex::u32 ball = apex::World::kInvalidEntity;
+    apex::u32 bullseye = apex::World::kInvalidEntity;
 };
 
 class AimTrainer final : public apex::Game {
@@ -44,13 +54,15 @@ public:
 
 private:
     void placeTarget(apex::Engine &engine, apex::u32 index) noexcept;
+    void spawnWeapon(apex::Engine &engine) noexcept;
+    void updateWeapon(apex::Engine &engine, const Basis &basis) noexcept;
     void restart(apex::Engine &engine) noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
-    [[nodiscard]] glm::vec3 forward() const noexcept;
 
     apex::f32 yaw_ = 0.0f;
     apex::f32 pitch_ = 0.0f;
     apex::f32 time_ = 0.0f;
+    apex::f32 flashTimer_ = 0.0f;
     apex::u32 score_ = 0;
     apex::u32 hits_ = 0;
     apex::u32 shots_ = 0;
@@ -58,14 +70,76 @@ private:
     apex::u32 spawnCounter_ = 0;
 
     Target targets_[kTargetCount]{};
-    apex::u32 crosshair_ = apex::World::kInvalidEntity;
+
+    // Weapon parts.
+    apex::u32 slide_ = apex::World::kInvalidEntity;
+    apex::u32 barrel_ = apex::World::kInvalidEntity;
+    apex::u32 grip_ = apex::World::kInvalidEntity;
+    apex::u32 sight_ = apex::World::kInvalidEntity;
+    apex::u32 flash_ = apex::World::kInvalidEntity;
+
     char status_[96]{};
 };
 
-glm::vec3 AimTrainer::forward() const noexcept
+void AimTrainer::spawnWeapon(apex::Engine &engine) noexcept
 {
-    const apex::f32 cp = std::cos(pitch_);
-    return glm::vec3(std::sin(yaw_) * cp, std::sin(pitch_), -std::cos(yaw_) * cp);
+    apex::World &world = engine.world();
+
+    auto part = [&](apex::Mesh mesh, apex::Vec3 position, apex::Vec3 size,
+                    apex::Vec3 color, apex::Texture texture) -> apex::u32 {
+        const apex::u32 index = world.spawn(mesh, position, size);
+        world.setColor(index, color);
+        world.setTexture(index, texture);
+        return index;
+    };
+
+    // Dark gunmetal, light grey slide, wood grip.
+    slide_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.062f, 0.080f, 0.26f),
+                  apex::Vec3(0.30f, 0.32f, 0.36f), apex::Texture::Metal);
+    barrel_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.036f, 0.036f, 0.30f),
+                   apex::Vec3(0.14f, 0.15f, 0.17f), apex::Texture::Metal);
+    grip_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.058f, 0.150f, 0.095f),
+                 apex::Vec3(0.48f, 0.32f, 0.20f), apex::Texture::Wood);
+    sight_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.012f, 0.018f, 0.018f),
+                  apex::Vec3(0.85f, 0.75f, 0.30f), apex::Texture::White);
+    flash_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.0f),
+                  apex::Vec3(1.0f, 0.85f, 0.35f), apex::Texture::White);
+}
+
+void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
+{
+    apex::World &world = engine.world();
+
+    const apex::Vec3 root = kEye + basis.forward * 0.52f + basis.right * 0.19f -
+                            basis.up * 0.20f;
+
+    // The slide points along the view axis: rotationY then rotationX match the
+    // camera basis used to build `forward`.
+    world.setPosition(slide_, root + basis.forward * 0.16f);
+    world.setRotationY(slide_, yaw_);
+    world.setRotationX(slide_, pitch_);
+
+    world.setPosition(barrel_, root + basis.forward * 0.30f);
+    world.setRotationY(barrel_, yaw_);
+    world.setRotationX(barrel_, pitch_);
+
+    world.setPosition(grip_, root - basis.forward * 0.02f - basis.up * 0.13f);
+    world.setRotationY(grip_, yaw_);
+    world.setRotationX(grip_, pitch_ + 0.35f);
+
+    world.setPosition(sight_, root + basis.forward * 0.28f + basis.up * 0.07f);
+    world.setRotationY(sight_, yaw_);
+    world.setRotationX(sight_, pitch_);
+
+    // Muzzle flash: the box is scaled up for a few frames after a shot.
+    if (flashTimer_ > 0.0f) {
+        flashTimer_ -= engine.frameMs() * 0.001f;
+        world.setPosition(flash_, root + basis.forward * 0.50f + basis.up * 0.015f);
+        world.setScale(flash_, apex::Vec3(0.16f));
+        world.setRotationY(flash_, yaw_ + flashTimer_ * 40.0f);
+    } else {
+        world.setScale(flash_, apex::Vec3(0.0f));
+    }
 }
 
 void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
@@ -73,25 +147,31 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
     Target &target = targets_[index];
     const apex::u32 seed = spawnCounter_++;
 
-    // Always in front of the player: z between -12 and -30.
-    target.position = glm::vec3(-14.0f + 28.0f * hash01(seed, 1u),
-                                0.6f + 7.0f * hash01(seed, 2u),
-                                -12.0f - 18.0f * hash01(seed, 3u));
-    target.radius = 0.40f + 0.45f * hash01(seed, 4u);
+    target.position = apex::Vec3(-8.0f + 16.0f * apex::hash01(seed, 1u),
+                                 0.9f + 4.5f * apex::hash01(seed, 2u),
+                                 -8.0f - 10.0f * apex::hash01(seed, 3u));
+    target.radius = 0.45f + 0.40f * apex::hash01(seed, 4u);
+
+    const apex::Vec3 bullseyePosition = target.position + apex::Vec3(0.0f, 0.0f,
+                                                                     target.radius * 0.72f);
 
     apex::World &world = engine.world();
-    if (target.entity == apex::World::kInvalidEntity) {
-        target.entity = world.spawn(target.position, glm::vec3(target.radius * 2.0f));
-    } else {
-        world.setPosition(target.entity, target.position);
-        world.setScale(target.entity, glm::vec3(target.radius * 2.0f));
-    }
+    if (target.ball == apex::World::kInvalidEntity) {
+        target.ball = world.spawn(apex::Mesh::Sphere, target.position,
+                                  apex::Vec3(target.radius * 2.0f));
+        world.setTexture(target.ball, apex::Texture::White);
+        world.setColor(target.ball, apex::Vec3(0.88f, 0.16f, 0.13f));
 
-    // Each target gets its own colour so a hit is easy to confirm.
-    const apex::f32 r = 0.35f + 0.65f * hash01(seed, 5u);
-    const apex::f32 g = 0.35f + 0.65f * hash01(seed, 6u);
-    const apex::f32 b = 0.65f + 0.35f * hash01(seed, 7u);
-    world.setColor(target.entity, glm::vec3(r, g, b));
+        target.bullseye = world.spawn(apex::Mesh::Sphere, bullseyePosition,
+                                      apex::Vec3(target.radius * 0.9f));
+        world.setTexture(target.bullseye, apex::Texture::White);
+        world.setColor(target.bullseye, apex::Vec3(0.96f, 0.95f, 0.90f));
+    } else {
+        world.setPosition(target.ball, target.position);
+        world.setScale(target.ball, apex::Vec3(target.radius * 2.0f));
+        world.setPosition(target.bullseye, bullseyePosition);
+        world.setScale(target.bullseye, apex::Vec3(target.radius * 0.9f));
+    }
 }
 
 void AimTrainer::restart(apex::Engine &engine) noexcept
@@ -119,22 +199,37 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
 
 void AimTrainer::onStart(apex::Engine &engine) noexcept
 {
-    engine.setGridVisible(false);
-    engine.setClearColor(glm::vec3(0.035f, 0.045f, 0.075f));
+    engine.setClearColor(apex::Vec3(0.13f, 0.15f, 0.19f));
     engine.camera().setPerspective(70.0f);
     engine.setMouseCaptured(true);
 
     apex::World &world = engine.world();
+
+    // Range: asphalt floor, brick back wall, concrete side walls.
+    const apex::u32 floor = world.spawn(apex::Mesh::Quad, apex::Vec3(0.0f, 0.0f, -12.0f),
+                                        apex::Vec3(70.0f, 1.0f, 70.0f));
+    world.setTexture(floor, apex::Texture::Asphalt);
+    world.setColor(floor, apex::Vec3(0.85f, 0.85f, 0.88f));
+
+    const apex::u32 backWall = world.spawn(apex::Mesh::Box, apex::Vec3(0.0f, 6.0f, -36.0f),
+                                           apex::Vec3(46.0f, 12.0f, 0.8f));
+    world.setTexture(backWall, apex::Texture::Brick);
+    world.setColor(backWall, apex::Vec3(0.95f, 0.90f, 0.85f));
+
+    for (int side = -1; side <= 1; side += 2) {
+        const apex::u32 wall = world.spawn(
+            apex::Mesh::Box, apex::Vec3(static_cast<apex::f32>(side) * 22.0f, 4.0f, -14.0f),
+            apex::Vec3(0.8f, 8.0f, 46.0f));
+        world.setTexture(wall, apex::Texture::Metal);
+        world.setColor(wall, apex::Vec3(0.55f, 0.57f, 0.60f));
+    }
 
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
         targets_[i] = Target{};
         placeTarget(engine, i);
     }
 
-    // The crosshair is a tiny box planted in front of the eye: it always sits
-    // on the aim axis, so no UI library is needed.
-    crosshair_ = world.spawn(glm::vec3(0.0f, 0.0f, -0.7f), glm::vec3(0.012f));
-    world.setColor(crosshair_, glm::vec3(1.0f, 0.95f, 0.6f));
+    spawnWeapon(engine);
 }
 
 void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
@@ -145,32 +240,27 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         restart(engine);
     }
 
-    // ---- Mouse look: pixels to radians, pitch clamped so the view never flips.
-    const glm::vec2 delta = engine.mouseDelta();
+    const apex::Vec2 delta = engine.mouseDelta();
     yaw_ += delta.x * kSensitivity;
     pitch_ -= delta.y * kSensitivity;
-    const apex::f32 pitchLimit = 1.35f;
-    pitch_ = pitch_ < -pitchLimit ? -pitchLimit : (pitch_ > pitchLimit ? pitchLimit : pitch_);
+    pitch_ = apex::clampf(pitch_, -1.35f, 1.35f);
 
-    const glm::vec3 aim = forward();
-    engine.camera().lookFrom(kEye, kEye + aim);
+    const Basis basis = cameraBasis(yaw_, pitch_);
+    engine.camera().lookFrom(kEye, kEye + basis.forward);
+    updateWeapon(engine, basis);
 
-    // Crosshair kept 0.7 m in front of the eye.
-    world.setPosition(crosshair_, kEye + aim * 0.7f);
-
-    // ---- Shooting: the closest target whose angular radius contains the aim.
     if (engine.mouseClicked(apex::MouseButton::Left)) {
         ++shots_;
         apex::f32 bestDistance = 1.0e30f;
         apex::u32 bestIndex = kTargetCount;
 
         for (apex::u32 i = 0; i < kTargetCount; ++i) {
-            const glm::vec3 toTarget = targets_[i].position - kEye;
-            const apex::f32 distance = glm::length(toTarget);
+            const apex::Vec3 toTarget = targets_[i].position - kEye;
+            const apex::f32 distance = apex::length(toTarget);
             if (distance < 0.5f) {
                 continue;
             }
-            const apex::f32 cosAngle = glm::dot(toTarget / distance, aim);
+            const apex::f32 cosAngle = apex::dot(toTarget / distance, basis.forward);
             const apex::f32 angularRadius = std::atan(targets_[i].radius / distance);
             if (cosAngle > std::cos(angularRadius) && distance < bestDistance) {
                 bestDistance = distance;
@@ -178,14 +268,15 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
             }
         }
 
+        flashTimer_ = kFlashSeconds;
         if (bestIndex < kTargetCount) {
             ++hits_;
             ++score_;
             placeTarget(engine, bestIndex);
         }
+        (void)world;
     }
 
-    // ---- 60 second session.
     time_ += dt;
     if (time_ >= kSessionSeconds) {
         if (score_ > best_) {
@@ -206,8 +297,10 @@ int main()
 {
     apex::Config config;
     config.title = "ApexCore | Aim Trainer";
-    config.width = 1280;
-    config.height = 720;
+    config.width = 960;
+    config.height = 540;
+    config.renderWidth = 640;
+    config.renderHeight = 360;
     config.entityCapacity = kEntityCapacity;
 
     apex::Engine engine;
