@@ -30,6 +30,11 @@ struct Engine::Impl {
     math::Camera camera;
     core::FixedTimestep timestep{apex::kFixedTimestep};
     core::FrameStats stats;
+
+    // Game-provided title suffix, copied so no pointer outlives the call.
+    char status[96]{};
+    u32 viewportWidth = 0;
+    u32 viewportHeight = 0;
 };
 
 Engine::~Engine()
@@ -128,6 +133,15 @@ bool Engine::run(Game &game) noexcept
             engine.window.requestClose();
         }
 
+        // Window resize: the camera keeps the pixels square.
+        const u32 width = engine.window.width();
+        const u32 height = engine.window.height();
+        if (width != engine.viewportWidth || height != engine.viewportHeight) {
+            engine.viewportWidth = width;
+            engine.viewportHeight = height;
+            engine.camera.setAspect(static_cast<f32>(width) / static_cast<f32>(height));
+        }
+
         engine.timestep.beginFrame();
 
         // Simulation: zero or more exact 1/60 s steps.
@@ -144,7 +158,8 @@ bool Engine::run(Game &game) noexcept
         engine.stats.sample(engine.timestep.frameSeconds());
         if (engine.stats.titleDue()) {
             core::formatWindowTitle(title, sizeof(title), engine.stats.fps(),
-                                    engine.stats.frameMs(), engine.arena.used());
+                                    engine.stats.frameMs(), engine.arena.used(),
+                                    engine.status);
             engine.window.setTitle(title);
         }
     }
@@ -165,6 +180,31 @@ bool Engine::isKeyDown(Key key) const noexcept
     return impl_ != nullptr && impl_->window.isKeyPressed(static_cast<int>(key));
 }
 
+void Engine::setMouseCaptured(bool captured) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->window.setCursorCaptured(captured);
+    }
+}
+
+glm::vec2 Engine::mouseDelta() const noexcept
+{
+    if (impl_ == nullptr) {
+        return glm::vec2(0.0f);
+    }
+    return glm::vec2(impl_->window.mouseDeltaX(), impl_->window.mouseDeltaY());
+}
+
+bool Engine::isMouseDown(MouseButton button) const noexcept
+{
+    return impl_ != nullptr && impl_->window.isMouseButtonDown(static_cast<int>(button));
+}
+
+bool Engine::mouseClicked(MouseButton button) const noexcept
+{
+    return impl_ != nullptr && impl_->window.wasMouseButtonPressed(static_cast<int>(button));
+}
+
 World &Engine::world() noexcept
 {
     return impl_->world;
@@ -173,6 +213,39 @@ World &Engine::world() noexcept
 Camera &Engine::camera() noexcept
 {
     return impl_->camera;
+}
+
+void Engine::setGridVisible(bool visible) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->renderer.setGridVisible(visible);
+    }
+}
+
+void Engine::setClearColor(glm::vec3 rgb) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->renderer.setClearColor(rgb.r, rgb.g, rgb.b);
+    }
+}
+
+void Engine::setStatus(const char *text) noexcept
+{
+    if (impl_ == nullptr) {
+        return;
+    }
+
+    // Plain copy into a fixed buffer: no std::string, no allocation, and the
+    // caller can pass a stack buffer that dies right after the call.
+    char *dst = impl_->status;
+    constexpr usize capacity = sizeof(impl_->status);
+    usize i = 0;
+    if (text != nullptr) {
+        for (; text[i] != '\0' && i + 1 < capacity; ++i) {
+            dst[i] = text[i];
+        }
+    }
+    dst[i] = '\0';
 }
 
 u32 Engine::fps() const noexcept
