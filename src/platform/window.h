@@ -48,17 +48,32 @@ public:
     // Sends the back buffer to the screen, scaled to the client area.
     void present() noexcept;
 
+    // 2D overlay, drawn into the back buffer after the renderer. Used by the
+    // editor (panels, text) and available for game HUDs. Colours are 0x00RRGGBB.
+    void fillRect(i32 x, i32 y, i32 width, i32 height, u32 rgb) noexcept;
+    void drawText(i32 x, i32 y, u32 rgb, const char *text, i32 pixelSize, bool bold) noexcept;
+    [[nodiscard]] i32 textWidth(const char *text, i32 pixelSize) const noexcept;
+
+    // Typed characters (WM_CHAR), ASCII only, 0 when the queue is empty.
+    [[nodiscard]] char nextChar() noexcept;
+
     // OS callback entry points. The platform message procedure calls these;
     // the engine never does.
     void onResize(u32 width, u32 height) noexcept;
     void onKey(int virtualKey, bool down) noexcept;
     void onMouseButton(int button, bool down) noexcept;
+    void onChar(u32 codepoint) noexcept;
 
 private:
     void *handle_ = nullptr;      // HWND
     void *deviceContext_ = nullptr; // HDC
     void *bitmap_ = nullptr;      // HBITMAP
+    void *memoryDc_ = nullptr;    // HDC holding the DIB, for overlay drawing
     u32 *bits_ = nullptr;         // DIB pixels
+
+    char charQueue_[256]{};
+    u32 charHead_ = 0;
+    u32 charTail_ = 0;
 
     u32 width_ = 0;
     u32 height_ = 0;
