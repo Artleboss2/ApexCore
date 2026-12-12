@@ -2,50 +2,45 @@
 
 // ApexCore public API.
 //
-// Everything a game needs is in this header:
-//   apex::Config  window size, title, entity capacity, arena size
+//   apex::Config  window size, internal render size, entity capacity, arena
 //   apex::Game    the interface you implement (three callbacks)
-//   apex::Engine  owner of the window, renderer, world and fixed-step loop
-//   apex::World   the scene storage (structure of arrays)
+//   apex::Engine  window, renderer, world and fixed-step loop owner
+//   apex::World   scene storage (structure of arrays)
 //   apex::Camera  one camera, perspective or orthographic
 //
 // Rules for game code:
 //   * onFixedUpdate receives a constant delta (1/60 s): the simulation is
 //     deterministic and must not read the wall clock.
-//   * no new / malloc / std::vector / std::string inside the callbacks. The
-//     world capacity is fixed at start-up: spawn() returns kInvalidEntity when
-//     it is full.
-//   * an entity is a box. Scale it to build platforms, walls, targets, cars.
+//   * no new / malloc / std::vector / std::string inside the callbacks.
+//   * entities are boxes, spheres, cylinders or quads. Scale them to build
+//     platforms, targets, cars and props.
 
-#include <glm/vec2.hpp>
-#include <glm/vec3.hpp>
-
-#include "core/Types.h"
-#include "core/World.h"
-#include "math/Camera.h"
+#include "core/camera.h"
+#include "core/math.h"
+#include "core/types.h"
+#include "core/world.h"
+#include "renderer/mesh.h"
 
 namespace apex {
 
-// Short names for game code. The classes themselves live in their module
-// namespace (core::World, math::Camera).
-using World = core::World;
-using Camera = math::Camera;
+// Short names for game code.
+using Mesh = renderer::MeshId;
+using Texture = renderer::TextureId;
 
-// Keys a game usually needs. The values are the GLFW key codes, so any other
-// GLFW key can be passed as a plain integer.
+// Virtual key codes, the same values the Win32 window reports.
 enum class Key : int {
-    Space = 32,
-    A = 65,
-    D = 68,
-    P = 80,
-    R = 82,
-    S = 83,
-    W = 87,
-    Left = 263,
-    Right = 262,
-    Up = 265,
-    Down = 264,
-    Escape = 256,
+    Escape = 0x1B,
+    Space = 0x20,
+    Left = 0x25,
+    Up = 0x26,
+    Right = 0x27,
+    Down = 0x28,
+    A = 0x41,
+    D = 0x44,
+    P = 0x50,
+    R = 0x52,
+    S = 0x53,
+    W = 0x57,
 };
 
 enum class MouseButton : int {
@@ -56,12 +51,14 @@ enum class MouseButton : int {
 
 struct Config {
     const char *title = "ApexCore";
-    u32 width = 1280;
-    u32 height = 720;
-    // Upper bound of the scene. Every array is allocated once, at this size.
+    u32 width = 960;
+    u32 height = 540;
+    // Internal resolution of the software rasterizer. The window blit scales
+    // it to the real window, so a laptop can render at 480p and display 1080p.
+    u32 renderWidth = 640;
+    u32 renderHeight = 360;
     u32 entityCapacity = 1024;
-    // Linear memory reserved for the whole engine lifetime.
-    usize arenaBytes = 8u * 1024u * 1024u;
+    usize arenaBytes = 16u * 1024u * 1024u;
 };
 
 class Engine;
@@ -71,18 +68,11 @@ class Game {
 public:
     virtual ~Game() = default;
 
-    // Called once, after the window and the renderer are ready.
     virtual void onStart(Engine &) noexcept {}
-
-    // Called 60 times per second with a constant delta, before the frame is
-    // drawn. Write positions, rotations, scales and colours here.
     virtual void onFixedUpdate(Engine &, f32) noexcept = 0;
-
-    // Called once, just before the engine releases its resources.
     virtual void onShutdown(Engine &) noexcept {}
 };
 
-// Engine owner. One instance drives one window and one loop.
 class Engine {
 public:
     Engine() = default;
@@ -91,47 +81,33 @@ public:
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;
 
-    // Creates the window, the OpenGL 4.5 core context and the arena, then
-    // uploads the engine geometry. Returns false with a message on stderr.
     [[nodiscard]] bool init(const Config &config) noexcept;
     void shutdown() noexcept;
 
-    // Calls onStart(), then loops (fixed 60 Hz simulation, uncapped rendering)
-    // until the window closes or quit() is called, then calls onShutdown().
-    // Returns false when the engine is not initialised.
+    // Calls onStart(), loops until the window closes, then onShutdown().
     [[nodiscard]] bool run(Game &game) noexcept;
 
     void quit() noexcept;
     [[nodiscard]] bool isKeyDown(Key key) const noexcept;
 
-    // Mouse: delta in pixels since the previous frame, buttons with edge
-    // detection, and a cursor capture for first-person aiming.
     void setMouseCaptured(bool captured) noexcept;
-    [[nodiscard]] glm::vec2 mouseDelta() const noexcept;
+    [[nodiscard]] Vec2 mouseDelta() const noexcept;
     [[nodiscard]] bool isMouseDown(MouseButton button) const noexcept;
     [[nodiscard]] bool mouseClicked(MouseButton button) const noexcept;
 
     [[nodiscard]] World &world() noexcept;
     [[nodiscard]] Camera &camera() noexcept;
 
-    // Presentation. The grid suits 3D scenes; a 2D side view turns it off.
-    void setGridVisible(bool visible) noexcept;
-    void setClearColor(glm::vec3 rgb) noexcept;
-
-    // Short game status (score, timer, speed) shown in the title bar after the
-    // monitor values. Copied at once: the buffer can be a stack buffer.
+    void setClearColor(Vec3 rgb) noexcept;
     void setStatus(const char *text) noexcept;
 
-    // Live monitor, refreshed about five times per second in the title bar.
     [[nodiscard]] u32 fps() const noexcept;
     [[nodiscard]] f32 frameMs() const noexcept;
     [[nodiscard]] usize arenaUsedBytes() const noexcept;
+    [[nodiscard]] const char *renderMode() const noexcept;
     [[nodiscard]] const Config &config() const noexcept;
 
 private:
-    // The engine internals (window, renderer, world, timers) stay out of this
-    // header: game code does not need the OpenGL headers, and the layout of the
-    // renderer stays private.
     struct Impl;
     Impl *impl_ = nullptr;
 };
