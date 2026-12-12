@@ -82,6 +82,13 @@ target_compile_options(ApexCore PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
+# Editor: scene text on the right, live 3D viewport on the left, F5 to reload.
+add_executable(ApexEditor src/editor/Editor.cpp)
+target_link_libraries(ApexEditor PRIVATE apexcore)
+target_compile_options(ApexEditor PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
 set(APEX_GAMES
   Platformer   # 2D side-scrolling platformer, orthographic camera
   AimTrainer   # first-person aim trainer with a pistol, captured cursor
