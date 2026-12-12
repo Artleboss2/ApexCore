@@ -37,6 +37,7 @@ enum class Key : int {
     Down = 0x28,
     A = 0x41,
     D = 0x44,
+    F5 = 0x74,
     P = 0x50,
     R = 0x52,
     S = 0x53,
@@ -70,6 +71,8 @@ public:
 
     virtual void onStart(Engine &) noexcept {}
     virtual void onFixedUpdate(Engine &, f32) noexcept = 0;
+    // Called after the 3D frame and before the window blit: draw the HUD here.
+    virtual void onOverlay(Engine &) noexcept {}
     virtual void onShutdown(Engine &) noexcept {}
 };
 
@@ -100,6 +103,14 @@ public:
 
     void setClearColor(Vec3 rgb) noexcept;
     void setStatus(const char *text) noexcept;
+
+    // 2D overlay in back-buffer pixels (same space as the rasterizer).
+    void fillRect(i32 x, i32 y, i32 width, i32 height, Vec3 color) noexcept;
+    void drawText(i32 x, i32 y, Vec3 color, const char *text, i32 pixelSize,
+                  bool bold = false) noexcept;
+    [[nodiscard]] i32 textWidth(const char *text, i32 pixelSize) const noexcept;
+    // Next typed character, 0 when there is none (text fields, editors).
+    [[nodiscard]] char nextChar() noexcept;
 
     [[nodiscard]] u32 fps() const noexcept;
     [[nodiscard]] f32 frameMs() const noexcept;
