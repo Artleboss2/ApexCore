@@ -41,13 +41,88 @@ l'application s'arrête sur un message explicite.
 ## Arborescence
 
 ```
-src/core       boucle à pas fixe, fenêtre, monde SoA, moniteur de frame
+include/apex   API publique : ApexCore.h (Config, Game, Engine, World, Camera)
+src/core       moteur : boucle à pas fixe, fenêtre, monde SoA, moniteur de frame
+src/demo       jeu d'exemple écrit uniquement avec l'API publique
 src/memory     ArenaAllocator (linéaire) et StaticPool (pool fixe)
 src/math       caméra (GLM, uniquement les en-têtes nécessaires)
 src/renderer   shader unique, maillages DSA, instancing, upload de texture
 shaders        basic.vert / basic.frag
 third_party    GLFW 3.4, GLM 1.0.1, GLAD 4.5 core, cgltf, stb_image
 ```
+
+Deux cibles : la bibliothèque statique `apexcore` (le moteur) et l'exécutable
+`ApexCore` (le jeu d'exemple).
+
+## utiliser le moteur
+
+L'API publique tient dans un seul en-tête : `include/apex/ApexCore.h`. Copie
+`src/demo/DemoGame.cpp` pour commencer une scène.
+
+```cpp
+#include "apex/ApexCore.h"
+
+class MaScene final : public apex::Game {
+public:
+    void onStart(apex::Engine &engine) noexcept override {
+        engine.camera().lookFrom(glm::vec3(0.0f, 12.0f, 22.0f),
+                                 glm::vec3(0.0f, 1.0f, 0.0f));
+        for (apex::u32 i = 0; i < 64; ++i) {
+            engine.world().spawn(static_cast<apex::f32>(i) * 2.0f - 64.0f,
+                                 0.5f, 0.0f, 1.0f);
+        }
+    }
+
+    void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override {
+        time_ += dt;
+        apex::World &world = engine.world();
+        for (apex::u32 i = 0; i < world.count(); ++i) {
+            world.setRotationY(i, time_);
+        }
+    }
+
+private:
+    apex::f32 time_ = 0.0f;
+};
+
+int main() {
+    apex::Config config;
+    config.title = "Ma scene";
+    apex::Engine engine;
+    if (!engine.init(config)) return 1;
+    MaScene scene;
+    const bool ran = engine.run(scene);
+    engine.shutdown();
+    return ran ? 0 : 1;
+}
+```
+
+| Élément | Rôle |
+| --- | --- |
+| `apex::Config` | titre, taille, capacité d'entités, taille de l'arène |
+| `apex::Game` | `onStart`, `onFixedUpdate`, `onShutdown` |
+| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `world`, `camera`, `fps`, `frameMs`, `arenaUsedBytes` |
+| `apex::World` | `spawn`, `clear`, `setPosition`, `setRotationY`, `setScale`, `count` |
+| `apex::Camera` | `lookFrom(position, cible)` |
+
+Règles à respecter dans les rappels :
+
+- `onFixedUpdate` reçoit toujours `1/60` s. Ne lis pas l'horloge : le moteur
+  fournit le temps, pour que la simulation reste reproductible.
+- Aucune allocation : pas de `new`, `malloc`, `std::vector` ni `std::string`.
+  La capacité du monde est fixée dans `Config` et `spawn()` refuse au-delà.
+- Les positions sont en espace monde, l'échelle vaut 1 pour un cube d'une unité,
+  et une entité est un cube pour l'instant.
+
+Pour lier le moteur à un autre projet :
+
+```cmake
+add_subdirectory(chemin/vers/ApexCore)
+target_link_libraries(MonJeu PRIVATE apexcore)
+```
+
+Les shaders sont lus dans `shaders/` au démarrage ; le chemin compilé pointe
+vers le dossier source d'ApexCore.
 
 ## Règles mémoire respectées
 
