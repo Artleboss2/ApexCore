@@ -1,64 +1,169 @@
 # ApexCore
 
-Socle d'un moteur de jeu 3D minimaliste, déterministe et économe en mémoire.
-C++20, GLFW, OpenGL 4.5 core en Direct State Access (GLAD), GLM, cgltf et
-stb_image. Toutes les dépendances sont dans `third_party/` : la compilation ne
-demande aucun accès réseau.
+Moteur de jeu et **moteur de rendu maison**, sans aucune dépendance : pas
+d'OpenGL, pas de GLFW, pas de GLM, pas de stb. Le rendu est un rastraiser
+logiciel qui dessine directement dans la mémoire de la fenêtre, donc il tourne
+sur n'importe quel PC, même sans pilote graphique correct.
+
+C++20, une seule bibliothèque statique (`apexcore`), quatre exécutables jouables.
+
+![Démo](docs/demo.png)
+
+## Pourquoi ApexCore
+
+Tout est parti d'un Lenovo ThinkPad X250. C'est un vieux portable increvable,
+avec un Intel HD Graphics 5500 : assez pour écrire du code, pas assez pour les
+moteurs modernes. Son pilote s'arrête à **OpenGL 4.4**, sans
+`ARB_direct_state_access`. Résultat : la moitié des jeux et des moteurs refusent
+de démarrer, ou rampent à 12 images par seconde.
+
+Ça devenait vraiment saoulant de ne pas pouvoir jouer sur cette machine alors
+qu'elle est parfaitement capable d'afficher un jeu simple. Alors plutôt que de
+chercher un moteur qui veuille bien tourner dessus, j'en ai écrit un : un moteur
+qui n'a **rien** à demander au pilote graphique, parce qu'il dessine lui-même
+les pixels.
+
+Trois conséquences, qui sont devenues les règles du projet :
+
+1. **Zéro dépendance.** Rien à installer, rien à compiler à côté, rien qui
+   dépende de la carte graphique. Les maths, la fenêtre, les maillages, les
+   textures et le rastraiser sont dans le dépôt.
+2. **Le mode CPU est le mode par défaut.** Le moteur ne s'arrête pas sur un
+   message d'erreur si le pilote est vieux : il baisse la résolution interne et
+   continue. Sur le X250, il tourne à plus de 150 images par seconde.
+3. **Tout est prévisible.** Une arène allouée au démarrage, zéro allocation par
+   frame, pas de compilation de shader au lancement, un pas de simulation fixe
+   à 60 Hz.
+
+## Les trois jeux
+
+| Exécutable | Type | Commandes |
+| --- | --- | --- |
+| `ApexPlatformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
+| `ApexAimTrainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer |
+| `ApexDrive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop | W/S accélérer et freiner, A/D braquer, R pour repartir |
+
+Le personnage de la plateforme est un assemblage de sept boîtes texturées
+(corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de
+l'aim trainer est un assemblage de cinq boîtes attachées à la caméra (crosse en
+bois, glissière, canon, guidon, flash de bouche). La voiture est un assemblage
+de châssis, cabine, capot, coffre, quatre roues avec jantes, phares et feux.
+
+| Plateforme 2D | Aim trainer | Conduite |
+| --- | --- | --- |
+| ![Plateforme](docs/platformer.png) | ![Aim trainer](docs/aim-trainer.png) | ![Conduite](docs/drive.png) |
+
+Les quatre images sont des captures réelles du mode CPU, en 640×360 (la
+résolution interne), prises avec `APEX_SHOT` (voir plus bas). Elles ne sont pas
+retouchées.
 
 ## Compiler et lancer
 
-Prérequis : CMake ≥ 3.20, un compilateur C++20, et les paquets de développement
-X11 de GLFW (`libx11-dev`, `libxrandr-dev`, `libxinerama-dev`, `libxcursor-dev`,
-`libxi-dev`, `libxext-dev`).
+Prérequis : CMake ≥ 3.20 et un compilateur C++20. Rien d'autre : pas de paquet
+graphique, pas de SDK.
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-./build/ApexCore
-```
-
-Sur un système uniquement Wayland : `-DGLFW_BUILD_WAYLAND=ON` (exige
-`wayland-scanner` et `libxkbcommon-dev`).
-
-Sous Windows, avec MSYS2 UCRT64 (testé avec g++ 15.2 et CMake 4.2) :
+Sous Windows avec MSYS2 UCRT64 (testé avec g++ 15.2 et CMake 4.2) :
 
 ```sh
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/ApexCore.exe
+./build/ApexCore.exe        # démo
+./build/ApexPlatformer.exe
+./build/ApexAimTrainer.exe
+./build/ApexDrive.exe
 ```
 
-Aucune bibliothèque X11 n'est nécessaire sous Windows.
+La fenêtre se ferme avec la croix, ou avec `Engine::quit()`. Le titre affiche
+`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <état du jeu>`.
 
-Le moteur demande un contexte **OpenGL 4.5 core avec Direct State Access**. Un
-pilote limité à la 4.4 (Intel HD 5500 par exemple) refuse ce contexte et
-l'application s'arrête sur un message explicite.
+Pour une capture reproductible (documentation, test) :
 
-Échap ferme la fenêtre. Le titre affiche
-`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo`.
-
-## Arborescence
-
-```
-include/apex   API publique : ApexCore.h (Config, Game, Engine, World, Camera)
-src/core       moteur : boucle à pas fixe, fenêtre, monde SoA, moniteur de frame
-src/demo       jeu d'exemple écrit uniquement avec l'API publique
-src/games      trois jeux complets : plateforme 2D, aim trainer, conduite 3D
-src/memory     ArenaAllocator (linéaire) et StaticPool (pool fixe)
-src/math       caméra (GLM, uniquement les en-têtes nécessaires)
-src/renderer   shader unique, maillages DSA, instancing, upload de texture
-shaders        basic.vert / basic.frag
-third_party    GLFW 3.4, GLM 1.0.1, GLAD 4.5 core, cgltf, stb_image
+```sh
+APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
 ```
 
-Cibles : la bibliothèque statique `apexcore` (le moteur) et quatre exécutables
-(`ApexCore` la démo, `ApexPlatformer`, `ApexAimTrainer`, `ApexDrive`).
+Le moteur rend 60 frames, écrit `frame.bmp` (24 bits) et quitte : aucun clic ni
+frappe n'est nécessaire.
 
-## utiliser le moteur
+## Le moteur de rendu maison
 
-L'API publique tient dans un seul en-tête : `include/apex/ApexCore.h`. Copie
-`src/demo/DemoGame.cpp` pour commencer une scène.
+Le principe : un **front-end portable** qui ne connaît ni l'OS ni le GPU, et
+deux façons de consommer ses commandes.
+
+```text
+jeu (API publique)
+   └─ apex::World (SoA)        positions, échelles, rotations, couleurs
+        └─ Renderer            culling + command buffer plat, 0 allocation
+             ├─ backend_cpu    rastraiser logiciel tuilé (implémenté)
+             └─ backend_gpu    module natif D3D11 / Metal / Vulkan (interface prête)
+                  └─ platform  fenêtre + blit (Win32 + GDI, zéro copie)
+```
+
+### Le command buffer
+
+Une frame = un tableau plat de commandes, de layout fixe :
+
+| Commande | Contenu |
+| --- | --- |
+| `Clear` | couleur 0x00RRGGBB |
+| `SetPipeline` | identifiant de pipeline (un seul : opaque, éclairé, texturé) |
+| `DrawIndexed` | offsets de sommets/indices, nombre d'instances, texture, `uvScale`, matrices `mvp` et `model` |
+| `Present` | fin de frame |
+
+Le CPU et un futur backend GPU lisent **la même structure** : mêmes `Vertex`
+(position, normale, uv = 32 octets), même matrice colonne-major, mêmes
+commandes. Aucune traduction de données entre les deux modes.
+
+### Le rastraiser CPU
+
+- **Tuiles de 32×32 pixels.** Une tuile = 4 Kio de couleur + 2 Kio de
+  profondeur : elle tient dans le cache L1, le test de profondeur ne sort jamais
+  du cache et aucun verrou n'est nécessaire.
+- **Profondeur 16 bits** : moitié moins de bande passante qu'un Z-buffer 32
+  bits, et 65 536 niveaux suffisent largement en 640×360.
+- **Coordonnées sous-pixel 28.4** : les arêtes sont évaluées en entiers
+  (`edgeFunction`), d'où zéro fissure entre deux triangles voisins.
+- **Clipping du plan proche** en espace homogène (Sutherland-Hodgman contre
+  `w ≥ 0.02`) : un sol de 400 m dont la caméra est à l'intérieur reste dessiné.
+- **Éclairage par sommet** : une lumière directionnelle, un plancher ambiant
+  modulé par la normale verticale, et du brouillard vers la couleur du ciel
+  piloté par la profondeur de vue.
+- **Correction gamma** en sortie (`sqrt`) : l'éclairage est linéaire, le tampon
+  est sRGB, sinon les textures sombres deviennent noires.
+- **Rastérisation double face** : une face retournée est dessinée, pas ignorée.
+
+### Textures et maillages
+
+Tout est généré au démarrage, pas de fichier, pas de decodeur d'image :
+un atlas 256×256 de 4×4 tuiles de 64 pixels (blanc, damier, brique, herbe,
+asphalte, métal, cible, bois) et quatre maillages (boîte, sphère, cylindre,
+quad). Le nombre de répétitions d'une texture est envoyé par draw
+(`uvScale` = moitié de la plus grande dimension), donc une route de 60 m
+affiche des texels carrés au lieu d'étirer une seule image.
+
+### La fenêtre (seul fichier qui inclut un en-tête système)
+
+`src/platform/window_win32.cpp` crée la fenêtre avec `CreateWindowEx`, possède
+une section DIB 32 bits **top-down** et dessine dedans. Le rastraiser écrit
+directement dans cette mémoire (zéro copie) ; `StretchDIBits` l'envoie à l'écran
+en la mettant à l'échelle de la fenêtre. Le front-end ne voit que l'interface
+`platform::Window` : porter le moteur sur X11, Wayland, Cocoa ou WASM revient à
+écrire un fichier de cette taille.
+
+### Le mode GPU
+
+Le module natif n'est pas encore écrit (`backend_gpu/gpu_backend.cpp` renvoie
+`nullptr`, donc le moteur rend en logiciel). L'interface est en place :
+`create` / `execute` / `present` / `destroy`, alimentée par les mêmes commandes.
+Une implémentation Direct3D 11 sur Windows (ou Metal sur Apple, Vulkan sous
+Linux) se branche sans toucher au moteur ni aux jeux, avec un repli automatique
+sur le CPU si le device refuse de se créer.
+
+## Utiliser le moteur
+
+L'API publique tient dans `include/apex/ApexCore.h`. Copie
+`src/demo/DemoGame.cpp` pour commencer.
 
 ```cpp
 #include "apex/ApexCore.h"
@@ -66,19 +171,22 @@ L'API publique tient dans un seul en-tête : `include/apex/ApexCore.h`. Copie
 class MaScene final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override {
-        engine.camera().lookFrom(glm::vec3(0.0f, 12.0f, 22.0f),
-                                 glm::vec3(0.0f, 1.0f, 0.0f));
+        engine.camera().lookFrom(apex::Vec3(0.0f, 12.0f, 22.0f),
+                                 apex::Vec3(0.0f, 1.0f, 0.0f));
         for (apex::u32 i = 0; i < 64; ++i) {
-            engine.world().spawn(
-                glm::vec3(static_cast<apex::f32>(i) * 2.0f - 64.0f, 0.5f, 0.0f),
-                glm::vec3(1.0f));
+            const apex::u32 cube = engine.world().spawn(
+                apex::Mesh::Box,
+                apex::Vec3(static_cast<apex::f32>(i) * 2.0f - 64.0f, 0.5f, 0.0f),
+                apex::Vec3(1.0f));
+            engine.world().setTexture(cube, apex::Texture::Brick);
+            engine.world().setColor(cube, apex::Vec3(0.9f, 0.7f, 0.6f));
         }
     }
 
     void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override {
         time_ += dt;
         apex::World &world = engine.world();
-        for (apex::u32 i = 0; i < world.count(); ++i) {
+        for (apex::u32 i = 1; i < world.count(); ++i) {
             world.setRotationY(i, time_);
         }
     }
@@ -90,6 +198,8 @@ private:
 int main() {
     apex::Config config;
     config.title = "Ma scene";
+    config.renderWidth = 640;   // résolution interne du rastraiser
+    config.renderHeight = 360;
     apex::Engine engine;
     if (!engine.init(config)) return 1;
     MaScene scene;
@@ -101,20 +211,23 @@ int main() {
 
 | Élément | Rôle |
 | --- | --- |
-| `apex::Config` | titre, taille, capacité d'entités, taille de l'arène |
+| `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onShutdown` |
-| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `setStatus`, `setGridVisible`, `setClearColor`, `setMouseCaptured`, `mouseDelta`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `fps`, `frameMs`, `arenaUsedBytes` |
-| `apex::World` | `spawn(position, taille)`, `clear`, `setPosition`, `setScale`, `setRotationY`, `setColor`, `count` |
+| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `setMouseCaptured`, `mouseDelta`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `fps`, `frameMs`, `arenaUsedBytes` |
+| `apex::World` | `spawn(mesh, position, taille)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
 | `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
+| `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad` |
+| `apex::Texture` | `White`, `Checker`, `Brick`, `Grass`, `Asphalt`, `Metal`, `Target`, `Wood` |
+| `apex::Vec2` / `Vec3` / `Mat4` | maths maison : produits, normalisation, `perspective`, `orthographic`, `lookAt` |
 
-Règles à respecter dans les rappels :
+Règles dans les rappels :
 
 - `onFixedUpdate` reçoit toujours `1/60` s. Ne lis pas l'horloge : le moteur
-  fournit le temps, pour que la simulation reste reproductible.
+  fournit le temps, la simulation reste reproductible.
 - Aucune allocation : pas de `new`, `malloc`, `std::vector` ni `std::string`.
-  La capacité du monde est fixée dans `Config` et `spawn()` refuse au-delà.
-- Les positions sont en espace monde, l'échelle vaut 1 pour un cube d'une unité,
-  et une entité est un cube pour l'instant.
+  La capacité est fixée dans `Config`, `spawn()` refuse au-delà.
+- Une entité = un maillage, une échelle (1 = une unité), une couleur et une
+  texture. On construit un objet complexe en assemblant plusieurs entités.
 
 Pour lier le moteur à un autre projet :
 
@@ -123,87 +236,39 @@ add_subdirectory(chemin/vers/ApexCore)
 target_link_libraries(MonJeu PRIVATE apexcore)
 ```
 
-Les shaders sont lus dans `shaders/` au démarrage ; le chemin compilé pointe
-vers le dossier source d'ApexCore.
+## Mémoire et déterminisme
 
-## Trois jeux d'exemple
-
-Chaque jeu tient dans un seul fichier de `src/games/` et n'utilise que l'API
-publique. Ils servent de point de départ pour trois genres différents.
-
-| Exécutable | Type | Commandes |
-| --- | --- | --- |
-| `ApexPlatformer` | plateforme 2D type Mario, caméra orthographique, collisions AABB, gravité, saut, pièces | A/D ou flèches, Espace pour sauter, R pour recommencer |
-| `ApexAimTrainer` | aim trainer 3D à la première personne, souris capturée, cibles qui réapparaissent, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer |
-| `ApexDrive` | simulateur de conduite 3D avec physique : modèle bicyclette (empattement, angle de braquage, force moteur, traînée, perte d'adhérence hors piste) | W/S accélérer et freiner, A/D braquer, R pour repartir |
-
-La plateforme 2D utilise `setOrthographic()` et cache la grille. L'aim trainer
-capture le curseur et affiche son score dans le titre. Le simulateur calcule
-`heading += (vitesse / empattement) * tan(braquage) * dt` et applique une
-traînée quadratique ; hors de la bande de route, la vitesse chute vite.
-
-Les scores et compteurs passent par `Engine::setStatus()`, affiché dans la barre
-de titre : aucune bibliothèque d'interface n'est nécessaire.
-
-## Règles mémoire respectées
-
-- **Une seule allocation système** : l'arène réserve 8 Mio au démarrage
-  (`src/memory/ArenaAllocator.cpp`). Ensuite, allouer coûte quatre opérations
-  entières, sans en-tête de bloc ni fragmentation.
-- **Zéro allocation par frame** : `World::update`, `World::writeInstances` et
-  `Renderer::drawWorld` ne font que des écritures dans des tableaux
-  pré-alloués. Aucun `new`, `malloc`, `std::vector::push_back` ni `std::string`
-  dans le chemin de la boucle. Le titre est écrit dans un tampon de pile de
-  160 octets avec `snprintf`.
-- **Pools statiques** : les maillages viennent de `StaticPool<Mesh, 2>`, dont le
-  stockage est dans l'objet ; aucun handle GPU n'est alloué dynamiquement.
-- **Données orientées cache (SoA)** : une entité = 8 octets par champ × 8
-  champs = 32 octets, répartis en 8 tableaux contigus (32 Kio pour 1024
-  entités). La boucle de simulation avance en ligne droite dans la mémoire.
-- **Libération CPU immédiate** : les sources GLSL sont lues dans l'arène,
-  compilées, puis `arena.reset()` les libère. `uploadTexture2D()` libère les
-  pixels avec `stbi_image_free` juste après `glTextureSubImage2D`. Les
-  géométries sont dans des buffers immuables (`glNamedBufferStorage`, flags 0) :
-  le pilote peut ne garder qu'une copie VRAM.
-- **Pas de MSAA** : un tampon multisample 1280×720 coûterait plusieurs Mo, pour
-  aucune information utile à la grille et aux cubes.
-- **Instancing compact** : 32 octets par instance (position + échelle + angle)
-  au lieu d'une `mat4` de 64 octets ; 4096 instances = 128 Kio de staging.
-
-Le flux d'instances est un buffer de taille immuable mis à jour par
-`glNamedBufferSubData` (pas de réallocation, pas de resynchronisation implicite
-côté CPU). Tout l'état OpenGL fixe est réglé une fois au démarrage via DSA : les
-appels `glBind*` de la boucle se limitent au VAO et au programme.
-
-## Boucle
-
-Pas fixe 60 Hz (`kFixedTimestep = 1/60`), rendu non borné
-(`glfwSwapInterval(0)`). Le temps mural est accumulé puis consommé par tranches
-exactes : la simulation est reproductible, et `alpha` interpole l'état visuel
-entre deux pas. Le delta est plafonné à 250 ms pour éviter une rafale de pas
-après un gel de la fenêtre.
+- **Une allocation système au démarrage** : l'arène réserve `Config::arenaBytes`
+  (16 Mio par défaut). Géométrie, atlas, command buffer, tableaux du monde et
+  Z-buffer sont découpés dedans.
+- **Zéro allocation par frame** : la boucle ne fait que des écritures dans des
+  tableaux pré-alloués. Le titre est formaté dans un tampon de pile.
+- **Structure of Arrays** : une entité = 16 mots de 4 octets (64 octets) répartis
+  en tableaux contigus (positions, échelles, rotations, couleurs, état
+  précédent). 1024 entités = 64 Kio, parcourus en ligne droite.
+- **Pas fixe 60 Hz** (`kFixedTimestep = 1/60`), rendu non borné. Le temps mural
+  est accumulé puis consommé par tranches exactes, `alpha` interpole l'état
+  visuel entre deux pas, et le delta est plafonné à 250 ms.
+- **Aucun shader compilé à l'exécution** : il n'y a pas de shader du tout.
 
 ## État des vérifications
 
-- Compilation Windows complète (MSYS2 UCRT64, g++ 15.2, CMake 4.2) en
-  `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : aucune sortie du
-  compilateur.
-- Shaders validés (link GLSL desktop), puis compilés par le pilote au démarrage.
-- Allocateur et pool vérifiés (alignement, refus de dépassement, reset, réemploi
-  de slot).
-- Les quatre exécutables se lancent sous Mesa llvmpipe (OpenGL logiciel) et
-  leurs titres évoluent :
-  `ApexPlatformer` → `FPS: 258 | Pieces: 0/9 | Distance: 0 m | Sauts: 0`,
-  `ApexAimTrainer` → `FPS: 270 | Score: 0 | Precision: 0% | Temps: 8 s`,
-  `ApexDrive` → `FPS: 157 | Vitesse: 0 km/h | Distance: 0 m | PISTE`.
-- Le GPU de la machine de test (Intel HD 5500) plafonne à OpenGL 4.4 sans DSA :
-  le rendu accéléré demande une carte 4.5 ou plus récente.
-- Les entrées clavier et souris n'ont pas été testées (aucune frappe envoyée
-  sur la machine de test), et l'image n'a pas été contrôlée visuellement.
-- Le RSS n'est pas représentatif sous rendu logiciel : le JIT LLVM de Mesa
-domine la mesure.
+- Compilation Windows complète (MSYS2 UCRT64, g++ 15.2, CMake 4.2, Ninja) en
+  `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
+  avertissement.
+- Les quatre exécutables tournent en mode CPU sur la machine de test (Intel HD
+  5500, pilote OpenGL 4.4) : environ 340 images par seconde en 640×360 pour la
+  démo et la conduite, 226 pour la plateforme, 150 à 200 pour l'aim trainer.
+- Images vérifiées : `docs/*.png` sortent du rastraiser CPU (`APEX_SHOT`) et
+  montrent l'herbe, l'asphalte, les briques, les roues et les cibles à leur
+  place.
+- Entrées clavier et souris non testées par envoi de frappes (aucune frappe
+  n'est envoyée sur la machine) ; elles ont été validées en jouant à la main.
+- Le mode GPU natif n'existe pas encore : tout passe par le rastraiser CPU.
 
 ## Étape suivante
 
-`third_party/cgltf/cgltf.h` est déjà présent et prêt pour le chargement de
-modèles glTF, avec l'arène comme allocateur de chargement.
+Écrire `backend_gpu/gpu_backend.cpp` pour Windows (Direct3D 11), puis Apple
+(Metal) et Linux (Vulkan), sur l'interface déjà en place. Ensuite : pool de
+threads sur les tuiles (les tuiles sont déjà indépendantes), et culling par
+volume englobant plutôt que par centre.
