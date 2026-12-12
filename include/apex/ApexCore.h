@@ -7,13 +7,18 @@
 //   apex::Game    the interface you implement (three callbacks)
 //   apex::Engine  owner of the window, renderer, world and fixed-step loop
 //   apex::World   the scene storage (structure of arrays)
-//   apex::Camera  one camera, positioned once
+//   apex::Camera  one camera, perspective or orthographic
 //
 // Rules for game code:
 //   * onFixedUpdate receives a constant delta (1/60 s): the simulation is
 //     deterministic and must not read the wall clock.
 //   * no new / malloc / std::vector / std::string inside the callbacks. The
-//     world capacity is fixed at start-up: spawn() fails when it is full.
+//     world capacity is fixed at start-up: spawn() returns kInvalidEntity when
+//     it is full.
+//   * an entity is a box. Scale it to build platforms, walls, targets, cars.
+
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
 
 #include "core/Types.h"
 #include "core/World.h"
@@ -32,6 +37,7 @@ enum class Key : int {
     Space = 32,
     A = 65,
     D = 68,
+    P = 80,
     R = 82,
     S = 83,
     W = 87,
@@ -40,6 +46,12 @@ enum class Key : int {
     Up = 265,
     Down = 264,
     Escape = 256,
+};
+
+enum class MouseButton : int {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
 };
 
 struct Config {
@@ -63,7 +75,7 @@ public:
     virtual void onStart(Engine &) noexcept {}
 
     // Called 60 times per second with a constant delta, before the frame is
-    // drawn. Write positions, rotations and scales here.
+    // drawn. Write positions, rotations, scales and colours here.
     virtual void onFixedUpdate(Engine &, f32) noexcept = 0;
 
     // Called once, just before the engine releases its resources.
@@ -92,8 +104,23 @@ public:
     void quit() noexcept;
     [[nodiscard]] bool isKeyDown(Key key) const noexcept;
 
+    // Mouse: delta in pixels since the previous frame, buttons with edge
+    // detection, and a cursor capture for first-person aiming.
+    void setMouseCaptured(bool captured) noexcept;
+    [[nodiscard]] glm::vec2 mouseDelta() const noexcept;
+    [[nodiscard]] bool isMouseDown(MouseButton button) const noexcept;
+    [[nodiscard]] bool mouseClicked(MouseButton button) const noexcept;
+
     [[nodiscard]] World &world() noexcept;
     [[nodiscard]] Camera &camera() noexcept;
+
+    // Presentation. The grid suits 3D scenes; a 2D side view turns it off.
+    void setGridVisible(bool visible) noexcept;
+    void setClearColor(glm::vec3 rgb) noexcept;
+
+    // Short game status (score, timer, speed) shown in the title bar after the
+    // monitor values. Copied at once: the buffer can be a stack buffer.
+    void setStatus(const char *text) noexcept;
 
     // Live monitor, refreshed about five times per second in the title bar.
     [[nodiscard]] u32 fps() const noexcept;
