@@ -197,7 +197,6 @@ bool Renderer::init(memory::ArenaAllocator &arena) noexcept
     glDisable(GL_CULL_FACE);
     glClearColor(0.020f, 0.026f, 0.035f, 1.0f);
 
-    camera_.lookFrom(glm::vec3(0.0f, 14.0f, 26.0f), glm::vec3(0.0f, 2.0f, 0.0f));
     return true;
 }
 
@@ -220,8 +219,8 @@ void Renderer::shutdown() noexcept
     program_.destroy();
 }
 
-void Renderer::drawWorld(const core::World &world, f32 alpha, u32 framebufferWidth,
-                         u32 framebufferHeight) noexcept
+void Renderer::drawWorld(const core::World &world, f32 alpha, const math::Camera &camera,
+                         u32 framebufferWidth, u32 framebufferHeight) noexcept
 {
     const u32 width = framebufferWidth > 0 ? framebufferWidth : 1;
     const u32 height = framebufferHeight > 0 ? framebufferHeight : 1;
@@ -230,16 +229,15 @@ void Renderer::drawWorld(const core::World &world, f32 alpha, u32 framebufferWid
         viewportWidth_ = width;
         viewportHeight_ = height;
         glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
-        camera_.setAspect(static_cast<f32>(width) / static_cast<f32>(height));
     }
 
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     program_.bind();
     glUniformMatrix4fv(uViewProjection_, 1, GL_FALSE,
-                       glm::value_ptr(camera_.viewProjection()));
+                       glm::value_ptr(camera.viewProjection()));
     glUniform3f(uLightDirection_, 0.35f, -0.85f, 0.25f);
-    const glm::vec3 &eye = camera_.position();
+    const glm::vec3 &eye = camera.position();
     glUniform3f(uCameraPosition_, eye.x, eye.y, eye.z);
 
     // ---- Ground grid: one draw, no instancing.
