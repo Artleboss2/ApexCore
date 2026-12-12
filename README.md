@@ -44,6 +44,7 @@ l'application s'arrête sur un message explicite.
 include/apex   API publique : ApexCore.h (Config, Game, Engine, World, Camera)
 src/core       moteur : boucle à pas fixe, fenêtre, monde SoA, moniteur de frame
 src/demo       jeu d'exemple écrit uniquement avec l'API publique
+src/games      trois jeux complets : plateforme 2D, aim trainer, conduite 3D
 src/memory     ArenaAllocator (linéaire) et StaticPool (pool fixe)
 src/math       caméra (GLM, uniquement les en-têtes nécessaires)
 src/renderer   shader unique, maillages DSA, instancing, upload de texture
@@ -51,8 +52,8 @@ shaders        basic.vert / basic.frag
 third_party    GLFW 3.4, GLM 1.0.1, GLAD 4.5 core, cgltf, stb_image
 ```
 
-Deux cibles : la bibliothèque statique `apexcore` (le moteur) et l'exécutable
-`ApexCore` (le jeu d'exemple).
+Cibles : la bibliothèque statique `apexcore` (le moteur) et quatre exécutables
+(`ApexCore` la démo, `ApexPlatformer`, `ApexAimTrainer`, `ApexDrive`).
 
 ## utiliser le moteur
 
@@ -68,8 +69,9 @@ public:
         engine.camera().lookFrom(glm::vec3(0.0f, 12.0f, 22.0f),
                                  glm::vec3(0.0f, 1.0f, 0.0f));
         for (apex::u32 i = 0; i < 64; ++i) {
-            engine.world().spawn(static_cast<apex::f32>(i) * 2.0f - 64.0f,
-                                 0.5f, 0.0f, 1.0f);
+            engine.world().spawn(
+                glm::vec3(static_cast<apex::f32>(i) * 2.0f - 64.0f, 0.5f, 0.0f),
+                glm::vec3(1.0f));
         }
     }
 
@@ -101,9 +103,9 @@ int main() {
 | --- | --- |
 | `apex::Config` | titre, taille, capacité d'entités, taille de l'arène |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onShutdown` |
-| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `world`, `camera`, `fps`, `frameMs`, `arenaUsedBytes` |
-| `apex::World` | `spawn`, `clear`, `setPosition`, `setRotationY`, `setScale`, `count` |
-| `apex::Camera` | `lookFrom(position, cible)` |
+| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `setStatus`, `setGridVisible`, `setClearColor`, `setMouseCaptured`, `mouseDelta`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `fps`, `frameMs`, `arenaUsedBytes` |
+| `apex::World` | `spawn(position, taille)`, `clear`, `setPosition`, `setScale`, `setRotationY`, `setColor`, `count` |
+| `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
 
 Règles à respecter dans les rappels :
 
@@ -123,6 +125,25 @@ target_link_libraries(MonJeu PRIVATE apexcore)
 
 Les shaders sont lus dans `shaders/` au démarrage ; le chemin compilé pointe
 vers le dossier source d'ApexCore.
+
+## Trois jeux d'exemple
+
+Chaque jeu tient dans un seul fichier de `src/games/` et n'utilise que l'API
+publique. Ils servent de point de départ pour trois genres différents.
+
+| Exécutable | Type | Commandes |
+| --- | --- | --- |
+| `ApexPlatformer` | plateforme 2D type Mario, caméra orthographique, collisions AABB, gravité, saut, pièces | A/D ou flèches, Espace pour sauter, R pour recommencer |
+| `ApexAimTrainer` | aim trainer 3D à la première personne, souris capturée, cibles qui réapparaissent, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer |
+| `ApexDrive` | simulateur de conduite 3D avec physique : modèle bicyclette (empattement, angle de braquage, force moteur, traînée, perte d'adhérence hors piste) | W/S accélérer et freiner, A/D braquer, R pour repartir |
+
+La plateforme 2D utilise `setOrthographic()` et cache la grille. L'aim trainer
+capture le curseur et affiche son score dans le titre. Le simulateur calcule
+`heading += (vitesse / empattement) * tan(braquage) * dt` et applique une
+traînée quadratique ; hors de la bande de route, la vitesse chute vite.
+
+Les scores et compteurs passent par `Engine::setStatus()`, affiché dans la barre
+de titre : aucune bibliothèque d'interface n'est nécessaire.
 
 ## Règles mémoire respectées
 
@@ -170,12 +191,17 @@ après un gel de la fenêtre.
 - Shaders validés (link GLSL desktop), puis compilés par le pilote au démarrage.
 - Allocateur et pool vérifiés (alignement, refus de dépassement, reset, réemploi
   de slot).
-- Boucle de rendu exécutée sous Mesa llvmpipe (OpenGL logiciel) : titre stable
-  `ApexCore | FPS: 39 | Frame: 25.56 ms | RAM Arena: 0.03 Mo` avec 1024
-  instances. Le GPU de la machine de test (Intel HD 5500) plafonne à OpenGL 4.4
-  sans DSA : le rendu accéléré demande une carte 4.5 ou plus récente.
-- Image non contrôlée visuellement, et RSS non représentatif sous rendu
-  logiciel (le JIT LLVM de Mesa domine la mesure).
+- Les quatre exécutables se lancent sous Mesa llvmpipe (OpenGL logiciel) et
+  leurs titres évoluent :
+  `ApexPlatformer` → `FPS: 258 | Pieces: 0/9 | Distance: 0 m | Sauts: 0`,
+  `ApexAimTrainer` → `FPS: 270 | Score: 0 | Precision: 0% | Temps: 8 s`,
+  `ApexDrive` → `FPS: 157 | Vitesse: 0 km/h | Distance: 0 m | PISTE`.
+- Le GPU de la machine de test (Intel HD 5500) plafonne à OpenGL 4.4 sans DSA :
+  le rendu accéléré demande une carte 4.5 ou plus récente.
+- Les entrées clavier et souris n'ont pas été testées (aucune frappe envoyée
+  sur la machine de test), et l'image n'a pas été contrôlée visuellement.
+- Le RSS n'est pas représentatif sous rendu logiciel : le JIT LLVM de Mesa
+domine la mesure.
 
 ## Étape suivante
 
