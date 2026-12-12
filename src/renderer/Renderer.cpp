@@ -17,7 +17,7 @@ namespace {
 
 // 24 vertices / 36 indices: every face keeps its own normal, so a single
 // forward-lit pass needs no normal-map tangent frame.
-constexpr MeshVertex kCubeVertices[24] = {
+constexpr MeshVertex kBoxVertices[24] = {
     // +X
     {0.5f, -0.5f, -0.5f, 1.0f, 0.0f, 0.0f},
     {0.5f, 0.5f, -0.5f, 1.0f, 0.0f, 0.0f},
@@ -50,7 +50,7 @@ constexpr MeshVertex kCubeVertices[24] = {
     {0.5f, 0.5f, -0.5f, 0.0f, 0.0f, -1.0f},
 };
 
-constexpr u32 kCubeIndices[36] = {
+constexpr u32 kBoxIndices[36] = {
     0,  1,  2,  0,  2,  3,  4,  5,  6,  4,  6,  7,  8,  9,  10, 8,  10, 11,
     12, 13, 14, 12, 14, 15, 16, 17, 18, 16, 18, 19, 20, 21, 22, 20, 22, 23,
 };
@@ -162,14 +162,14 @@ bool Renderer::init(memory::ArenaAllocator &arena) noexcept
     uMode_ = program_.uniformLocation("uMode");
 
     // ---- Meshes come from a static pool: no heap, stable handles.
-    cube_ = meshPool_.create();
+    box_ = meshPool_.create();
     ground_ = meshPool_.create();
-    if (cube_ == nullptr || ground_ == nullptr) {
+    if (box_ == nullptr || ground_ == nullptr) {
         shutdown();
         return false;
     }
 
-    if (!uploadMesh(*cube_, kCubeVertices, 24, kCubeIndices, 36) ||
+    if (!uploadMesh(*box_, kBoxVertices, 24, kBoxIndices, 36) ||
         !uploadMesh(*ground_, kGroundVertices, 4, kGroundIndices, 6)) {
         shutdown();
         return false;
@@ -177,12 +177,23 @@ bool Renderer::init(memory::ArenaAllocator &arena) noexcept
 
     // ---- Instance stream.
     // Immutable size, dynamic content. The driver may keep this allocation in
-    //VRAM only; we never create or grow a buffer per frame.
+    // VRAM only; we never create or grow a buffer per frame.
     glCreateBuffers(1, &instanceBuffer_);
     glNamedBufferStorage(instanceBuffer_,
                          static_cast<GLsizeiptr>(kMaxInstances * sizeof(InstanceData)),
                          nullptr, GL_DYNAMIC_STORAGE_BIT);
-    if (!bindInstanceBuffer(*cube_, instanceBuffer_)) {
+    if (!bindInstanceBuffer(*box_, instanceBuffer_, 1)) {
+        shutdown();
+        return false;
+    }
+
+    // The ground uses one constant record (identity transform, white): it is
+    // data, not a generic vertex attribute, so no global GL state is involved.
+    const InstanceData identity{0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0xFFFFFFFFu};
+    glCreateBuffers(1, &groundInstanceBuffer_);
+    glNamedBufferStorage(groundInstanceBuffer_, static_cast<GLsizeiptr>(sizeof(InstanceData)),
+                         &identity, 0);
+    if (!bindInstanceBuffer(*ground_, groundInstanceBuffer_, 0)) {
         shutdown();
         return false;
     }
@@ -195,7 +206,7 @@ bool Renderer::init(memory::ArenaAllocator &arena) noexcept
     // Culling stays off: the demo geometry has no material that needs it, and
     // two-sided draws avoid winding mistakes on the ground quad.
     glDisable(GL_CULL_FACE);
-    glClearColor(0.020f, 0.026f, 0.035f, 1.0f);
+    glClearColor(clearR_, clearG_, clearB_, 1.0f);
 
     return true;
 }
@@ -206,10 +217,14 @@ void Renderer::shutdown() noexcept
         glDeleteBuffers(1, &instanceBuffer_);
         instanceBuffer_ = 0;
     }
-    if (cube_ != nullptr) {
-        cube_->destroy();
-        meshPool_.destroy(cube_);
-        cube_ = nullptr;
+    if (groundInstanceBuffer_ != 0) {
+        glDeleteBuffers(1, &groundInstanceBuffer_);
+        groundInstanceBuffer_ = 0;
+    }
+    if (box_ != nullptr) {
+        box_->destroy();
+        meshPool_.destroy(box_);
+        box_ = nullptr;
     }
     if (ground_ != nullptr) {
         ground_->destroy();
@@ -217,6 +232,13 @@ void Renderer::shutdown() noexcept
         ground_ = nullptr;
     }
     program_.destroy();
+}
+
+void Renderer::setClearColor(f32 r, f32 g, f32 b) noexcept
+{
+    clearR_ = r;
+    clearG_ = g;
+    clearB_ = b;
 }
 
 void Renderer::drawWorld(const core::World &world, f32 alpha, const math::Camera &camera,
@@ -231,6 +253,7 @@ void Renderer::drawWorld(const core::World &world, f32 alpha, const math::Camera
         glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
     }
 
+    glClearColor(clearR_, clearG_, clearB_, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     program_.bind();
@@ -241,22 +264,24 @@ void Renderer::drawWorld(const core::World &world, f32 alpha, const math::Camera
     glUniform3f(uCameraPosition_, eye.x, eye.y, eye.z);
 
     // ---- Ground grid: one draw, no instancing.
-    glUniform1i(uMode_, 1);
-    glBindVertexArray(ground_->vao);
-    glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(ground_->indexCount),
-                   GL_UNSIGNED_INT, nullptr);
+    if (gridVisible_) {
+        glUniform1i(uMode_, 1);
+        glBindVertexArray(ground_->vao);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(ground_->indexCount),
+                       GL_UNSIGNED_INT, nullptr);
+    }
 
-    // ---- Cubes: fill the staging array, upload once, draw instanced.
+    // ---- Boxes: fill the staging array, upload once, draw instanced.
     const u32 count = world.count();
-    if (count > 0) {
+    if (count > 0 && count <= kMaxInstances) {
         world.writeInstances(staging_, alpha);
         glNamedBufferSubData(instanceBuffer_, 0,
                              static_cast<GLsizeiptr>(count * sizeof(InstanceData)),
                              staging_);
 
         glUniform1i(uMode_, 0);
-        glBindVertexArray(cube_->vao);
-        glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(cube_->indexCount),
+        glBindVertexArray(box_->vao);
+        glDrawElementsInstanced(GL_TRIANGLES, static_cast<GLsizei>(box_->indexCount),
                                 GL_UNSIGNED_INT, nullptr, static_cast<GLsizei>(count));
     }
 
