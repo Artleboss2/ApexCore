@@ -141,7 +141,7 @@ set(APEX_GAMES
 )
 
 foreach(game ${APEX_GAMES})
-  add_executable(Apex${game} src/games/${game}.cpp ${APEX_ICON_SOURCE})
+  add_executable(Apex${game} src/games/${game}.cpp src/games/game_logic.cpp ${APEX_ICON_SOURCE})
   if(WIN32)
     set_target_properties(Apex${game} PROPERTIES WIN32_EXECUTABLE TRUE)
   endif()
@@ -150,6 +150,17 @@ foreach(game ${APEX_GAMES})
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
   )
 endforeach()
+
+# Headless check of the game rules: jump aids, aim stats and lap counter, run
+# with scripted input. No window, no graphics, exit code 1 when a rule breaks.
+add_executable(ApexGameCheck
+  src/games/LogicCheck.cpp
+  src/games/game_logic.cpp
+)
+target_link_libraries(ApexGameCheck PRIVATE apexcore)
+target_compile_options(ApexGameCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
 
 # ---------------------------------------------------------------------------
 # Install and packages
