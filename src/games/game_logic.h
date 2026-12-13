@@ -24,6 +24,17 @@ struct JumpAids {
     [[nodiscard]] bool update(bool spaceDown, bool onGround, apex::f32 dt) noexcept;
 };
 
+// First-person look: the mouse movement of a frame turns the view, and the
+// pitch stops at `pitchLimit` so the aim never flips over the head.
+struct Look {
+    apex::f32 yaw = 0.0f;
+    apex::f32 pitch = 0.0f;
+    apex::f32 pitchLimit = 1.35f;
+
+    void reset() noexcept;
+    void move(apex::f32 deltaX, apex::f32 deltaY, apex::f32 sensitivity) noexcept;
+};
+
 // Time between a target appearing and the shot that hits it. The clock is
 // monotonic per session, so a target seen for six seconds reports six seconds,
 // not the time since the previous hit.
