@@ -25,6 +25,8 @@ bool parseMesh(const char *token, renderer::MeshId &mesh) noexcept
         mesh = renderer::MeshId::CarBody;
     } else if (std::strcmp(token, "canopy") == 0) {
         mesh = renderer::MeshId::CarCanopy;
+    } else if (std::strcmp(token, "crate") == 0) {
+        mesh = renderer::MeshId::Prop;
     } else {
         return false;
     }
@@ -157,6 +159,8 @@ const char *meshName(renderer::MeshId mesh) noexcept
         return "car";
     case renderer::MeshId::CarCanopy:
         return "canopy";
+    case renderer::MeshId::Prop:
+        return "crate";
     default:
         return "?";
     }
