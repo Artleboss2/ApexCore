@@ -359,20 +359,18 @@ void installWorker() noexcept
 
 bool removeFiles() noexcept
 {
+    // Collect first, delete after: deleting the entry the find handle points at
+    // makes FindNextFileW skip the one after it, which left a file behind.
+    std::vector<std::wstring> files;
+    std::vector<std::wstring> folders;
     WIN32_FIND_DATAW data{};
     const std::wstring pattern = gInstallDir + L"\\*";
     HANDLE find = FindFirstFileW(pattern.c_str(), &data);
     if (find == INVALID_HANDLE_VALUE) {
         return true;
     }
-    bool blocked = false;
     do {
         if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) {
-            continue;
-        }
-        const std::wstring path = gInstallDir + L"\\" + data.cFileName;
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            RemoveDirectoryW(path.c_str());
             continue;
         }
         // This uninstaller is still running from that folder: cmd removes it
@@ -380,12 +378,25 @@ bool removeFiles() noexcept
         if (_wcsicmp(data.cFileName, L"Uninstall.exe") == 0) {
             continue;
         }
+        const std::wstring path = gInstallDir + L"\\" + data.cFileName;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            folders.push_back(path);
+        } else {
+            files.push_back(path);
+        }
+    } while (FindNextFileW(find, &data) != 0);
+    FindClose(find);
+
+    bool blocked = false;
+    for (const std::wstring &path : files) {
         // A running program cannot be deleted: report it instead of lying.
         if (!DeleteFileW(path.c_str())) {
             blocked = true;
         }
-    } while (FindNextFileW(find, &data) != 0);
-    FindClose(find);
+    }
+    for (const std::wstring &path : folders) {
+        RemoveDirectoryW(path.c_str());
+    }
     return !blocked;
 }
 
@@ -402,6 +413,8 @@ void uninstallWorker() noexcept
         return;
     }
     gProgress.store(90);
+    // The running Uninstall.exe still sits in the folder, so the folder cannot
+    // go yet: cmd removes it once this process has exited.
     RemoveDirectoryW(gInstallDir.c_str());
     gState.store(1);
 }
@@ -687,6 +700,8 @@ int runWindow(HINSTANCE instance) noexcept
     windowClass.hInstance = instance;
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.hbrBackground = nullptr;
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(2));
+    windowClass.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(2));
     windowClass.lpszClassName = L"ApexCoreSetup";
     if (RegisterClassExW(&windowClass) == 0) {
         return 1;
