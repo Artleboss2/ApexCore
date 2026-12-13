@@ -8,8 +8,11 @@ namespace apex::renderer {
 
 namespace {
 
-constexpr u32 kMaxVertices = 8192;
-constexpr u32 kMaxIndices = 24576;
+// Baked meshes take about 1 400 vertices. The rest of the two arrays is the
+// patch cache: 14 900 vertices is 51 patches of 16x16, the index side carries
+// one shared topology per resolution.
+constexpr u32 kMaxVertices = 16384;
+constexpr u32 kMaxIndices = 49152;
 
 struct Builder {
     Vertex *vertices;
@@ -365,6 +368,9 @@ bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
     if (geometry.vertices == nullptr || geometry.indices == nullptr) {
         return false;
     }
+
+    geometry.vertexCapacity = kMaxVertices;
+    geometry.indexCapacity = kMaxIndices;
 
     Builder b{geometry.vertices, geometry.indices};
     buildBox(b, geometry.meshes[static_cast<u32>(MeshId::Box)]);
