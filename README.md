@@ -64,10 +64,11 @@ n'y a jamais de bureau autour.
 
 ## L'éditeur
 
-`ApexEditor` est la fenêtre où on code la scène et où on la voit tout de suite.
-Pas de fichier à ouvrir à la main, pas de recompilation : on écrit le texte à
-droite, on appuie sur **F5**, le monde est reconstruit et le rendu apparaît à
-gauche.
+`ApexEditor` est la fenêtre où on code, scène ou jeu complet. Le panneau de
+droite tient six fichiers en onglets : un `.apex` place les entités, un `.cpp`
+porte la logique du jeu. Pas de fichier à ouvrir à la main : on écrit le texte,
+on appuie sur **F5**, la scène est relue ou le projet est recompilé, et le rendu
+suit à gauche.
 
 ![Éditeur](docs/editor.png)
 
@@ -79,8 +80,8 @@ bas (ligne, colonne, nombre d'entités, état du fichier).
 | --- | --- |
 | `SCENE` | une ligne par entité : maillage et position |
 | viewport | le rendu du monde, caméra perspective |
-| `scene.apex` | le texte de la scène, coloré : commentaires, nombres, mots-clés |
-| barre d'état | ligne et colonne du curseur, nombre d'entités, `F5` |
+| `scene.apex`, `Drive.cpp` | le texte du fichier actif, coloré : commentaires, chaînes, `#include`, mots-clés, types, nombres |
+| barre d'état | ligne et colonne du curseur, fichier actif, nombre d'entités, message de compilation |
 
 ![Panneau de code](docs/editor-code.png)
 
@@ -93,7 +94,17 @@ Les commandes :
 | `flèches gauche/droite` | un caractère |
 | `Entrée` / `Retour` | nouvelle ligne / effacer |
 | `Tab` | deux espaces |
-| `F5` | relit le texte et reconstruit le monde |
+| `F6` / `F7` | onglet suivant / précédent |
+| `Ctrl+S` | sauve le fichier actif |
+| `Ctrl+O` | ouvre un fichier (`*.apex`, `*.cpp`, `*.h`) |
+| `F5` | scène : relit le texte et reconstruit le monde ; code C++ : compile le projet |
+| `F4` | saute à la première erreur de compilation |
+
+Sur une scène, **F5** relit le fichier dans `World::clear()` puis `World::spawn()`.
+Sur du code C++, **F5** lance `cmake --build build` dans le dossier courant, écrit
+la sortie dans `build.log` et lit les lignes `fichier:ligne:colonne: error:`. Le
+message s'affiche dans la barre d'état, et **F4** ouvre le fichier à cette ligne.
+La compilation demande `cmake` et `ninja` dans le `PATH`.
 
 Le clic utilise les coordonnées de l'événement souris (pas la position courante
 du pointeur), donc le curseur tombe exactement là où on a cliqué. Les flèches
@@ -117,7 +128,7 @@ box 0 .5 0 9 1 9 brick .92 .58 .48
 sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95
 ```
 
-L'éditeur lit le texte dans un tampon fixe de 4 Kio, reconstruit le monde avec
+L'éditeur lit chaque fichier dans un tampon fixe de 40 Kio, reconstruit le monde avec
 `World::clear()` puis `World::spawn()`, et ne fait aucune allocation dans la
 boucle. Le texte de l'interface est dessiné par la couche plateforme (GDI sur le
 tampon de la fenêtre, donc sans copie) ; les jeux, eux, n'utilisent pas cette
@@ -391,6 +402,10 @@ target_link_libraries(MonJeu PRIVATE apexcore)
 - Éditeur vérifié par messages, sans toucher au pointeur : un clic à la ligne 6
   colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
   `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
+- Éditeur de code vérifié par messages : `ApexEditor.exe src/games/Drive.cpp`
+  ouvre `Drive.cpp` dans son onglet, garde la scène par défaut dans le viewport
+  (7 entités), `Ctrl+S` réécrit le fichier et `F5` lance la compilation
+  (`build ok` dans la barre d'état, `build.log` = `ninja: no work to do`).
 - Analyseur de scène vérifié sur `scenes/courtyard.apex` : 20 entités, 33
   lignes, 0 ligne invalide, affichées par `ApexSceneCheck` sans fenêtre et
   ouvertes dans l'éditeur par `APEX_SCENE`, sans une frappe.
