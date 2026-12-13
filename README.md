@@ -5,8 +5,8 @@ d'OpenGL, pas de GLFW, pas de GLM, pas de stb. Le rendu est un rastraiser
 logiciel qui dessine directement dans la mémoire de la fenêtre, donc il tourne
 sur n'importe quel PC, même sans pilote graphique correct.
 
-C++20, une seule bibliothèque statique (`apexcore`), trois jeux, une démo et un
-éditeur.
+C++20, une seule bibliothèque statique (`apexcore`), trois jeux, une démo, un
+éditeur et un vérificateur de scène.
 
 ![Démo](docs/demo.png)
 
@@ -81,9 +81,20 @@ bas (ligne, colonne, nombre d'entités, état du fichier).
 
 ![Panneau de code](docs/editor-code.png)
 
-Les commandes : taper du texte, `Entrée` pour une nouvelle ligne, `Retour`
-(backspace) pour effacer, flèches gauche/droite pour déplacer le curseur, `Tab`
-pour deux espaces, `F5` pour relancer la scène.
+Les commandes :
+
+| Entrée | Effet |
+| --- | --- |
+| `clic gauche` dans le code | place le curseur à la ligne et à la colonne cliquées |
+| `flèches haut/bas` | ligne précédente ou suivante, même colonne |
+| `flèches gauche/droite` | un caractère |
+| `Entrée` / `Retour` | nouvelle ligne / effacer |
+| `Tab` | deux espaces |
+| `F5` | relit le texte et reconstruit le monde |
+
+Le clic utilise les coordonnées de l'événement souris (pas la position courante
+du pointeur), donc le curseur tombe exactement là où on a cliqué. Les flèches
+sont lues sur le front montant : une pression vaut une ligne, pas soixante.
 
 Une scène est une ligne par entité :
 
@@ -109,6 +120,35 @@ boucle. Le texte de l'interface est dessiné par la couche plateforme (GDI sur l
 tampon de la fenêtre, donc sans copie) ; les jeux, eux, n'utilisent pas cette
 couche.
 
+### Une deuxième scène, sans taper une touche
+
+L'analyseur est dans `src/editor/SceneParser.cpp`, partagé par l'éditeur et par
+un vérificateur sans fenêtre. Une scène peut donc être ouverte au démarrage :
+
+```sh
+./build/ApexEditor.exe scenes/courtyard.apex
+APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
+```
+
+![Deuxième scène dans l'éditeur](docs/editor-courtyard.png)
+
+La capture ci-dessus vient de `APEX_SCENE=scenes/courtyard.apex`, avec
+`APEX_SHOT` : personne n'a tapé dans la fenêtre. Le même fichier se vérifie sans
+éditeur du tout :
+
+```sh
+$ ./build/ApexSceneCheck.exe scenes/courtyard.apex
+scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
+   0  quad     asphalt  pos   0.00   0.00   0.00   size  44.00   1.00  44.00
+   1  quad     checker  pos   0.00   0.02   2.00   size  10.00   1.00  30.00
+   ...
+```
+
+`ApexSceneCheck` lit le fichier, lance le même analyseur et imprime chaque entité
+(maillage, texture, position, taille). Il sort en erreur si une ligne est
+incomplète ou si la scène est vide, donc il peut servir de test de non-régression
+sur le langage de scène.
+
 ## Compiler et lancer
 
 Prérequis : CMake ≥ 3.20 et un compilateur C++20. Rien d'autre : pas de paquet
@@ -122,10 +162,18 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/ApexCore.exe        # démo
 ./build/ApexEditor.exe      # éditeur : code à droite, rendu à gauche
+./build/ApexEditor.exe scenes/courtyard.apex
+./build/ApexSceneCheck.exe scenes/courtyard.apex   # analyseur, sans fenêtre
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
 ```
+
+Les cinq exécutables sont aussi lancés par double-clic. Ils sont compilés en
+application console : Windows leur crée une fenêtre noire, et fermer cette
+fenêtre tue le jeu (symptôme « ça ouvre puis ça se ferme »). Le moteur cache
+donc la console quand elle n'appartient qu'à lui, et met la fenêtre du jeu au
+premier plan ; lancé depuis un terminal, l'affichage de log reste visible.
 
 La fenêtre se ferme avec la croix, ou avec `Engine::quit()`. Le titre affiche
 `ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <état du jeu>`.
@@ -179,9 +227,14 @@ commandes. Aucune traduction de données entre les deux modes.
   (`edgeFunction`), d'où zéro fissure entre deux triangles voisins.
 - **Clipping du plan proche** en espace homogène (Sutherland-Hodgman contre
   `w ≥ 0.02`) : un sol de 400 m dont la caméra est à l'intérieur reste dessiné.
-- **Éclairage par sommet** : une lumière directionnelle, un plancher ambiant
-  modulé par la normale verticale, et du brouillard vers la couleur du ciel
-  piloté par la profondeur de vue.
+- **Éclairage par pixel** : la normale et la position monde descendent jusqu'au
+  pixel. Une lumière directionnelle, un plancher ambiant modulé par la normale
+  verticale, et un reflet spéculaire (exposant 32) qui suit la courbure de la
+  surface : une sphère de 20 segments a un reflet rond, pas une tache par
+  sommet. Une face plate (sol, mur, boîte) n'a qu'une seule normale : elle est
+  éclairée une fois par triangle, ce qui garde le coût du sol négligeable.
+- **Brouillard par pixel**, calculé depuis la profondeur de vue du pixel : un
+  sol de 400 m dont les coins sont derrière la caméra ne vire pas au bleu.
 - **Correction gamma** en sortie (`sqrt`) : l'éclairage est linéaire, le tampon
   est sRGB, sinon les textures sombres deviennent noires.
 - **Rastérisation double face** : une face retournée est dessinée, pas ignorée.
@@ -266,7 +319,7 @@ int main() {
 | --- | --- |
 | `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
-| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
+| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, taille)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
 | `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
 | `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad` |
@@ -309,17 +362,27 @@ target_link_libraries(MonJeu PRIVATE apexcore)
 - Compilation Windows complète (MSYS2 UCRT64, g++ 15.2, CMake 4.2, Ninja) en
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
   avertissement.
-- Les cinq exécutables tournent en mode CPU sur la machine de test (Intel HD
-  5500, pilote OpenGL 4.4) : environ 340 images par seconde en 640×360 pour la
-  démo et la conduite, 226 pour la plateforme, 150 à 200 pour l'aim trainer.
+- Les cinq exécutables tournent en mode CPU sur la machine de test, en
+  640×360 : environ 35 à 40 images par seconde pour la démo et la conduite,
+  plus de 250 pour la plateforme (peu de pixels couverts, caméra
+  orthographique), et davantage encore pour l'aim trainer. L'éclairage par
+  pixel coûte des images : c'est le prix du reflet et de la normale par pixel,
+  payé une fois par triangle sur les faces plates.
 - L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net) :
-  environ 20 images par seconde sur cette machine. C'est le coût du rastraiser
+  environ 13 images par seconde sur cette machine. C'est le coût du rastraiser
   logiciel en 720p, pas celui de l'interface.
+- Éditeur vérifié par messages, sans toucher au pointeur : un clic à la ligne 6
+  colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
+  `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
+- Analyseur de scène vérifié sur `scenes/courtyard.apex` : 20 entités, 33
+  lignes, 0 ligne invalide, affichées par `ApexSceneCheck` sans fenêtre et
+  ouvertes dans l'éditeur par `APEX_SCENE`, sans une frappe.
+- Double-clic vérifié depuis l'Explorateur : les cinq exécutables restent
+  ouverts (aucune DLL manquante, `objdump` ne montre que les DLL système).
 - Images vérifiées : `docs/*.png` sortent du tampon du moteur (`APEX_SHOT`) et
-  montrent l'herbe, l'asphalte, les briques, les roues, les cibles, la barre de
-  titre de l'éditeur et le texte coloré du panneau de code.
-- Entrées clavier et souris non testées par envoi de frappes (aucune frappe
-  n'est envoyée sur la machine) ; elles ont été validées en jouant à la main.
+  montrent l'herbe, l'asphalte, les briques, les roues, les cibles, les reflets
+  du métal, la barre de titre de l'éditeur et le texte coloré du panneau de
+  code.
 - Le mode GPU natif n'existe pas encore : tout passe par le rastraiser CPU.
 
 ## Étape suivante
