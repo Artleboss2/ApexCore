@@ -18,7 +18,9 @@ namespace apex::backend {
 // inside L1 and the depth test never leaves the cache.
 inline constexpr u32 kTileSize = 32;
 
-// A vertex after projection, ready for the scan loop.
+// A vertex after projection, ready for the scan loop. The normal and the world
+// position travel to the pixel: lighting is evaluated per pixel, not per vertex,
+// so a 20-triangle sphere still gets a round highlight.
 struct ScreenVertex {
     f32 x = 0.0f;
     f32 y = 0.0f;
@@ -26,9 +28,25 @@ struct ScreenVertex {
     f32 u = 0.0f;
     f32 v = 0.0f;
     f32 invW = 1.0f;
-    f32 r = 0.0f;
-    f32 g = 0.0f;
-    f32 b = 0.0f;
+    f32 nx = 0.0f;
+    f32 ny = 0.0f;
+    f32 nz = 0.0f;
+    f32 wx = 0.0f;
+    f32 wy = 0.0f;
+    f32 wz = 0.0f;
+    // Flat faces (ground, walls, boxes) carry one lighting value: the normal is
+    // the same over the whole triangle, so per-pixel lighting would repeat the
+    // same sum a million times.
+    f32 flatLum = 0.0f;
+    f32 flatSpec = 0.0f;
+    bool flat = false;
+};
+
+// Uniform surface data of one draw call: tint, specular strength and the eye.
+struct Surface {
+    Vec3 base{1.0f, 1.0f, 1.0f};
+    Vec3 camera{0.0f, 0.0f, 0.0f};
+    f32 specular = 0.0f;
 };
 
 class CpuRaster {
@@ -41,18 +59,20 @@ public:
 
     // Runs the whole command buffer into target (0x00RRGGBB pixels, top-down).
     void execute(const renderer::RenderCommand *commands, u32 count, u32 *target,
-                 const renderer::Geometry &geometry, const u32 *atlas, Vec3 skyColor) noexcept;
+                 const renderer::Geometry &geometry, const u32 *atlas, Vec3 skyColor,
+                 Vec3 cameraPosition) noexcept;
 
     [[nodiscard]] u32 width() const noexcept { return width_; }
     [[nodiscard]] u32 height() const noexcept { return height_; }
 
 private:
     void drawIndexed(const renderer::RenderCommand &command, u32 *target,
-                     const renderer::Geometry &geometry, const u32 *atlas, Vec3 skyColor) noexcept;
+                     const renderer::Geometry &geometry, const u32 *atlas, Vec3 skyColor,
+                     Vec3 cameraPosition) noexcept;
 
     // Scans one screen-space triangle, clipped to the frame, tile by tile.
     void rasterizeTriangle(ScreenVertex *vertices, u32 texture, u32 *target,
-                           const u32 *atlas) noexcept;
+                           const u32 *atlas, const Surface &surface, Vec3 skyColor) noexcept;
 
     u16 *depth_ = nullptr;
     u32 width_ = 0;
