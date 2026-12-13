@@ -38,6 +38,14 @@ public:
     void captureMouse(bool captured) noexcept;
     [[nodiscard]] f32 mouseDeltaX() const noexcept { return mouseDeltaX_; }
     [[nodiscard]] f32 mouseDeltaY() const noexcept { return mouseDeltaY_; }
+    // Cursor position in back-buffer pixels (window pixels scaled to the
+    // render resolution), 0,0 at the top left of the client area.
+    [[nodiscard]] i32 mouseX() const noexcept { return mouseX_; }
+    [[nodiscard]] i32 mouseY() const noexcept { return mouseY_; }
+    // Position of the last press, also in back-buffer pixels: the click carries
+    // its own coordinates, so it cannot disagree with the current cursor.
+    [[nodiscard]] i32 clickX() const noexcept { return clickX_; }
+    [[nodiscard]] i32 clickY() const noexcept { return clickY_; }
     [[nodiscard]] bool mouseDown(int button) const noexcept;
     [[nodiscard]] bool mouseClicked(int button) const noexcept;
 
@@ -61,7 +69,7 @@ public:
     // the engine never does.
     void onResize(u32 width, u32 height) noexcept;
     void onKey(int virtualKey, bool down) noexcept;
-    void onMouseButton(int button, bool down) noexcept;
+    void onMouseButton(int button, bool down, i32 clientX, i32 clientY) noexcept;
     void onChar(u32 codepoint) noexcept;
 
 private:
@@ -88,6 +96,10 @@ private:
     f32 mouseDeltaY_ = 0.0f;
     i32 lastCursorX_ = 0;
     i32 lastCursorY_ = 0;
+    i32 mouseX_ = 0;
+    i32 mouseY_ = 0;
+    i32 clickX_ = 0;
+    i32 clickY_ = 0;
     bool hasLastCursor_ = false;
     bool closeRequested_ = false;
 };
