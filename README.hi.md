@@ -273,6 +273,7 @@ cmake --build build
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
+./build/ApexGameCheck.exe   # गेम के नियम, स्क्रिप्ट किए गए इनपुट, बिना विंडो
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
@@ -284,8 +285,8 @@ cmake --build build
 चलाने पर लॉग आउटपुट उसी टर्मिनल में दिखता रहता है: सबसिस्टम विरासत में मिला
 आउटपुट नहीं काटता।
 
-सिर्फ़ `ApexSceneCheck` कंसोल टूल रहता है: वह एंटिटी छापता है और बाहर निकलता
-है।
+सिर्फ़ `ApexSceneCheck` और `ApexGameCheck` कंसोल टूल रहते हैं: एक सीन की
+एंटिटी छापता है, दूसरा तीनों गेम के नियम।
 
 हर प्रोग्राम पर `src/platform/apex.ico` आइकन है (गहरी नीली पृष्ठभूमि पर सियान
 और सफ़ेद त्रिभुज), जो `src/platform/apex_icon.rc` से कंपाइल होता है। Explorer,
@@ -527,6 +528,10 @@ target_link_libraries(MyGame PRIVATE apexcore)
   कुंजी और तीन शॉर्टकट लिखता है; इंस्टॉल किया एडिटर एक तस्वीर कैप्चर करता है;
   `Uninstall.exe --uninstall --silent` फ़ोल्डर, कुंजी और शॉर्टकट हटाता है।
   एनिमेटेड विंडो इंस्टॉलेशन के दौरान कैप्चर की गई।
+- गेम के नियम बिना विंडो जाँचे गए: `ApexGameCheck` 21 नियमों पर `ok` छापता है
+  (जंप बफ़र, किनारे के बाद का समय, दबी हुई Space, निशाने की स्ट्रीक और प्रतिक्रिया,
+  लैप की गिनती) और 0 से बाहर निकलता है। जंप बफ़र खाली करने पर तीन नियम फेल होते हैं
+  और कोड 1 आता है, इसलिए टूटा नियम छुपता नहीं।
 - सीन पार्सर `scenes/courtyard.apex` पर जाँचा गया: 20 एंटिटी, 33 लाइनें, 0
   गलत लाइन, `ApexSceneCheck` से बिना विंडो छपीं और `APEX_SCENE` से एडिटर में
   खुलीं, एक भी कुंजी दबाए बिना।
