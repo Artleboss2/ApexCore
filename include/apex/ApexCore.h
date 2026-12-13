@@ -59,7 +59,10 @@ struct Config {
     u32 renderWidth = 640;
     u32 renderHeight = 360;
     u32 entityCapacity = 1024;
-    usize arenaBytes = 16u * 1024u * 1024u;
+    // The whole engine graph fits in a few megabytes: 4096 entities need
+    // 256 KiB of scene state, geometry and atlas 640 KiB, depth 460 KiB at
+    // 640x360. Asking for 4 MiB leaves room and keeps the process small.
+    usize arenaBytes = 4u * 1024u * 1024u;
 };
 
 class Engine;
@@ -109,6 +112,12 @@ public:
 
     void setClearColor(Vec3 rgb) noexcept;
     void setStatus(const char *text) noexcept;
+
+    // Restricts the 3D pass to one rectangle of the frame, in back-buffer
+    // pixels. An editor draws its panels on top of a small viewport, so the
+    // pixels behind the panels are not worth shading. Pass 0,0,0,0 for the
+    // whole frame.
+    void setViewport(i32 x, i32 y, i32 width, i32 height) noexcept;
 
     // 2D overlay in back-buffer pixels (same space as the rasterizer).
     void fillRect(i32 x, i32 y, i32 width, i32 height, Vec3 color) noexcept;
