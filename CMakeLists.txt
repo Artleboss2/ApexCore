@@ -25,6 +25,14 @@ endif()
 # ---------------------------------------------------------------------------
 # Engine library
 # ---------------------------------------------------------------------------
+# Window layer: Win32 on Windows, the offscreen buffer everywhere else. The
+# engine above it is the same code on every platform.
+if(WIN32)
+  set(APEX_PLATFORM_SOURCES src/platform/window_win32.cpp)
+else()
+  set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp)
+endif()
+
 add_library(apexcore STATIC
   src/core/engine.cpp
   src/core/fixed_timestep.cpp
@@ -34,10 +42,11 @@ add_library(apexcore STATIC
   src/core/camera.cpp
   src/core/world.cpp
   src/renderer/mesh.cpp
+  src/renderer/patch.cpp
   src/renderer/renderer.cpp
   src/backend_cpu/cpu_raster.cpp
   src/backend_gpu/gpu_backend.cpp
-  src/platform/window_win32.cpp
+  ${APEX_PLATFORM_SOURCES}
 )
 
 # include/apex/ApexCore.h is the entry point. It pulls the small engine headers
@@ -88,7 +97,11 @@ add_executable(ApexEditor
   src/editor/SceneParser.cpp
 )
 # comdlg32: Ctrl+O opens any file of the project (scene or C++ source).
-target_link_libraries(ApexEditor PRIVATE apexcore comdlg32)
+if(WIN32)
+  target_link_libraries(ApexEditor PRIVATE apexcore comdlg32)
+else()
+  target_link_libraries(ApexEditor PRIVATE apexcore)
+endif()
 target_compile_options(ApexEditor PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
@@ -117,3 +130,41 @@ foreach(game ${APEX_GAMES})
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
   )
 endforeach()
+
+# ---------------------------------------------------------------------------
+# Install and packages
+#
+# ApexCore ships as plain program folders plus one installer per platform:
+#   Windows   ZIP + the self-extracting installer built by packaging/windows
+#   macOS     DragNDrop (.dmg) + ZIP
+#   Linux     DEB + TGZ
+# The GitHub workflow runs the same cpack command on macOS and Linux.
+# ---------------------------------------------------------------------------
+install(TARGETS ApexCore ApexEditor ApexPlatformer ApexAimTrainer ApexDrive
+                ApexSceneCheck
+        RUNTIME DESTINATION bin
+        BUNDLE DESTINATION .)
+install(FILES README.md DESTINATION share/ApexCore)
+install(DIRECTORY scenes DESTINATION share/ApexCore)
+
+set(CPACK_PACKAGE_NAME "ApexCore")
+set(CPACK_PACKAGE_VENDOR "ApexCore")
+set(CPACK_PACKAGE_VERSION "1.0.0")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Game engine, renderer, three games and an editor, no third-party dependency")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "ApexCore")
+set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+set(CPACK_PACKAGE_FILE_NAME "apexcore-${CPACK_PACKAGE_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+
+if(WIN32)
+  set(CPACK_GENERATOR "ZIP")
+elseif(APPLE)
+  # The DMG is made with hdiutil in .github/workflows/installers.yml: it does not
+  # need an app bundle, which this project has none of yet.
+  set(CPACK_GENERATOR "ZIP")
+else()
+  set(CPACK_GENERATOR "DEB;TGZ")
+  set(CPACK_DEBIAN_PACKAGE_MAINTAINER "ApexCore")
+  set(CPACK_DEBIAN_PACKAGE_SECTION "games")
+  set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6, libstdc++6, libx11-6")
+endif()
+include(CPack)
