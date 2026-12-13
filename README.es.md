@@ -56,15 +56,16 @@ Tres consecuencias, que se convirtieron en las reglas del proyecto:
 | --- | --- | --- |
 | `ApexPlatformer` | plataformas 2D, cámara ortográfica, colisiones AABB, gravedad, salto, monedas, bandera de meta | A/D o flechas, Espacio para saltar, R para reiniciar |
 | `ApexAimTrainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, R para reiniciar |
-| `ApexDrive` | simulador de conducción 3D: modelo de bicicleta (batalla, dirección, fuerza del motor, resistencia), pista ovalada, pianos, luces de freno | W/S acelerar y frenar, A/D girar, R para reiniciar |
+| `ApexDrive` | simulador de conducción 3D: modelo de bicicleta (distancia entre ejes, dirección, fuerza del motor, resistencia), pista ovalada, bordillos, luces de freno, cronómetro de vuelta | W/S acelerar y frenar, A/D girar, R para reiniciar |
 
-El personaje de las plataformas es un ensamblaje de siete cajas texturizadas
+El personaje del juego de plataformas es un conjunto de siete cajas texturizadas
 (cuerpo, cabeza, gorra, brazos, piernas) animadas por rotación. La pistola del
-entrenador de puntería es un ensamblaje de cinco cajas unidas a la cámara (culata
-de madera, corredera, cañón, punto de mira, fogonazo). El coche tiene una
-**carrocería suavizada**: dos superficies curvas (carrocería y cabina) generadas
-por loft de secciones transversales redondeadas, con normales suavizadas. Ninguna
-arista de caja: el reflejo se desliza por el costado, como en una carrocería real.
+entrenador de puntería es un conjunto de cinco cajas unidas a la cámara
+(empuñadura de madera, corredera, cañón, punto de mira, fogonazo). El coche tiene
+una **carrocería suavizada**: dos superficies curvas, la carrocería y la cabina,
+generadas por barrido de secciones transversales redondeadas, con normales
+suavizadas. Ninguna arista de caja: el reflejo se desliza por el costado, como en
+una carrocería real.
 
 | Plataformas 2D | Entrenador de puntería | Conducción |
 | --- | --- | --- |
@@ -132,10 +133,10 @@ puntero), así que el cursor cae exactamente donde se ha pulsado. Las flechas se
 leen en el flanco de subida: una pulsación es una línea, no sesenta.
 
 Cada pestaña guarda su propio historial de deshacer: 48 estados, el texto entero
-por estado, reservados en el montón mientras se escribe y liberados al cambiar de
-archivo. Una serie de letras escritas cuenta como un solo deshacer, una pareja o
-un salto de línea cuentan cada uno como uno. La barra de estado dice `annule` o
-`rien a annuler`, así que una pulsación sin efecto se ve.
+por estado, reservados en el heap mientras se escribe y liberados al cambiar de
+archivo. Una serie de letras escritas cuenta como un solo paso de deshacer; cada
+pareja o cada salto de línea cuenta como uno. La barra de estado dice `annule` o
+`rien a annuler`, así que una pulsación sin efecto se nota.
 
 ## Formas suaves: los parches de Bezier
 
@@ -158,7 +159,7 @@ mallas, y el rasterizador no cambia ni una línea.
 - **LOD con histéresis**: 16×16 cerca del ojo, luego 8×8, 4×4 y 2×2 a lo lejos;
   un cambio de nivel necesita dos metros de margen, así que la caché sobrevive a
   los temblores de la cámara.
-- **Culling**: la caja de los dieciséis puntos pasa el test de los seis planos
+- **Culling**: la caja de los dieciséis puntos pasa la prueba de los seis planos
   del volumen visible antes de cualquier cálculo.
 
 `APEX_PROFILE=1` imprime la salud de la caché: `patches 0 tesselles, 2 en cache`,
@@ -214,7 +215,7 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
 
 `ApexSceneCheck` lee el archivo, ejecuta el mismo analizador e imprime cada
 entidad (malla, textura, posición, tamaño). Sale con error si una línea está
-incompleta o si la escena está vacía, así que puede servir de test de regresión
+incompleta o si la escena está vacía, así que puede servir de prueba de regresión
 sobre el lenguaje de escenas.
 
 ## Modelos 3D: Forgent3D
@@ -231,8 +232,9 @@ editable y en un archivo STEP.
 ```
 
 La caja es una fuente paramétrica (`models/crate.scad`), la misma pieza como
-STL, y una cabecera C++ escrita por el horneador. La malla horneada responde a
-`Mesh::Prop` en C++ y al nombre `crate` en una escena; `ApexDrive` pone tres
+STL, y una cabecera C++ escrita por la herramienta de horneado. La malla
+horneada responde a `Mesh::Prop` en C++ y al nombre `crate` en una escena;
+`ApexDrive` pone tres
 junto a la línea de salida y `scenes/courtyard.apex` coloca tres en el patio.
 Sin la cabecera el motor sigue compilando, y la pieza simplemente no dibuja
 nada. Detalles: [models/README.md](models/README.md).
@@ -368,17 +370,17 @@ Ninguna traducción de datos entre los dos modos.
   editor, los paneles cubren la mitad de la pantalla: sus píxeles nunca se
   sombrean, lo que divide por dos el coste del render.
 - **Teselas de 32×32 píxeles.** Una tesela = 4 KiB de color + 2 KiB de
-  profundidad: cabe en la caché L1, el test de profundidad nunca sale de la caché
+  profundidad: cabe en la caché L1, la prueba de profundidad nunca sale de la caché
   y no hace falta ningún bloqueo.
 - **Profundidad de 16 bits**: la mitad de ancho de banda que un Z-buffer de 32
   bits, y 65 536 niveles bastan de sobra en 640×360.
 - **Coordenadas subpíxel 28.4**: las aristas se evalúan en enteros
-  (`edgeFunction`), de ahí cero grietas entre dos triángulos vecinos.
+  (`edgeFunction`), de ahí que no haya grietas entre dos triángulos vecinos.
 - **Clipping del plano cercano** en espacio homogéneo (Sutherland-Hodgman contra
   `w ≥ 0.02`): un suelo de 400 m con la cámara dentro sigue dibujándose.
 - **Iluminación por píxel**: la normal y la posición de mundo bajan hasta el
-  píxel. Una luz direccional, un suelo ambiente modulado por la normal vertical y
-  un reflejo especular (exponente 32) que sigue la curvatura de la superficie:
+  píxel. Una luz direccional, un mínimo de luz ambiente modulado por la normal
+  vertical y un reflejo especular (exponente 32) que sigue la curvatura de la superficie:
   una esfera de 20 segmentos tiene un reflejo redondo, no una mancha por vértice.
   Una cara plana (suelo, pared, caja) tiene una sola normal: se ilumina una vez
   por triángulo, lo que mantiene el coste del suelo despreciable.
@@ -412,8 +414,8 @@ El módulo nativo todavía no está escrito (`backend_gpu/gpu_backend.cpp` devue
 `nullptr`, así que el motor renderiza por software). La interfaz está en su
 sitio: `create` / `execute` / `present` / `destroy`, alimentada por los mismos
 comandos. Una implementación Direct3D 11 en Windows (o Metal en Apple, Vulkan en
-Linux) se conecta sin tocar el motor ni los juegos, con un repliegue automático a
-la CPU si el dispositivo se niega a crearse.
+Linux) se conecta sin tocar el motor ni los juegos, con una vuelta automática a la CPU
+si el dispositivo no se puede crear.
 
 ## Usar el motor
 
@@ -496,7 +498,7 @@ target_link_libraries(MyGame PRIVATE apexcore)
 - **Una asignación del sistema al arrancar**: la arena reserva
   `Config::arenaBytes` (4 MiB por defecto, 6 MiB para el editor). La geometría,
   el atlas, el command buffer, los arrays del mundo y el Z-buffer se cortan de
-  ahí. El proceso completo va a 6,6 MB privados en la conducción.
+  ahí. El proceso completo ocupa 6,6 MB privados en la conducción.
 - **Cero asignaciones por fotograma**: el bucle solo escribe en arrays
   preasignados. El título se formatea en un búfer de pila.
 - **Structure of Arrays**: una entidad = 16 palabras de 4 bytes (64 bytes)
@@ -513,11 +515,11 @@ target_link_libraries(MyGame PRIVATE apexcore)
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`: cero errores, cero
   avisos.
 - Los cinco ejecutables funcionan en modo CPU en la máquina de pruebas, a
-  640×360, con el pool de hilos (ventana en primer plano): **100 i/s** en la
+  640×360, con el pool de hilos (ventana en primer plano): **100 fps** en la
   conducción, 78 en la demo, 128 en el entrenador de puntería, 451 en las
   plataformas (pocos píxeles, cámara ortográfica). El rasterizador tarda 10 ms
   por fotograma en la conducción, la construcción de comandos 0,03 ms.
-- El editor renderiza a 1280×720 sin escalado (el texto queda nítido): **49 i/s**,
+- El editor renderiza a 1280×720 sin escalado (el texto queda nítido): **49 fps**,
   de los cuales 16 ms de rasterizador (el scissor solo dibuja el viewport) y 4 ms
   de interfaz GDI. Una imagen de referencia: `APEX_PROFILE=1` imprime el tiempo
   de cada fase.
