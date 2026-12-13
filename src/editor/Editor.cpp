@@ -1,21 +1,33 @@
-// ApexCore Editor: the scene is text, the viewport is live.
+// ApexCore Editor: scenes are text, and so is the game code.
 //
 // The window is split into an entity list, a 3D viewport rendered by the
-// engine, and a code panel where you type the scene. F5 re-reads the text and
-// rebuilds the world, so you edit and see the result in the same window, the
-// way a Godot scene tab works.
+// engine, and a code panel. The panel holds several files at once: a scene
+// (.apex, parsed into the viewport) and real C++ sources from the project.
+//
+//   F5    scene tab: re-read the text.  C++ tab: build the project.
+//   F4    jump to the line of the first compiler error.
+//   Ctrl+S save the active file.  Ctrl+O open any file.
+//   F6/F7 next and previous tab.
+//
+// C++ files get a real highlighter (comments, strings, preprocessor, keywords,
+// types, numbers) and horizontal scrolling, so long lines stay editable. The
+// build runs on a worker thread, so the window keeps drawing while it compiles.
 //
 // The scene grammar and the parser live in SceneParser.cpp, shared with the
 // headless checker (ApexSceneCheck), so the language is tested without typing.
-//
-// The interface is drawn with the platform overlay (GDI text on the window
-// buffer): the runtime games do not use it, the editor does.
+
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include "apex/ApexCore.h"
 #include "editor/SceneParser.h"
@@ -37,6 +49,13 @@ constexpr apex::i32 kCodeTop = 64;
 constexpr apex::i32 kGutterWidth = 34;
 constexpr apex::i32 kCodeTextX = kCodeX + kGutterWidth + 8;
 
+// Documents. Six tabs of 40 KiB: a source file from this project fits whole,
+// and the storage is static, so no allocation happens while you type.
+constexpr apex::u32 kMaxDocs = 6;
+constexpr apex::u32 kDocBytes = 40000;
+constexpr apex::u32 kMaxCodeLines = 2048;
+constexpr apex::i32 kTabHeaderY = 6;
+
 // Colours, 0x00RRGGBB.
 constexpr apex::u32 kBarColor = 0x1b1b24;
 constexpr apex::u32 kPanelColor = 0x22222c;
@@ -48,8 +67,14 @@ constexpr apex::u32 kDimColor = 0x7a7a88;
 constexpr apex::u32 kNumberColor = 0xb5cea8;
 constexpr apex::u32 kCommentColor = 0x6a9955;
 constexpr apex::u32 kKeywordColor = 0x569cd6;
-constexpr apex::u32 kCaretColor = 0xf0f0f4;
+constexpr apex::u32 kTypeColor = 0x4ec9b0;
+constexpr apex::u32 kStringColor = 0xce9178;
+constexpr apex::u32 kPreprocColor = 0xc586c0;
+constexpr apex::u32 kCareColor = 0xf0f0f4;
 constexpr apex::u32 kLineColor = 0x2a2a38;
+constexpr apex::u32 kErrorColor = 0x5a1f22;
+constexpr apex::u32 kOkColor = 0x8ee08e;
+constexpr apex::u32 kFailColor = 0xff8a8a;
 
 const char kDefaultScene[] =
     "# scene.apex\n"
@@ -63,6 +88,41 @@ const char kDefaultScene[] =
     "cylinder -5.5 1.5 3 1.5 3 1.5 wood .65 .42 .26\n"
     "box 0 2.6 0 2 1.2 2 checker .8 .8 .85\n";
 
+// Highlight kinds.
+enum Kind : apex::u32 {
+    kPlain = 0,
+    kComment = 1,
+    kNumber = 2,
+    kKeyword = 3,
+    kType = 4,
+    kString = 5,
+    kPreproc = 6,
+};
+
+struct Doc {
+    char text[kDocBytes]{};
+    char path[260]{};
+    apex::u32 length = 0;
+    apex::u32 caret = 0;
+    apex::u32 scroll = 0;
+    apex::u32 hScroll = 0;
+    bool dirty = false;
+    bool scene = false;
+};
+
+Doc gDocs[kMaxDocs];
+apex::u32 gDocCount = 0;
+apex::u32 gActive = 0;
+apex::u32 gSceneDoc = 0;
+
+// Build worker: the flag is the only thing the UI thread polls. When it turns
+// non-zero the thread is joined, and the join publishes the buffers below.
+std::thread gBuildThread;
+std::atomic<int> gBuildResult{0}; // 0 idle or running, 1 ok, 2 failed
+char gBuildMessage[200]{};
+char gErrorFile[260]{};
+apex::u32 gErrorLine = 0;
+
 apex::Vec3 toColor(apex::u32 rgb) noexcept
 {
     return apex::Vec3(static_cast<apex::f32>((rgb >> 16) & 0xFFu) / 255.0f,
@@ -70,52 +130,479 @@ apex::Vec3 toColor(apex::u32 rgb) noexcept
                       static_cast<apex::f32>(rgb & 0xFFu) / 255.0f);
 }
 
+const char *baseName(const char *path) noexcept
+{
+    const char *slash = std::strrchr(path, '/');
+    if (slash == nullptr) {
+        slash = std::strrchr(path, '\\');
+    }
+    return slash != nullptr ? slash + 1 : path;
+}
+
+bool endsWith(const char *text, const char *suffix) noexcept
+{
+    const size_t textLength = std::strlen(text);
+    const size_t suffixLength = std::strlen(suffix);
+    if (suffixLength > textLength) {
+        return false;
+    }
+    return std::strcmp(text + textLength - suffixLength, suffix) == 0;
+}
+
+// ---------------------------------------------------------------- text model
+
+apex::u32 lineCount(const Doc &doc) noexcept
+{
+    apex::u32 lines = 1;
+    for (apex::u32 i = 0; i < doc.length; ++i) {
+        if (doc.text[i] == '\n') {
+            ++lines;
+        }
+    }
+    return lines;
+}
+
+apex::u32 lineStart(const Doc &doc, apex::u32 line) noexcept
+{
+    if (line <= 1) {
+        return 0;
+    }
+    apex::u32 current = 1;
+    for (apex::u32 i = 0; i < doc.length; ++i) {
+        if (doc.text[i] == '\n' && ++current == line) {
+            return i + 1u;
+        }
+    }
+    return doc.length;
+}
+
+apex::u32 lineEnd(const Doc &doc, apex::u32 start) noexcept
+{
+    apex::u32 end = start;
+    while (end < doc.length && doc.text[end] != '\n') {
+        ++end;
+    }
+    return end;
+}
+
+void caretLineColumn(const Doc &doc, apex::u32 &line, apex::u32 &column) noexcept
+{
+    line = 1;
+    column = 1;
+    for (apex::u32 i = 0; i < doc.caret && i < doc.length; ++i) {
+        if (doc.text[i] == '\n') {
+            ++line;
+            column = 1;
+        } else {
+            ++column;
+        }
+    }
+}
+
+void gotoLineColumn(Doc &doc, apex::u32 line, apex::u32 column) noexcept
+{
+    const apex::u32 total = lineCount(doc);
+    if (line > total) {
+        line = total;
+    }
+    const apex::u32 start = lineStart(doc, line);
+    const apex::u32 end = lineEnd(doc, start);
+    const apex::u32 lineLength = end - start;
+    if (column < 1) {
+        column = 1;
+    }
+    if (column - 1u > lineLength) {
+        column = lineLength + 1u;
+    }
+    doc.caret = start + column - 1u;
+}
+
+void insertChar(Doc &doc, char c) noexcept
+{
+    if (doc.length + 1u >= kDocBytes) {
+        return;
+    }
+    if (doc.caret > doc.length) {
+        doc.caret = doc.length;
+    }
+    for (apex::u32 i = doc.length; i > doc.caret; --i) {
+        doc.text[i] = doc.text[i - 1u];
+    }
+    doc.text[doc.caret] = c;
+    ++doc.caret;
+    ++doc.length;
+    doc.text[doc.length] = '\0';
+    doc.dirty = true;
+}
+
+void eraseBack(Doc &doc) noexcept
+{
+    if (doc.caret == 0 || doc.length == 0) {
+        return;
+    }
+    for (apex::u32 i = doc.caret - 1u; i < doc.length; ++i) {
+        doc.text[i] = doc.text[i + 1u];
+    }
+    --doc.caret;
+    --doc.length;
+    doc.dirty = true;
+}
+
+bool saveDoc(Doc &doc) noexcept
+{
+    if (doc.path[0] == '\0') {
+        return false;
+    }
+    std::FILE *file = std::fopen(doc.path, "wb");
+    if (file == nullptr) {
+        return false;
+    }
+    const size_t written = std::fwrite(doc.text, 1, doc.length, file);
+    std::fclose(file);
+    if (written != doc.length) {
+        return false;
+    }
+    doc.dirty = false;
+    return true;
+}
+
+int openDoc(const char *path) noexcept
+{
+    if (path == nullptr || path[0] == '\0') {
+        return -1;
+    }
+    for (apex::u32 i = 0; i < gDocCount; ++i) {
+        if (std::strcmp(gDocs[i].path, path) == 0) {
+            gActive = i;
+            return static_cast<int>(i);
+        }
+    }
+    if (gDocCount >= kMaxDocs) {
+        return -1;
+    }
+
+    std::FILE *file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        return -2;
+    }
+    Doc &doc = gDocs[gDocCount];
+    doc.length = static_cast<apex::u32>(std::fread(doc.text, 1, kDocBytes - 1u, file));
+    std::fclose(file);
+    doc.text[doc.length] = '\0';
+
+    std::snprintf(doc.path, sizeof(doc.path), "%s", path);
+    doc.scene = endsWith(path, ".apex");
+    doc.caret = 0;
+    doc.scroll = 0;
+    doc.hScroll = 0;
+    doc.dirty = false;
+    gActive = gDocCount;
+    ++gDocCount;
+    return static_cast<int>(gActive);
+}
+
+int addSceneDoc(const char *path) noexcept
+{
+    if (gDocCount >= kMaxDocs) {
+        return -1;
+    }
+    Doc &doc = gDocs[gDocCount];
+    std::snprintf(doc.path, sizeof(doc.path), "%s", path != nullptr ? path : "scene.apex");
+    const size_t length = std::min<size_t>(std::strlen(kDefaultScene), kDocBytes - 1u);
+    std::memcpy(doc.text, kDefaultScene, length);
+    doc.length = static_cast<apex::u32>(length);
+    doc.text[doc.length] = '\0';
+    doc.scene = true;
+    gActive = gDocCount;
+    ++gDocCount;
+    return static_cast<int>(gActive);
+}
+
+// ------------------------------------------------------------- highlighting
+
+const char *const kKeywords[] = {
+    "if",     "else",     "for",      "while",   "do",      "return",    "break",
+    "continue", "switch", "case",     "default", "const",   "constexpr", "static",
+    "inline", "noexcept", "struct",   "class",   "enum",    "namespace", "using",
+    "template", "typename", "auto",   "true",    "false",   "nullptr",   "new",
+    "delete", "public",   "private",  "protected", "virtual", "override",
+    "void",   "sizeof",   "operator", "this",
+};
+constexpr apex::u32 kKeywordCount = sizeof(kKeywords) / sizeof(kKeywords[0]);
+
+const char *const kTypes[] = {
+    "bool",  "char",   "int",     "float",   "double", "unsigned", "signed", "long",
+    "short", "size_t", "u8",      "u16",     "u32",    "u64",      "i32",    "f32",
+    "usize", "Vec2",   "Vec3",    "Vec4",    "Mat4",   "Engine",   "World",  "Camera",
+    "Mesh",  "Texture", "Config", "Game",    "SceneStats",
+};
+constexpr apex::u32 kTypeCount = sizeof(kTypes) / sizeof(kTypes[0]);
+
+bool inList(const char *start, apex::u32 length, const char *const *list,
+            apex::u32 count) noexcept
+{
+    for (apex::u32 i = 0; i < count; ++i) {
+        const char *item = list[i];
+        if (std::strlen(item) == length && std::strncmp(item, start, length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isAlpha(char c) noexcept
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool isDigit(char c) noexcept
+{
+    return c >= '0' && c <= '9';
+}
+
+// Kind of the token that starts at `at`, and its length. Handles the parts of
+// C++ that change colour: line comments, block comments, strings, characters,
+// preprocessor lines, identifiers and numbers.
+apex::u32 tokenAt(const char *text, apex::u32 at, apex::u32 end, bool &inComment,
+                  apex::u32 &length) noexcept
+{
+    const char ch = text[at];
+    // Block comment: carry the state across lines, close on "*/" when it is
+    // there, or colour the rest of the line.
+    if (inComment || (ch == '/' && at + 1u < end && text[at + 1u] == '*')) {
+        apex::u32 i = at;
+        if (!inComment) {
+            i = at + 2u;
+        }
+        while (i + 1u < end) {
+            if (text[i] == '*' && text[i + 1u] == '/') {
+                length = i + 2u - at;
+                inComment = false;
+                return kComment;
+            }
+            ++i;
+        }
+        length = end - at;
+        inComment = true;
+        return kComment;
+    }
+    if (ch == '/' && at + 1u < end && text[at + 1u] == '/') {
+        length = end - at;
+        return kComment;
+    }
+    if (ch == '"' || ch == '\'') {
+        apex::u32 i = at + 1u;
+        while (i < end) {
+            if (text[i] == '\\' && i + 1u < end) {
+                i += 2u;
+                continue;
+            }
+            if (text[i] == ch) {
+                ++i;
+                break;
+            }
+            ++i;
+        }
+        length = i - at;
+        return kString;
+    }
+    if (ch == '#' && at == 0) {
+        length = end - at;
+        return kPreproc;
+    }
+    if (isAlpha(ch)) {
+        apex::u32 i = at;
+        while (i < end && (isAlpha(text[i]) || isDigit(text[i]))) {
+            ++i;
+        }
+        length = i - at;
+        if (inList(text + at, length, kKeywords, kKeywordCount)) {
+            return kKeyword;
+        }
+        if (inList(text + at, length, kTypes, kTypeCount)) {
+            return kType;
+        }
+        return kPlain;
+    }
+    if (isDigit(ch)) {
+        apex::u32 i = at;
+        while (i < end && (isDigit(text[i]) || text[i] == '.' || text[i] == 'x' ||
+                           (text[i] >= 'a' && text[i] <= 'f'))) {
+            ++i;
+        }
+        length = i - at;
+        return kNumber;
+    }
+    length = 1;
+    return kPlain;
+}
+
+apex::u32 kindColor(apex::u32 kind) noexcept
+{
+    switch (kind) {
+    case kComment:
+        return kCommentColor;
+    case kNumber:
+        return kNumberColor;
+    case kKeyword:
+        return kKeywordColor;
+    case kType:
+        return kTypeColor;
+    case kString:
+        return kStringColor;
+    case kPreproc:
+        return kPreprocColor;
+    default:
+        return kTextColor;
+    }
+}
+
+// ------------------------------------------------------------------- build
+
+// Reads build.log and keeps the first error, so F4 can jump to it.
+void readBuildLog(int exitCode) noexcept
+{
+    gErrorFile[0] = '\0';
+    gErrorLine = 0;
+    std::FILE *log = std::fopen("build.log", "rb");
+    if (log == nullptr) {
+        std::snprintf(gBuildMessage, sizeof(gBuildMessage), "build %d (pas de build.log)",
+                      exitCode);
+        return;
+    }
+    static char text[16384];
+    const size_t read = std::fread(text, 1, sizeof(text) - 1u, log);
+    std::fclose(log);
+    text[read] = '\0';
+
+    apex::u32 errors = 0;
+    char *line = text;
+    while (line != nullptr && *line != '\0') {
+        char *next = std::strchr(line, '\n');
+        if (next != nullptr) {
+            *next = '\0';
+        }
+        const char *mark = std::strstr(line, ": error:");
+        if (mark != nullptr && errors == 0) {
+            // path:line:column: error: message
+            const char *second = nullptr;
+            const char *first = nullptr;
+            for (const char *p = mark; p > line; --p) {
+                if (*p == ':') {
+                    if (second == nullptr) {
+                        second = p;
+                    } else {
+                        first = p;
+                        break;
+                    }
+                }
+            }
+            if (first != nullptr && second != nullptr) {
+                const size_t fileLength =
+                    static_cast<size_t>(first - line) < sizeof(gErrorFile) - 1u
+                        ? static_cast<size_t>(first - line)
+                        : sizeof(gErrorFile) - 1u;
+                std::memcpy(gErrorFile, line, fileLength);
+                gErrorFile[fileLength] = '\0';
+                gErrorLine = static_cast<apex::u32>(std::atoi(first + 1));
+                std::snprintf(gBuildMessage, sizeof(gBuildMessage), "%s:%u  %s",
+                              baseName(gErrorFile), static_cast<unsigned>(gErrorLine),
+                              second + 9);
+            }
+        }
+        if (mark != nullptr) {
+            ++errors;
+        }
+        line = next != nullptr ? next + 1 : nullptr;
+    }
+
+    if (exitCode == 0) {
+        std::snprintf(gBuildMessage, sizeof(gBuildMessage), "build ok");
+        gBuildResult.store(1, std::memory_order_release);
+    } else {
+        if (errors == 0) {
+            std::snprintf(gBuildMessage, sizeof(gBuildMessage), "build echoue (%d)", exitCode);
+        }
+        gBuildResult.store(2, std::memory_order_release);
+    }
+}
+
+void startBuild() noexcept
+{
+    if (gBuildThread.joinable()) {
+        if (gBuildResult.load(std::memory_order_acquire) == 0) {
+            return; // already running
+        }
+        gBuildThread.join();
+    }
+    gBuildResult.store(0, std::memory_order_release);
+    gBuildMessage[0] = '\0';
+    gBuildThread = std::thread([] {
+        const int code = std::system("cmake --build build > build.log 2>&1");
+        readBuildLog(code);
+    });
+}
+
+#ifdef _WIN32
+int askFile(char *out, apex::u32 capacity) noexcept
+{
+    OPENFILENAMEA dialog{};
+    out[0] = '\0';
+    dialog.lStructSize = sizeof(dialog);
+    dialog.lpstrFilter =
+        "Scene et code\0*.apex;*.cpp;*.h;*.hpp\0Tous les fichiers\0*.*\0\0";
+    dialog.lpstrFile = out;
+    dialog.nMaxFile = capacity;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameA(&dialog) ? 1 : 0;
+}
+#else
+int askFile(char *, apex::u32) noexcept
+{
+    return 0;
+}
+#endif
+
+// -------------------------------------------------------------------- editor
+
 class Editor final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept override;
     void onOverlay(apex::Engine &engine) noexcept override;
+    void onShutdown(apex::Engine &engine) noexcept override;
 
-    // Scene file to open at start-up (command line or APEX_SCENE).
-    void setScenePath(const char *path) noexcept { scenePath_ = path; }
+    // Files to open at start-up (command line, APEX_SCENE, APEX_CODE).
+    void openAtStart(const char *path) noexcept;
 
 private:
-    void insert(char c) noexcept;
-    void loadScene(apex::Engine &engine) noexcept;
-    bool loadFile(const char *path) noexcept;
     void handleInput(apex::Engine &engine) noexcept;
+    void loadScene(apex::Engine &engine) noexcept;
+    void jumpToError() noexcept;
 
-    // Text navigation.
-    [[nodiscard]] apex::u32 lineCount() const noexcept;
-    [[nodiscard]] apex::u32 lineStart(apex::u32 line) const noexcept;
-    void caretLineColumn(apex::u32 &line, apex::u32 &column) const noexcept;
-    void gotoLineColumn(apex::u32 line, apex::u32 column) noexcept;
-    void moveCaretLines(apex::i32 delta) noexcept;
-    void placeCaretAt(apex::i32 x, apex::i32 y) noexcept;
+    void moveCaretLines(Doc &doc, apex::i32 delta) noexcept;
+    void placeCaretAt(Doc &doc, apex::i32 x, apex::i32 y) noexcept;
 
     void drawPanels(apex::Engine &engine) noexcept;
+    void drawTabs(apex::Engine &engine) noexcept;
     void drawCode(apex::Engine &engine) noexcept;
     void drawCharRun(apex::Engine &engine, const char *text, apex::u32 length, apex::i32 x,
                      apex::i32 y, apex::u32 color) noexcept;
 
-    char buffer_[kBufferBytes]{};
-    const char *scenePath_ = nullptr;
-    apex::u32 length_ = 0;
-    apex::u32 caret_ = 0;
-    apex::u32 entityCount_ = 0;
-    apex::u32 scroll_ = 0; // first visible code line, 0-based
-    apex::u32 malformed_ = 0;
-    // Advance of one character: the font is monospace, so a run of N characters
-    // is N times this. Measuring each run would cost one GDI call per run.
     apex::i32 advance_ = 8;
-    bool reloadLatch_ = false;
-    bool leftLatch_ = false;
-    bool rightLatch_ = false;
-    bool upLatch_ = false;
-    bool downLatch_ = false;
-    bool dirty_ = false;
-    char status_[96]{};
+    apex::i32 visibleColumns_ = 40;
+    apex::u32 entityCount_ = 0;
+    apex::u32 malformed_ = 0;
+    char status_[160]{};
 };
+
+void Editor::openAtStart(const char *path) noexcept
+{
+    const int opened = openDoc(path);
+    if (opened == -2) {
+        std::snprintf(status_, sizeof(status_), "fichier introuvable : %s", path);
+    }
+}
 
 void Editor::onStart(apex::Engine &engine) noexcept
 {
@@ -128,206 +615,39 @@ void Editor::onStart(apex::Engine &engine) noexcept
     engine.camera().setPerspective(45.0f);
     engine.camera().lookFrom(apex::Vec3(0.0f, 11.0f, 24.0f), apex::Vec3(0.0f, 2.0f, -6.0f));
 
-    length_ = static_cast<apex::u32>(std::strlen(kDefaultScene));
-    if (length_ >= kBufferBytes) {
-        length_ = kBufferBytes - 1u;
-    }
-    std::memcpy(buffer_, kDefaultScene, length_);
-    caret_ = length_;
-
     const apex::i32 tenChars = engine.textWidth("MMMMMMMMMM", kTextSize);
     advance_ = tenChars > 10 ? tenChars / 10 : 8;
+    visibleColumns_ = (kCodeWidth - kGutterWidth - 16) / (advance_ > 0 ? advance_ : 8);
 
-    // A path on the command line or in APEX_SCENE opens that scene, so a
-    // capture script (or a person) can show another level without typing.
-    if (scenePath_ != nullptr && scenePath_[0] != '\0') {
-        (void)loadFile(scenePath_);
+    // Keep the tab the user asked for: opened code files stay active.
+    const apex::u32 wasActive = gActive;
+
+    // The first .apex tab is the live scene. No scene file at all (only C++
+    // code was given): add the built-in sample so the viewport shows something.
+    gSceneDoc = 0xffffffffu;
+    for (apex::u32 i = 0; i < gDocCount; ++i) {
+        if (gDocs[i].scene) {
+            gSceneDoc = i;
+            break;
+        }
     }
+    if (gSceneDoc == 0xffffffffu) {
+        const int added = addSceneDoc("scene.apex");
+        gSceneDoc = added >= 0 ? static_cast<apex::u32>(added) : 0;
+    }
+    gActive = wasActive < gDocCount ? wasActive : gSceneDoc;
 
     loadScene(engine);
 }
 
-bool Editor::loadFile(const char *path) noexcept
-{
-    std::FILE *file = std::fopen(path, "rb");
-    if (file == nullptr) {
-        std::snprintf(status_, sizeof(status_), "fichier introuvable : %s", path);
-        return false;
-    }
-    const size_t read = std::fread(buffer_, 1, kBufferBytes - 1u, file);
-    std::fclose(file);
-    length_ = static_cast<apex::u32>(read);
-    buffer_[length_] = '\0';
-    caret_ = 0;
-    scroll_ = 0;
-    dirty_ = false;
-    return true;
-}
-
-void Editor::insert(char c) noexcept
-{
-    if (length_ + 1u >= kBufferBytes) {
-        return;
-    }
-    if (caret_ > length_) {
-        caret_ = length_;
-    }
-    for (apex::u32 i = length_; i > caret_; --i) {
-        buffer_[i] = buffer_[i - 1u];
-    }
-    buffer_[caret_] = c;
-    ++caret_;
-    ++length_;
-    buffer_[length_] = '\0';
-    dirty_ = true;
-}
-
-apex::u32 Editor::lineCount() const noexcept
-{
-    apex::u32 lines = 1;
-    for (apex::u32 i = 0; i < length_; ++i) {
-        if (buffer_[i] == '\n') {
-            ++lines;
-        }
-    }
-    return lines;
-}
-
-apex::u32 Editor::lineStart(apex::u32 line) const noexcept
-{
-    if (line <= 1) {
-        return 0;
-    }
-    apex::u32 current = 1;
-    for (apex::u32 i = 0; i < length_; ++i) {
-        if (buffer_[i] == '\n' && ++current == line) {
-            return i + 1u;
-        }
-    }
-    return length_;
-}
-
-void Editor::caretLineColumn(apex::u32 &line, apex::u32 &column) const noexcept
-{
-    line = 1;
-    column = 1;
-    for (apex::u32 i = 0; i < caret_ && i < length_; ++i) {
-        if (buffer_[i] == '\n') {
-            ++line;
-            column = 1;
-        } else {
-            ++column;
-        }
-    }
-}
-
-void Editor::gotoLineColumn(apex::u32 line, apex::u32 column) noexcept
-{
-    const apex::u32 total = lineCount();
-    if (line > total) {
-        line = total;
-    }
-    const apex::u32 start = lineStart(line);
-    apex::u32 end = start;
-    while (end < length_ && buffer_[end] != '\n') {
-        ++end;
-    }
-    // Column 1 means "before the first character"; clamp to the line end.
-    const apex::u32 length = end - start;
-    if (column < 1) {
-        column = 1;
-    }
-    if (column - 1u > length) {
-        column = length + 1u;
-    }
-    caret_ = start + column - 1u;
-}
-
-void Editor::moveCaretLines(apex::i32 delta) noexcept
-{
-    apex::u32 line = 0;
-    apex::u32 column = 0;
-    caretLineColumn(line, column);
-    const apex::u32 target =
-        delta < 0 ? (line > 1 ? line - 1u : 1u) : line + 1u;
-    gotoLineColumn(target, column);
-}
-
-void Editor::placeCaretAt(apex::i32 x, apex::i32 y) noexcept
-{
-    if (x < kCodeTextX || x >= kCodeX + kCodeWidth || y < kCodeTop) {
-        return;
-    }
-    const apex::i32 row = (y - kCodeTop) / kLineHeight;
-    const apex::i32 column = (x - kCodeTextX) / (advance_ > 0 ? advance_ : 8);
-    const apex::u32 line = scroll_ + (row > 0 ? static_cast<apex::u32>(row) : 0u) + 1u;
-    gotoLineColumn(line, column > 0 ? static_cast<apex::u32>(column) + 1u : 1u);
-}
-
-void Editor::handleInput(apex::Engine &engine) noexcept
-{
-    char c = engine.nextChar();
-    while (c != 0) {
-        if (c == '\r') {
-            insert('\n');
-        } else if (c == '\b') {
-            if (caret_ > 0) {
-                for (apex::u32 i = caret_ - 1u; i < length_; ++i) {
-                    buffer_[i] = buffer_[i + 1u];
-                }
-                --caret_;
-                --length_;
-                dirty_ = true;
-            }
-        } else if (c == '\t') {
-            insert(' ');
-            insert(' ');
-        } else if (c >= 32 && c <= 126) {
-            insert(c);
-        }
-        c = engine.nextChar();
-    }
-
-    // Edges, not states: one line per press, not one per fixed step.
-    const bool left = engine.isKeyDown(apex::Key::Left);
-    const bool right = engine.isKeyDown(apex::Key::Right);
-    const bool up = engine.isKeyDown(apex::Key::Up);
-    const bool down = engine.isKeyDown(apex::Key::Down);
-
-    if (left && !leftLatch_ && caret_ > 0) {
-        --caret_;
-    }
-    if (right && !rightLatch_ && caret_ < length_) {
-        ++caret_;
-    }
-    if (up && !upLatch_) {
-        moveCaretLines(-1);
-    }
-    if (down && !downLatch_) {
-        moveCaretLines(1);
-    }
-    leftLatch_ = left;
-    rightLatch_ = right;
-    upLatch_ = up;
-    downLatch_ = down;
-
-    // Click in the code panel: the caret goes to that line and column.
-    if (engine.mouseClicked(apex::MouseButton::Left)) {
-        const apex::Vec2 click = engine.mouseClickPosition();
-        placeCaretAt(static_cast<apex::i32>(click.x), static_cast<apex::i32>(click.y));
-    }
-
-    const bool reload = engine.isKeyDown(apex::Key::F5);
-    if (reload && !reloadLatch_) {
-        loadScene(engine);
-    }
-    reloadLatch_ = reload;
-}
-
 void Editor::loadScene(apex::Engine &engine) noexcept
 {
+    if (gDocCount == 0) {
+        return;
+    }
+    const Doc &doc = gDocs[gSceneDoc];
     const apex::editor::SceneStats stats =
-        apex::editor::parseScene(buffer_, length_, engine.world());
+        apex::editor::parseScene(doc.text, doc.length, engine.world());
     entityCount_ = stats.entities;
     malformed_ = stats.malformed;
 
@@ -335,10 +655,170 @@ void Editor::loadScene(apex::Engine &engine) noexcept
     // starts at the origin for one frame.
     engine.world().beginStep();
 
-    std::snprintf(status_, sizeof(status_), "%u entites  |  %s  |  F5 relance la scene",
-                  static_cast<unsigned>(entityCount_), dirty_ ? "scene modifiee" : "scene.apex");
+    std::snprintf(status_, sizeof(status_), "%u entites  |  %s",
+                  static_cast<unsigned>(entityCount_), baseName(doc.path));
     engine.setStatus(status_);
-    dirty_ = false;
+    gDocs[gSceneDoc].dirty = false;
+}
+
+void Editor::moveCaretLines(Doc &doc, apex::i32 delta) noexcept
+{
+    apex::u32 line = 0;
+    apex::u32 column = 0;
+    caretLineColumn(doc, line, column);
+    const apex::u32 target = delta < 0 ? (line > 1 ? line - 1u : 1u) : line + 1u;
+    gotoLineColumn(doc, target, column);
+}
+
+void Editor::placeCaretAt(Doc &doc, apex::i32 x, apex::i32 y) noexcept
+{
+    if (x < kCodeTextX || x >= kCodeX + kCodeWidth || y < kCodeTop) {
+        return;
+    }
+    const apex::i32 row = (y - kCodeTop) / kLineHeight;
+    const apex::i32 column =
+        (x - kCodeTextX) / (advance_ > 0 ? advance_ : 8) + static_cast<apex::i32>(doc.hScroll);
+    const apex::u32 line = doc.scroll + (row > 0 ? static_cast<apex::u32>(row) : 0u) + 1u;
+    gotoLineColumn(doc, line, column > 0 ? static_cast<apex::u32>(column) + 1u : 1u);
+}
+
+void Editor::jumpToError() noexcept
+{
+    if (gErrorFile[0] == '\0' || gErrorLine == 0) {
+        return;
+    }
+    int slot = -1;
+    for (apex::u32 i = 0; i < gDocCount; ++i) {
+        if (std::strcmp(gDocs[i].path, gErrorFile) == 0) {
+            slot = static_cast<int>(i);
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = openDoc(gErrorFile);
+    }
+    if (slot < 0) {
+        std::snprintf(status_, sizeof(status_), "erreur dans %s (fichier ferme)",
+                      baseName(gErrorFile));
+        return;
+    }
+    gActive = static_cast<apex::u32>(slot);
+    gotoLineColumn(gDocs[slot], gErrorLine, 1);
+    // Scroll so the error is in the middle of the panel.
+    gDocs[slot].scroll = gErrorLine > 6 ? gErrorLine - 6 : 0;
+}
+
+void Editor::handleInput(apex::Engine &engine) noexcept
+{
+    static bool keys[256]{};
+    auto pressed = [&](apex::Key key) -> bool {
+        const int index = static_cast<int>(key) & 0xFF;
+        const bool down = engine.isKeyDown(key);
+        const bool edge = down && !keys[index];
+        keys[index] = down;
+        return edge;
+    };
+
+    if (gDocCount == 0) {
+        return;
+    }
+    Doc &doc = gDocs[gActive];
+    const bool control = engine.isKeyDown(apex::Key::Control);
+
+    char c = engine.nextChar();
+    while (c != 0) {
+        if (!control) {
+            if (c == '\r') {
+                insertChar(doc, '\n');
+            } else if (c == '\b') {
+                eraseBack(doc);
+            } else if (c == '\t') {
+                insertChar(doc, ' ');
+                insertChar(doc, ' ');
+            } else if (c >= 32 && c <= 126) {
+                insertChar(doc, c);
+            }
+        }
+        c = engine.nextChar();
+    }
+
+    // Edges, not states: one move per press, not one per fixed step.
+    if (pressed(apex::Key::Left) && doc.caret > 0) {
+        --doc.caret;
+    }
+    if (pressed(apex::Key::Right) && doc.caret < doc.length) {
+        ++doc.caret;
+    }
+    if (pressed(apex::Key::Up)) {
+        moveCaretLines(doc, -1);
+    }
+    if (pressed(apex::Key::Down)) {
+        moveCaretLines(doc, 1);
+    }
+
+    // Tabs.
+    if (pressed(apex::Key::F6) && gDocCount > 1) {
+        gActive = (gActive + 1u) % gDocCount;
+    }
+    if (pressed(apex::Key::F7) && gDocCount > 1) {
+        gActive = (gActive + gDocCount - 1u) % gDocCount;
+    }
+
+    if (pressed(apex::Key::F5)) {
+        if (doc.scene) {
+            gSceneDoc = gActive;
+            loadScene(engine);
+        } else {
+            startBuild();
+        }
+    }
+    if (pressed(apex::Key::F4)) {
+        jumpToError();
+    }
+
+    if (control && pressed(apex::Key::S)) {
+        if (saveDoc(doc)) {
+            std::snprintf(status_, sizeof(status_), "sauve : %s", doc.path);
+        } else {
+            std::snprintf(status_, sizeof(status_), "ecriture impossible : %s", doc.path);
+        }
+    }
+    if (control && pressed(apex::Key::O)) {
+        static char chosen[260];
+        if (askFile(chosen, sizeof(chosen)) == 1) {
+            const int slot = openDoc(chosen);
+            if (slot < 0) {
+                std::snprintf(status_, sizeof(status_), "ouverture impossible : %s", chosen);
+            } else if (gDocs[slot].scene) {
+                gSceneDoc = static_cast<apex::u32>(slot);
+                loadScene(engine);
+            }
+        }
+    }
+
+    // Build result, collected once the worker thread has finished.
+    if (gBuildThread.joinable() &&
+        gBuildResult.load(std::memory_order_acquire) != 0) {
+        gBuildThread.join();
+    }
+
+    // Click: a tab switches file, the text area moves the caret.
+    if (engine.mouseClicked(apex::MouseButton::Left)) {
+        const apex::Vec2 click = engine.mouseClickPosition();
+        const apex::i32 x = static_cast<apex::i32>(click.x);
+        const apex::i32 y = static_cast<apex::i32>(click.y);
+        if (y >= kTopBarHeight + kTabHeaderY && y < kTopBarHeight + 28 &&
+            x >= kCodeX && x < kCodeX + kCodeWidth) {
+            const apex::u32 shown = std::min<apex::u32>(gDocCount, 4u);
+            const apex::u32 width = static_cast<apex::u32>(kCodeWidth) / shown;
+            const apex::u32 index = static_cast<apex::u32>((x - kCodeX) / static_cast<apex::i32>(width));
+            if (index < shown) {
+                gActive = index;
+            }
+        } else {
+            placeCaretAt(gDocs[gActive], x, y);
+        }
+    }
 }
 
 void Editor::drawCharRun(apex::Engine &engine, const char *text, apex::u32 length, apex::i32 x,
@@ -355,6 +835,35 @@ void Editor::drawCharRun(apex::Engine &engine, const char *text, apex::u32 lengt
     engine.drawText(x, y, toColor(color), run, kTextSize, false);
 }
 
+void Editor::drawTabs(apex::Engine &engine) noexcept
+{
+    const apex::i32 panelTop = kTopBarHeight;
+    const apex::u32 shown = std::min<apex::u32>(gDocCount, 4u);
+    const apex::i32 width = kCodeWidth / static_cast<apex::i32>(shown > 0 ? shown : 1u);
+
+    for (apex::u32 i = 0; i < shown; ++i) {
+        const apex::i32 tabX = kCodeX + static_cast<apex::i32>(i) * width;
+        const bool active = i == gActive;
+        engine.fillRect(tabX + 2, panelTop + kTabHeaderY, width - 4, 24,
+                        toColor(active ? 0x2f2f3d : 0x24242f));
+        if (active) {
+            engine.fillRect(tabX + 2, panelTop + kTabHeaderY + 22, width - 4, 2,
+                            toColor(kAccent));
+        }
+        char name[24];
+        std::snprintf(name, sizeof(name), "%s%s", baseName(gDocs[i].path),
+                      gDocs[i].dirty ? "*" : "");
+        // Keep the tab label inside its width.
+        apex::u32 keep = 0;
+        while (name[keep] != '\0' && keep < 12u) {
+            ++keep;
+        }
+        name[keep] = '\0';
+        engine.drawText(tabX + 8, panelTop + kTabHeaderY + 4,
+                        toColor(active ? kTextColor : kDimColor), name, 12, active);
+    }
+}
+
 void Editor::drawCode(apex::Engine &engine) noexcept
 {
     const apex::i32 height = static_cast<apex::i32>(engine.config().renderHeight);
@@ -362,54 +871,66 @@ void Editor::drawCode(apex::Engine &engine) noexcept
     const apex::i32 panelBottom = height - kStatusHeight;
 
     engine.fillRect(kCodeX, panelTop, kCodeWidth, panelBottom - panelTop, toColor(kCodeColor));
-    engine.fillRect(kCodeX, panelTop, kCodeWidth, 34, toColor(kBarColor));
 
-    // Tab header.
-    engine.fillRect(kCodeX, panelTop + 6, 96, 22, toColor(0x2f2f3d));
-    engine.drawText(kCodeX + 10, panelTop + 9, toColor(kTextColor), "scene.apex", 13, false);
-    engine.drawText(kCodeX + 300, panelTop + 9, toColor(kAccent), "F5", 13, true);
+    drawTabs(engine);
 
     // Gutter.
     engine.fillRect(kCodeX, panelTop + 34, kGutterWidth, panelBottom - panelTop - 34,
                     toColor(kGutterColor));
 
+    if (gDocCount == 0) {
+        return;
+    }
+    Doc &doc = gDocs[gActive];
+
     apex::u32 caretLine = 0;
     apex::u32 caretColumn = 0;
-    caretLineColumn(caretLine, caretColumn);
+    caretLineColumn(doc, caretLine, caretColumn);
 
     const apex::i32 visibleLines = (panelBottom - kCodeTop) / kLineHeight;
 
-    // Keep the caret visible by scrolling whole lines.
-    if (caretLine <= scroll_ + 1u) {
-        scroll_ = caretLine > 1u ? caretLine - 1u : 0u;
-    } else if (static_cast<apex::i32>(caretLine) > static_cast<apex::i32>(scroll_) + visibleLines) {
-        scroll_ = caretLine - static_cast<apex::u32>(visibleLines);
+    // Keep the caret visible, vertically and horizontally.
+    if (caretLine <= doc.scroll + 1u) {
+        doc.scroll = caretLine > 1u ? caretLine - 1u : 0u;
+    } else if (static_cast<apex::i32>(caretLine) >
+               static_cast<apex::i32>(doc.scroll) + visibleLines) {
+        doc.scroll = caretLine - static_cast<apex::u32>(visibleLines);
+    }
+    if (caretColumn <= doc.hScroll + 1u) {
+        doc.hScroll = caretColumn > 1u ? caretColumn - 1u : 0u;
+    } else if (static_cast<apex::i32>(caretColumn) >
+               static_cast<apex::i32>(doc.hScroll) + visibleColumns_ - 2) {
+        doc.hScroll = caretColumn - static_cast<apex::u32>(visibleColumns_) + 2u;
     }
 
     // Line start offsets, so hit testing and drawing agree.
-    apex::u32 starts[kMaxSceneLines]{};
+    apex::u32 starts[kMaxCodeLines]{};
     apex::u32 totalLines = 1;
     starts[0] = 0;
-    for (apex::u32 i = 0; i < length_ && totalLines < kMaxSceneLines; ++i) {
-        if (buffer_[i] == '\n') {
+    for (apex::u32 i = 0; i < doc.length && totalLines < kMaxCodeLines; ++i) {
+        if (doc.text[i] == '\n') {
             starts[totalLines++] = i + 1u;
         }
     }
-
-    if (scroll_ > totalLines - 1u) {
-        scroll_ = totalLines - 1u;
+    if (doc.scroll > totalLines - 1u) {
+        doc.scroll = totalLines - 1u;
     }
 
-    const apex::u32 firstLine = scroll_;
+    const apex::u32 firstLine = doc.scroll;
     const apex::u32 lastLine = static_cast<apex::u32>(
         std::min<int>(static_cast<int>(totalLines),
-                      static_cast<int>(scroll_) + visibleLines + 1));
+                      static_cast<int>(doc.scroll) + visibleLines + 1));
+
+    // Error line marker, when the build failed in this file.
+    apex::u32 errorLine = 0;
+    if (gErrorFile[0] != '\0' && std::strcmp(gErrorFile, doc.path) == 0) {
+        errorLine = gErrorLine;
+    }
 
     char lineNumber[8];
     for (apex::u32 lineIndex = firstLine; lineIndex < lastLine; ++lineIndex) {
         const apex::u32 start = starts[lineIndex];
-        const apex::u32 end = lineIndex + 1u < totalLines ? starts[lineIndex + 1u] - 1u : length_;
-        const apex::u32 lineLength = end > start ? end - start : 0u;
+        const apex::u32 end = lineIndex + 1u < totalLines ? starts[lineIndex + 1u] - 1u : doc.length;
         const apex::i32 lineY = kCodeTop + (static_cast<apex::i32>(lineIndex) -
                                             static_cast<apex::i32>(firstLine)) *
                                                kLineHeight;
@@ -417,53 +938,42 @@ void Editor::drawCode(apex::Engine &engine) noexcept
         if (lineIndex + 1u == caretLine) {
             engine.fillRect(kCodeX, lineY - 3, kCodeWidth, kLineHeight, toColor(kLineColor));
         }
+        if (lineIndex + 1u == errorLine) {
+            engine.fillRect(kCodeX, lineY - 3, kCodeWidth, kLineHeight, toColor(kErrorColor));
+        }
 
         std::snprintf(lineNumber, sizeof(lineNumber), "%u",
                       static_cast<unsigned>(lineIndex + 1u));
         engine.drawText(kCodeX + 12, lineY, toColor(kDimColor), lineNumber, 12, false);
 
-        // Colour runs: comments, numbers, keywords, then the rest.
+        // Horizontal scroll: start at the first visible character.
+        apex::u32 at = start + std::min(doc.hScroll, end - start);
         apex::i32 codeX = kCodeTextX;
-        apex::u32 runStart = start;
-        apex::u32 kind = 0; // 0 default, 1 comment, 2 number, 3 keyword
-        auto classify = [&](apex::u32 at) -> apex::u32 {
-            const char ch = buffer_[at];
-            if (ch == '#') {
-                return 1;
+        const apex::i32 limitX = kCodeX + kCodeWidth - 6;
+        bool inComment = false;
+
+        while (at < end && codeX < limitX) {
+            apex::u32 length = 1;
+            const apex::u32 kind = tokenAt(doc.text, at, end, inComment, length);
+            if (length == 0) {
+                length = 1;
             }
-            if ((ch >= '0' && ch <= '9') || ch == '.') {
-                return 2;
-            }
-            const bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-            return alpha ? 3u : 0u;
-        };
-        if (lineLength > 0) {
-            kind = classify(start);
-            for (apex::u32 i = start + 1u; i <= end; ++i) {
-                const apex::u32 next = i < end ? classify(i) : 99u;
-                const apex::u32 currentKind = kind;
-                if (next != currentKind || i == end) {
-                    apex::u32 color = kTextColor;
-                    if (currentKind == 1) {
-                        color = kCommentColor;
-                    } else if (currentKind == 2) {
-                        color = kNumberColor;
-                    } else if (currentKind == 3) {
-                        color = kKeywordColor;
-                    }
-                    drawCharRun(engine, buffer_ + runStart, i - runStart, codeX, lineY, color);
-                    codeX += advance_ * static_cast<apex::i32>(i - runStart);
-                    runStart = i;
-                    kind = next;
-                }
-            }
+            const apex::u32 room = static_cast<apex::u32>(limitX - codeX) /
+                                   static_cast<apex::u32>(advance_ > 0 ? advance_ : 8);
+            const apex::u32 draw = std::min(length, room > 0 ? room : 1u);
+            drawCharRun(engine, doc.text + at, draw, codeX, lineY, kindColor(kind));
+            codeX += advance_ * static_cast<apex::i32>(draw);
+            at += length;
         }
 
         // Caret: one character advance per column, monospace font.
         if (lineIndex + 1u == caretLine) {
             const apex::u32 column = caretColumn > 0 ? caretColumn - 1u : 0u;
-            const apex::i32 caretX = kCodeTextX + advance_ * static_cast<apex::i32>(column);
-            engine.fillRect(caretX, lineY - 2, 2, kLineHeight - 2, toColor(kCaretColor));
+            if (column >= doc.hScroll) {
+                const apex::i32 caretX =
+                    kCodeTextX + advance_ * static_cast<apex::i32>(column - doc.hScroll);
+                engine.fillRect(caretX, lineY - 2, 2, kLineHeight - 2, toColor(kCareColor));
+            }
         }
     }
 }
@@ -478,13 +988,14 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
     engine.fillRect(0, kTopBarHeight - 2, width, 2, toColor(0x2f2f3d));
     engine.fillRect(14, 9, 12, 12, toColor(kAccent));
     engine.drawText(34, 7, toColor(kTextColor), "ApexCore Editor", 15, true);
-    engine.drawText(190, 9, toColor(kDimColor), "|  scene  |  rendu CPU", 13, false);
+    engine.drawText(190, 9, toColor(kDimColor), "|  scene + code C++  |  rendu CPU", 13,
+                    false);
 
     const apex::u32 fps = engine.fps();
     char badge[32];
     std::snprintf(badge, sizeof(badge), "%u FPS", static_cast<unsigned>(fps));
     engine.fillRect(width - 96, 7, 82, 18, toColor(0x2b2b38));
-    engine.drawText(width - 88, 9, toColor(0x8ee08e), badge, 12, false);
+    engine.drawText(width - 88, 9, toColor(kOkColor), badge, 12, false);
 
     // Left panel: live entity list.
     const apex::i32 panelBottom = height - kStatusHeight;
@@ -523,17 +1034,32 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
 
     apex::u32 caretLine = 0;
     apex::u32 caretColumn = 0;
-    caretLineColumn(caretLine, caretColumn);
+    if (gDocCount > 0) {
+        caretLineColumn(gDocs[gActive], caretLine, caretColumn);
+    }
 
-    char statusLine[160];
-    std::snprintf(statusLine, sizeof(statusLine),
-                  "Ligne %u, Col %u     |     %u entites     |     %s%s",
+    // Three zones, left to right: caret and file, then the message, then the
+    // key hints. Each zone has its own x so the texts never overlap.
+    char leftLine[120];
+    std::snprintf(leftLine, sizeof(leftLine), "Ligne %u, Col %u  |  %s%s  |  %u ent.",
                   static_cast<unsigned>(caretLine), static_cast<unsigned>(caretColumn),
-                  static_cast<unsigned>(count), dirty_ ? "modifie" : "scene.apex",
-                  malformed_ > 0 ? "  (lignes invalides)" : "");
-    engine.drawText(14, panelBottom + 8, toColor(kTextColor), statusLine, 12, false);
-    engine.drawText(width - 368, panelBottom + 8, toColor(kDimColor),
-                    "clic : curseur   fleches : ligne   F5 : relancer", 12, false);
+                  gDocCount > 0 ? baseName(gDocs[gActive].path) : "aucun fichier",
+                  gDocCount > 0 && gDocs[gActive].dirty ? " *" : "",
+                  static_cast<unsigned>(count));
+    engine.drawText(14, panelBottom + 8, toColor(kTextColor), leftLine, 12, false);
+
+    const char *message = "F5 : scene / build";
+    if (malformed_ > 0) {
+        message = "scene : lignes invalides";
+    } else if (gBuildMessage[0] != '\0') {
+        message = gBuildMessage;
+    } else if (status_[0] != '\0') {
+        message = status_;
+    }
+    engine.drawText(450, panelBottom + 8, toColor(kDimColor), message, 12, false);
+
+    engine.drawText(width - 230, panelBottom + 8, toColor(kDimColor),
+                    "Ctrl+S  Ctrl+O  F6  F4", 12, false);
 }
 
 void Editor::onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept
@@ -548,6 +1074,14 @@ void Editor::onOverlay(apex::Engine &engine) noexcept
     // does not always run, and the caret must follow the mouse at once.
     handleInput(engine);
     drawPanels(engine);
+}
+
+void Editor::onShutdown(apex::Engine &engine) noexcept
+{
+    (void)engine;
+    if (gBuildThread.joinable()) {
+        gBuildThread.join();
+    }
 }
 
 } // namespace
@@ -565,15 +1099,24 @@ int main(int argc, char **argv)
     config.entityCapacity = 512;
     config.arenaBytes = 6u * 1024u * 1024u;
 
-    const char *scenePath = argc > 1 ? argv[1] : std::getenv("APEX_SCENE");
-
     apex::Engine engine;
     if (!engine.init(config)) {
         return 1;
     }
 
     Editor editor;
-    editor.setScenePath(scenePath);
+    for (int i = 1; i < argc; ++i) {
+        editor.openAtStart(argv[i]);
+    }
+    if (argc == 1) {
+        if (const char *scene = std::getenv("APEX_SCENE")) {
+            editor.openAtStart(scene);
+        }
+    }
+    if (const char *code = std::getenv("APEX_CODE")) {
+        editor.openAtStart(code);
+    }
+
     const bool ran = engine.run(editor);
     engine.shutdown();
     return ran ? 0 : 1;
