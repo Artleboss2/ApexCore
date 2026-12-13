@@ -93,7 +93,15 @@ Les commandes :
 | `flèches haut/bas` | ligne précédente ou suivante, même colonne |
 | `flèches gauche/droite` | un caractère |
 | `Entrée` / `Retour` | nouvelle ligne / effacer |
-| `Tab` | deux espaces |
+| `Tab` / `Maj+Tab` | deux espaces / recule de deux espaces |
+| `Début` / `Fin` | premier caractère de la ligne / fin de la ligne |
+| `Ctrl+Début` / `Ctrl+Fin` | début / fin du fichier |
+| `Ctrl+gauche` / `Ctrl+droite` | un mot en arrière / en avant |
+| `Page préc.` / `Page suiv.` | une page de lignes |
+| `Suppr` | efface le caractère à droite du curseur |
+| `(` `[` `{` `"` `'` | ajoute la paire et pose le curseur entre les deux |
+| `Entrée` | nouvelle ligne avec l'indentation de la ligne, plus deux espaces après `{` |
+| `Ctrl+Z` / `Ctrl+Y` | annule / rétablit, avec un historique par onglet |
 | `F6` / `F7` | onglet suivant / précédent |
 | `Ctrl+S` | sauve le fichier actif |
 | `Ctrl+O` | ouvre un fichier (`*.apex`, `*.cpp`, `*.h`) |
@@ -109,6 +117,39 @@ La compilation demande `cmake` et `ninja` dans le `PATH`.
 Le clic utilise les coordonnées de l'événement souris (pas la position courante
 du pointeur), donc le curseur tombe exactement là où on a cliqué. Les flèches
 sont lues sur le front montant : une pression vaut une ligne, pas soixante.
+
+Chaque onglet garde son propre historique d'annulation : 48 états, le texte
+entier par état, alloués sur le tas quand on tape et libérés au changement de
+fichier. Une suite de lettres tapées compte pour une seule annulation, une
+paire ou un retour à la ligne comptent chacun pour une. La barre d'état dit
+`annule` ou `rien a annuler`, donc une pression sans effet se voit.
+
+## Des formes lisses : les patchs de Bezier
+
+Les maillages restent des triangles, mais une surface peut se décrire avec seize
+points de contrôle : une grille 4×4, donc un patch bicubique. `patch.cpp`
+tesselle ce patch dans les mêmes tableaux de sommets et d'indices que les
+maillages, et le rastraiser ne change pas d'une ligne.
+
+- **Normales analytiques** : `dP/du` et `dP/dv` viennent des dérivées de
+  Bernstein, pas des facettes ; l'éclairage est lisse même à 4×4.
+- **Tables sur la pile** : les quatre poids de Bernstein de chaque pas sont
+  calculés une fois par patch, dans deux petits tableaux. La boucle interne ne
+  fait plus que des multiplications-additions.
+- **Cache et drapeau sale** : un patch n'est retessellé que si ses points, sa
+  génération ou son niveau de détail changent. Une caméra qui bouge coûte zéro.
+- **Topologie partagée** : les indices d'une résolution (u, v) sont générés une
+  fois et réutilisés par tous les patchs de cette résolution, via le sommet de
+  base du dessin.
+- **LOD avec hystérésis** : 16×16 près de l'œil, puis 8×8, 4×4 et 2×2 au loin ;
+  un changement de niveau demandé deux mètres de marge, donc le cache survit aux
+  tremblements de la caméra.
+- **Culling** : la boîte des seize points passe le test des six plans du volume
+  visible avant tout calcul.
+
+`APEX_PROFILE=1` imprime la santé du cache : `patches 0 tesselles, 2 en cache`,
+la preuve qu'une image immobile ne paie rien. Dans `ApexDrive`, les deux
+collines de l'ovale sont deux patchs.
 
 Une scène est une ligne par entité :
 
@@ -162,6 +203,39 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
 (maillage, texture, position, taille). Il sort en erreur si une ligne est
 incomplète ou si la scène est vide, donc il peut servir de test de non-régression
 sur le langage de scène.
+
+## Installateurs
+
+Sous Windows, `packaging/installer/build_installer.sh` construit
+`build/ApexCore-Setup.exe` (7,3 Mo). C'est un installateur écrit à la main, sans
+Inno Setup ni NSIS :
+
+- les six programmes voyagent **dans l'exécutable**, compressés par un LZ77
+  maison (`packaging/installer/lz.h`) et emballés dans une ressource `RCDATA` ;
+- la fenêtre est dessinée par GDI dans un bitmap mémoire : dégradé, trois vagues
+  qui défilent, barres qui rebondissent, barre de progression avec un reflet qui
+  la traverse, pourcentage ;
+- l'extraction tourne sur un fil de travail : l'animation ne s'arrête jamais ;
+- il écrit les fichiers dans `%LOCALAPPDATA%\ApexCore`, crée les raccourcis du
+  menu Démarrer et du bureau (IShellLink) et la ligne « Applications » du
+  registre (`HKCU\...\Uninstall\ApexCore`) ;
+- il copie le même exécutable en `Uninstall.exe` : `--uninstall` retire les
+  raccourcis, la clé de registre et les fichiers, puis le dossier disparaît tout
+  seul (cmd attend la fin du processus) ;
+- `--silent` et `--dir=<chemin>` servent aux scripts et aux tests.
+
+![Installateur](docs/setup.png)
+
+macOS et Linux : `.github/workflows/installers.yml` construit et emballe sur les
+runners GitHub — DEB et TGZ sur Ubuntu, ZIP et DMG sur macOS — et publie l'image
+rendue par chaque système.
+
+**Aucune fenêtre ne s'ouvre pour le moment sous macOS et Linux.** La couche
+fenêtre est encore Win32 seulement : ces deux systèmes compilent le même moteur
+avec `src/platform/window_offscreen.cpp`, qui rend dans un tampon mémoire. Les
+programmes tournent, `APEX_SHOT` écrit une image, mais rien ne s'affiche à
+l'écran. Une fenêtre X11 puis Cocoa est la prochaine étape ; le moteur, le rendu
+et les jeux ne changeront pas.
 
 ## Compiler et lancer
 
@@ -406,6 +480,17 @@ target_link_libraries(MonJeu PRIVATE apexcore)
   ouvre `Drive.cpp` dans son onglet, garde la scène par défaut dans le viewport
   (7 entités), `Ctrl+S` réécrit le fichier et `F5` lance la compilation
   (`build ok` dans la barre d'état, `build.log` = `ninja: no work to do`).
+- Annulation vérifiée par messages, jamais à la souris : trois lettres tapées
+  puis `Ctrl+Z` ramènent `Drive.cpp` à son empreinte SHA-256 d'origine, `Ctrl+Y`
+  les remet, et l'historique reste propre à chaque onglet.
+- Paires vérifiées : `(` donne `()`, `{` puis `Entrée` puis `x` donnent
+  `{\n  x`, `Ctrl+Début` place le curseur en tête du fichier.
+- Patchs vérifiés : `APEX_PROFILE=1` imprime `0 tesselles, 2 en cache` sur une
+  image immobile, et la capture de la conduite montre les deux collines lisses.
+- Installateur vérifié de bout en bout : `--silent --dir=...` pose huit fichiers,
+  la clé de registre et trois raccourcis ; l'éditeur installé capture une image ;
+  `Uninstall.exe --uninstall --silent` retire le dossier, la clé et les
+  raccourcis. La fenêtre animée a été capturée en cours d'installation.
 - Analyseur de scène vérifié sur `scenes/courtyard.apex` : 20 entités, 33
   lignes, 0 ligne invalide, affichées par `ApexSceneCheck` sans fenêtre et
   ouvertes dans l'éditeur par `APEX_SCENE`, sans une frappe.
