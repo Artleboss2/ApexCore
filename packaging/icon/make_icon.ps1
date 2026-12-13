@@ -21,7 +21,6 @@ Add-Type -AssemblyName System.Drawing
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $png = Join-Path $root 'src\platform\apex.png'
 $ico = Join-Path $root 'src\platform\apex.ico'
-$doc = Join-Path $root 'docs\icon.png'
 
 if ($Source -ne '') {
     Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
@@ -189,5 +188,4 @@ $writer.Flush()
 [System.IO.File]::WriteAllBytes($ico, $stream.ToArray())
 $writer.Dispose(); $stream.Dispose()
 
-Copy-Item $png $doc -Force
 Write-Output ("wrote " + $ico + " (" + (Get-Item $ico).Length + " bytes, sizes " + ($widths -join ',') + ")")
