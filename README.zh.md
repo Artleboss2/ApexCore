@@ -1,0 +1,460 @@
+# ApexCore
+
+[English](README.md) · [Français](README.fr.md) · [हिन्दी](README.hi.md) · **中文** · [Español](README.es.md)
+
+一个游戏引擎，以及一个**从零写起的渲染器**，没有任何依赖：没有 OpenGL，没有
+GLFW，没有 GLM，没有 stb。渲染是一个软件光栅化器，直接画进窗口内存，所以它能在
+任何 PC 上运行，即使那台机器没有正确的显卡驱动。
+
+C++20，一个静态库（`apexcore`），三个游戏，一个演示，一个编辑器，一个场景检查
+工具。
+
+![演示](docs/demo.png)
+
+## 为什么做 ApexCore
+
+一切都始于一台 Lenovo ThinkPad X250。那是一台老旧、怎么都用不坏的笔记本，配
+Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动停在
+**OpenGL 4.4**，没有 `ARB_direct_state_access`。结果是：一半的游戏和引擎拒绝启
+动，或者以每秒 12 帧的速度爬行。
+
+明明这台机器完全能显示一个简单的游戏，却玩不了，这实在让人恼火。所以与其去找
+一个愿意在上面跑的引擎，我干脆自己写了一个：一个**完全不**向显卡驱动提要求的
+引擎，因为它自己画像素。
+
+由此产生三个结果，它们成了这个项目的规则：
+
+1. **零依赖。** 没有要安装的东西，没有要顺带编译的东西，没有依赖显卡的东西。
+   数学、窗口、网格、纹理和光栅化器都在仓库里。
+2. **CPU 模式就是默认模式。** 驱动老旧时，引擎不会停在一条错误信息上：它降低内
+   部分辨率，然后继续跑。它不调用 OpenGL、Direct3D 或 Vulkan，所以停在
+   OpenGL 4.4 的驱动无法挡住游戏。
+3. **一切可预测。** 启动时分配一个 arena，每帧零分配，启动时不编译 shader，固定
+   60 Hz 的模拟步长。
+
+## 三个游戏
+
+| 可执行文件 | 类型 | 操作 |
+| --- | --- | --- |
+| `ApexPlatformer` | 2D 平台游戏，正交相机，AABB 碰撞，重力，跳跃，金币，终点旗 | A/D 或方向键，空格跳跃，R 重开 |
+| `ApexAimTrainer` | 第一人称瞄准训练：手持枪械，靶场上的靶子，60 秒一局 | 鼠标瞄准，左键射击，R 重开 |
+| `ApexDrive` | 3D 驾驶模拟：自行车模型（轴距、转向、发动机力、阻力），椭圆赛道，路肩，刹车灯 | W/S 加速和刹车，A/D 转向，R 重开 |
+
+平台游戏的角色由七个带纹理的盒子拼成（身体、头、帽子、手臂、腿），靠旋转做动
+画。瞄准训练的枪由五个盒子拼成，挂在相机上（木质握把、套筒、枪管、准星、枪口火
+光）。车有一个**平滑外壳**：两个曲面（车身和座舱）由圆角横截面放样生成，法线是
+平滑的。没有盒子的棱边：高光沿着侧面滑动，就像真实车身一样。
+
+| 2D 平台游戏 | 瞄准训练 | 驾驶 |
+| --- | --- | --- |
+| ![平台游戏](docs/platformer.png) | ![瞄准训练](docs/aim-trainer.png) | ![驾驶](docs/drive.png) |
+
+这些图片是 CPU 模式的真实截图，用 `APEX_SHOT` 拍摄（见下文）。它们没有经过修
+饰，而且只显示程序本身：截图读取的是程序的像素缓冲，所以周围永远不会出现桌面。
+
+## 编辑器
+
+`ApexEditor` 是你写代码、写场景或写整个游戏的窗口。右侧面板用标签页装六个文件：
+一个 `.apex` 摆放实体，一个 `.cpp` 承载游戏逻辑。不用手动打开文件：你输入文本，
+按 **F5**，场景被重新读取或项目被重新编译，左侧的渲染随之更新。
+
+![编辑器](docs/editor.png)
+
+窗口有四个区域：左侧的实体列表（实时更新），中间的 3D 渲染，右侧的代码编辑器，
+以及底部的状态栏（行、列、实体数、文件状态）。
+
+| 区域 | 作用 |
+| --- | --- |
+| `SCENE` | 每个实体一行：网格和位置 |
+| viewport | 世界渲染，透视相机 |
+| `scene.apex`、`Drive.cpp` | 当前文件的文本，带颜色：注释、字符串、`#include`、关键字、类型、数字 |
+| 状态栏 | 光标行列、当前文件、实体数、编译信息 |
+
+![代码面板](docs/editor-code.png)
+
+操作：
+
+| 输入 | 效果 |
+| --- | --- |
+| 在代码中`左键点击` | 把光标放到点击的行和列 |
+| `上/下方向键` | 上一行或下一行，同一列 |
+| `左/右方向键` | 一个字符 |
+| `Enter` / `Backspace` | 换行 / 删除 |
+| `Tab` / `Shift+Tab` | 两个空格 / 退回两个空格 |
+| `Home` / `End` | 行首字符 / 行尾 |
+| `Ctrl+Home` / `Ctrl+End` | 文件开头 / 文件结尾 |
+| `Ctrl+左` / `Ctrl+右` | 后退一个词 / 前进一个词 |
+| `Page Up` / `Page Down` | 一页行 |
+| `Delete` | 删除光标右侧的字符 |
+| `(` `[` `{` `"` `'` | 补上配对符号并把光标放在两者之间 |
+| `Enter` | 换行并沿用该行的缩进，在 `{` 之后再加两个空格 |
+| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做，每个标签页一份历史 |
+| `F6` / `F7` | 下一个 / 上一个标签页 |
+| `Ctrl+S` | 保存当前文件 |
+| `Ctrl+O` | 打开文件（`*.apex`、`*.cpp`、`*.h`） |
+| `F5` | 场景：重新读取文本并重建世界；C++ 代码：编译项目 |
+| `F4` | 跳到第一个编译错误 |
+
+在场景上，**F5** 通过 `World::clear()` 再 `World::spawn()` 重新读取文件。在 C++
+代码上，**F5** 在当前目录运行 `cmake --build build`，把输出写进 `build.log`，并读
+取 `file:line:column: error:` 这些行。信息显示在状态栏，**F4** 在该行打开文件。编
+译需要 `PATH` 里有 `cmake` 和 `ninja`。
+
+点击使用鼠标事件的坐标（不是指针的当前位置），所以光标正好落在你点击的地方。方向
+键在上升沿读取：按一次是一行，不是六十行。
+
+每个标签页保留自己的撤销历史：48 个状态，每个状态保存整段文本，打字时在堆上分
+配，切换文件时释放。连续输入的一串字母算一次撤销，一个配对或一次换行各算一次。状
+态栏会显示 `annule` 或 `rien a annuler`，所以一次没有效果的操作也能看出来。
+
+## 平滑形状：Bezier 曲面片
+
+网格仍然是三角形，但一个曲面可以用十六个控制点描述：一个 4×4 网格，也就是一个
+双三次曲面片。`patch.cpp` 把这个曲面片细分进与网格相同的顶点和索引数组，光栅化器
+一行都不用改。
+
+- **解析法线**：`dP/du` 和 `dP/dv` 来自 Bernstein 导数，而不是面片；即使在 4×4
+  下光照也是平滑的。
+- **栈上表**：每一步的四个 Bernstein 权重每个曲面片只算一次，放在两个小数组里。
+  内层循环只做乘加。
+- **缓存与脏标记**：只有当控制点、代数或细节层级变化时，曲面片才会重新细分。相机
+  移动的代价是零。
+- **共享拓扑**：某个分辨率 (u, v) 的索引只生成一次，通过绘制的基准顶点被该分辨率
+  的所有曲面片复用。
+- **带滞回的 LOD**：近处 16×16，然后 8×8、4×4，远处 2×2；切换层级需要两米的余
+  量，所以缓存能扛住相机抖动。
+- **剔除**：十六个点的包围盒先通过可见体的六个平面测试，之后才开始计算。
+
+`APEX_PROFILE=1` 会打印缓存的健康状况：`patches 0 tesselles, 2 en cache`，这证明
+静止画面不付出任何代价。在 `ApexDrive` 里，椭圆赛道的两个山丘就是两个曲面片。
+
+一个场景是每个实体一行：
+
+```text
+<mesh> <x> <y> <z> <sizeX> <sizeY> <sizeZ> <texture> [r g b]
+```
+
+- `<mesh>`：`box`、`sphere`、`cylinder` 或 `quad`。
+- `<texture>`：`white`、`checker`、`brick`、`grass`、`asphalt`、`metal`、
+  `target` 或 `wood`。
+- `[r g b]`：0 到 1 的颜色，可选（默认白色）。
+- `#` 开始一段注释。
+
+```text
+quad 0 0 0 300 1 300 grass
+box 0 .5 0 9 1 9 brick .92 .58 .48
+sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95
+```
+
+编辑器把每个文件读进一个固定的 40 KiB 缓冲，用 `World::clear()` 再
+`World::spawn()` 重建世界，循环里不做任何分配。界面文字由平台层绘制（在窗口缓冲上
+用 GDI，所以没有拷贝）；游戏本身不使用这一层。
+
+### 第二个场景，不用敲一个键
+
+解析器在 `src/editor/SceneParser.cpp`，由编辑器和另一个无窗口的检查工具共用。因此
+场景可以在启动时打开：
+
+```sh
+./build/ApexEditor.exe scenes/courtyard.apex
+APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
+```
+
+![编辑器中的第二个场景](docs/editor-courtyard.png)
+
+上面的截图来自 `APEX_SCENE=scenes/courtyard.apex`，配合 `APEX_SHOT`：没有人在窗口
+里打字。同一个文件也可以完全不用编辑器来检查：
+
+```sh
+$ ./build/ApexSceneCheck.exe scenes/courtyard.apex
+scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
+   0  quad     asphalt  pos   0.00   0.00   0.00   size  44.00   1.00  44.00
+   1  quad     checker  pos   0.00   0.02   2.00   size  10.00   1.00  30.00
+   ...
+```
+
+`ApexSceneCheck` 读取文件，运行同一个解析器，并打印每个实体（网格、纹理、位置、大
+小）。当某一行不完整或场景为空时，它以错误退出，所以它可以当作场景语言的回归测试。
+
+## 安装程序
+
+在 Windows 上，`packaging/installer/build_installer.sh` 构建
+`build/ApexCore-Setup.exe`（8.1 MB）。这是一个手写的安装程序，没有用 Inno Setup
+或 NSIS：
+
+- 各个程序**装在可执行文件内部**，用自制的 LZ77 压缩（`packaging/installer/lz.h`），
+  打包进一个 `RCDATA` 资源；
+- 窗口由 GDI 画进一个内存位图：渐变、三条滚动的波浪、跳动的竖条、带高光扫过的进度
+  条、百分比；
+- 解压在工作线程上运行：动画从不停止；
+- 它把文件写进 `%LOCALAPPDATA%\ApexCore`，创建开始菜单和桌面快捷方式
+  （IShellLink）以及注册表里的“应用”条目（`HKCU\...\Uninstall\ApexCore`）；
+- 它把同一个可执行文件复制成 `Uninstall.exe`：`--uninstall` 删除快捷方式、注册表
+  键和文件，然后文件夹自己消失（cmd 等待进程结束）；
+- `--silent` 和 `--dir=<path>` 供脚本和测试使用。
+
+![安装程序](docs/setup.png)
+
+macOS 和 Linux：`.github/workflows/installers.yml` 在 GitHub 的 runner 上构建并打
+包 —— Ubuntu 上是 DEB 和 TGZ，macOS 上是 ZIP 和 DMG —— 并发布每个系统渲染出的图
+像。
+
+**目前在 macOS 和 Linux 上不会打开窗口。** 窗口层仍然只有 Win32：这两个系统用
+`src/platform/window_offscreen.cpp` 构建同一个引擎，它渲染到一个内存缓冲。程序会
+运行，`APEX_SHOT` 会写出一张图，但屏幕上什么都不显示。下一步是先做 X11 窗口，然后
+是 Cocoa；引擎、渲染器和游戏都不会变。
+
+## 编译与运行
+
+要求：CMake ≥ 3.20 和一个 C++20 编译器。别的都不需要：没有图形包，没有 SDK。
+
+在 Windows 上用 MSYS2 UCRT64（用 g++ 15.2 和 CMake 4.2 测试过）：
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/ApexCore.exe        # demo
+./build/ApexEditor.exe      # editor: code on the right, render on the left
+./build/ApexEditor.exe scenes/courtyard.apex
+./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
+./build/ApexPlatformer.exe
+./build/ApexAimTrainer.exe
+./build/ApexDrive.exe
+```
+
+这五个可执行文件也可以双击启动。它们被编译成窗口程序（`WIN32_EXECUTABLE`，GUI 子
+系统）：Windows 不会打开控制台，游戏之前和之后都不会。没有要一直开着的东西，也没
+有要关掉的东西。从终端启动时，日志输出仍然显示在那个终端里：子系统不会切断继承的
+输出。
+
+只有 `ApexSceneCheck` 仍然是控制台工具：它打印实体然后退出。
+
+每个程序都带有 `src/platform/apex.ico` 图标（深蓝底上的青色和白色三角形），由
+`src/platform/apex_icon.rc` 编译进去。资源管理器、任务栏和安装程序的快捷方式都显示
+同一张图。图案来自 `src/platform/apex.png`，圆角方块之外是透明背景：图标周围没有白
+边。`.ico` 取这张图的七个尺寸（16 到 256），小尺寸用 32 位位图，好让 `LoadIcon` 能
+读，大尺寸用 PNG。`packaging/icon/make_icon.ps1` 从 PNG 重新生成它，
+`-Source <file.png>` 可以裁一张新图。
+
+在编辑器里，**F5** 通过 `CreateProcess` 加 `CREATE_NO_WINDOW` 启动编译，输出重定向
+到 `build.log`：编译不会闪出控制台，这在编辑器成为窗口程序之后很重要。
+
+窗口用叉号关闭，或者用 `Engine::quit()`。标题显示
+`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`。
+
+要得到可复现的截图（文档、测试）：
+
+```sh
+APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
+APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
+```
+
+引擎渲染 60 帧，写出 `frame.bmp`（24 位）然后退出：不需要点击，也不需要按键。
+
+## 自制的渲染器
+
+原理：一个**可移植的前端**，既不知道操作系统，也不知道 GPU，而它的命令有两种消费
+方式。
+
+```text
+game (public API)
+   └─ apex::World (SoA)        positions, scales, rotations, colours
+        └─ Renderer            culling + flat command buffer, 0 allocation
+             ├─ backend_cpu    tiled software rasterizer (implemented)
+             └─ backend_gpu    native D3D11 / Metal / Vulkan module (interface ready)
+                  └─ platform  window + blit (Win32 + GDI, zero copy)
+```
+
+### 命令缓冲
+
+一帧 = 一个扁平的命令数组，布局固定：
+
+| 命令 | 内容 |
+| --- | --- |
+| `Clear` | 颜色 0x00RRGGBB |
+| `SetPipeline` | 管线标识（只有一个：不透明、受光、带纹理） |
+| `DrawIndexed` | 顶点/索引偏移、实例数、纹理、`uvScale`、`mvp` 和 `model` 矩阵 |
+| `Present` | 帧结束 |
+
+CPU 和将来的 GPU 后端读**同一个结构**：同样的 `Vertex`（位置、法线、uv = 32 字
+节），同样的列主序矩阵，同样的命令。两种模式之间没有数据转换。
+
+### CPU 光栅化器
+
+- **每个核心一个线程。** 屏幕被切成水平条带，每个线程一条（包括主线程，最多四
+  条）。每条带拥有自己在颜色缓冲和 Z-buffer 中的行：像素循环里没有锁，渲染随核心
+  数扩展。`APEX_THREADS=1` 强制单线程模式以便对比。
+- **Scissor。** `Engine::setViewport()` 把 3D 渲染限制在一个矩形内。在编辑器里，面
+  板占了半个屏幕：它们的像素从不被着色，这让渲染开销减半。
+- **32×32 像素的瓦片。** 一个瓦片 = 4 KiB 颜色 + 2 KiB 深度：它装得进 L1 缓存，
+  深度测试从不离开缓存，也不需要锁。
+- **16 位深度**：带宽是 32 位 Z-buffer 的一半，而在 640×360 下 65 536 个层级绰绰
+  有余。
+- **28.4 定点亚像素坐标**：边用整数求值（`edgeFunction`），所以相邻两个三角形之间
+  没有裂缝。
+- **近平面裁剪**在齐次空间里做（对 `w ≥ 0.02` 做 Sutherland-Hodgman）：相机位于其
+  内部的 400 米地面仍然会被画出来。
+- **逐像素光照**：法线和世界坐标一直传到像素。一盏方向光、一个按垂直法线调制的环
+  境底光，以及一个跟随曲面曲率的镜面高光（指数 32）：20 段的球得到的是圆形高光，
+  而不是每个顶点一个亮点。平面（地面、墙、盒子）只有一个法线：它每个三角形只算一
+  次光照，这让地面的开销可以忽略。
+- **逐像素雾**，由像素的视图深度计算：一个 400 米地面，即使四角在相机背后，也不会
+  变蓝。
+- **输出时做 gamma 校正**（`sqrt`）：光照是线性的，缓冲是 sRGB，否则暗纹理变成黑
+  色。
+- **双面光栅化**：翻转的面会被画出来，而不是被忽略。
+
+### 纹理与网格
+
+一切都在启动时生成，没有文件，没有图像解码器：一张 256×256 的图集，4×4 个 64 像
+素的瓦片（白、棋盘、砖、草、沥青、金属、靶、木），以及四个网格（盒、球、圆柱、
+面）。纹理的重复次数由绘制发送（`uvScale` = 最大尺寸的一半），所以 60 米长的路面
+显示的是方形纹素，而不是把一张图拉伸开。
+
+### 窗口（唯一包含系统头文件的文件）
+
+`src/platform/window_win32.cpp` 用 `CreateWindowEx` 创建窗口，拥有一个**自上而下**
+的 32 位 DIB 区，并在里面绘制。光栅化器直接写进那块内存（零拷贝）；
+`StretchDIBits` 把它按窗口大小缩放后送到屏幕。前端只看到 `platform::Window` 接口：
+把引擎移植到 X11、Wayland、Cocoa 或 WASM，就是写一个这样大小的文件。
+
+### GPU 模式
+
+原生模块还没写（`backend_gpu/gpu_backend.cpp` 返回 `nullptr`，所以引擎用软件渲
+染）。接口已经就位：`create` / `execute` / `present` / `destroy`，由同样的命令喂
+给。Windows 上的 Direct3D 11 实现（或 Apple 上的 Metal、Linux 上的 Vulkan）可以直
+接接上，不用碰引擎或游戏，设备创建失败时自动回退到 CPU。
+
+## 使用引擎
+
+公开 API 都在 `include/apex/ApexCore.h` 里。复制 `src/demo/DemoGame.cpp` 开始。
+
+```cpp
+#include "apex/ApexCore.h"
+
+class MyScene final : public apex::Game {
+public:
+    void onStart(apex::Engine &engine) noexcept override {
+        engine.camera().lookFrom(apex::Vec3(0.0f, 12.0f, 22.0f),
+                                 apex::Vec3(0.0f, 1.0f, 0.0f));
+        for (apex::u32 i = 0; i < 64; ++i) {
+            const apex::u32 cube = engine.world().spawn(
+                apex::Mesh::Box,
+                apex::Vec3(static_cast<apex::f32>(i) * 2.0f - 64.0f, 0.5f, 0.0f),
+                apex::Vec3(1.0f));
+            engine.world().setTexture(cube, apex::Texture::Brick);
+            engine.world().setColor(cube, apex::Vec3(0.9f, 0.7f, 0.6f));
+        }
+    }
+
+    void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override {
+        time_ += dt;
+        apex::World &world = engine.world();
+        for (apex::u32 i = 1; i < world.count(); ++i) {
+            world.setRotationY(i, time_);
+        }
+    }
+
+private:
+    apex::f32 time_ = 0.0f;
+};
+
+int main() {
+    apex::Config config;
+    config.title = "My scene";
+    config.renderWidth = 640;   // internal resolution of the rasterizer
+    config.renderHeight = 360;
+    apex::Engine engine;
+    if (!engine.init(config)) return 1;
+    MyScene scene;
+    const bool ran = engine.run(scene);
+    engine.shutdown();
+    return ran ? 0 : 1;
+}
+```
+
+| 元素 | 作用 |
+| --- | --- |
+| `apex::Config` | 标题、窗口大小、内部分辨率、容量、arena 大小 |
+| `apex::Game` | `onStart`、`onFixedUpdate`、`onOverlay`（HUD）、`onShutdown` |
+| `apex::Engine` | `init`、`run`、`shutdown`、`quit`、`isKeyDown`、`nextChar`、`setMouseCaptured`、`mouseDelta`、`mousePosition`、`mouseClickPosition`、`isMouseDown`、`mouseClicked`、`world`、`camera`、`setClearColor`、`setStatus`、`setViewport`、`fillRect`、`drawText`、`textWidth`、`fps`、`frameMs`、`arenaUsedBytes` |
+| `apex::World` | `spawn(mesh, position, size)`、`setPosition`、`setScale`、`setRotationX/Y/Z`、`setColor`、`setTexture`、`count` |
+| `apex::Camera` | `lookFrom(position, target)`、`setPerspective(fov)`、`setOrthographic(halfHeight)` |
+| `apex::Mesh` | `Box`、`Sphere`、`Cylinder`、`Quad`、`CarBody`、`CarCanopy` |
+| `apex::Texture` | `White`、`Checker`、`Brick`、`Grass`、`Asphalt`、`Metal`、`Target`、`Wood` |
+| `apex::Vec2` / `Vec3` / `Mat4` | 自制数学：乘法、归一化、`perspective`、`orthographic`、`lookAt` |
+
+回调里的规则：
+
+- `onFixedUpdate` 总是收到 `1/60` 秒。不要读时钟：时间由引擎提供，模拟保持可复
+  现。
+- 不分配：不用 `new`、`malloc`、`std::vector` 或 `std::string`。容量在 `Config` 里
+  设定，`spawn()` 超过就拒绝。
+- 一个实体 = 一个网格、一个缩放（1 = 一个单位）、一个颜色和一个纹理。复杂的物体靠
+  拼装多个实体来构建。
+
+把引擎接到另一个项目：
+
+```cmake
+add_subdirectory(path/to/ApexCore)
+target_link_libraries(MyGame PRIVATE apexcore)
+```
+
+## 内存与确定性
+
+- **启动时一次系统分配**：arena 预留 `Config::arenaBytes`（默认 4 MiB，编辑器
+  6 MiB）。几何、图集、命令缓冲、世界数组和 Z-buffer 都从里面切出来。整个进程在驾
+  驶时占用 6.6 MB 私有内存。
+- **每帧零分配**：循环只往预分配的数组里写。标题在栈缓冲里格式化。
+- **结构体数组（SoA）**：一个实体 = 16 个 4 字节的字（64 字节），分散在连续数组里
+  （位置、缩放、旋转、颜色、上一状态）。1024 个实体 = 64 KiB，按直线遍历。
+- **固定 60 Hz 步长**（`kFixedTimestep = 1/60`），渲染不限速。墙钟时间被累加，然后
+  按精确的切片消费，`alpha` 在两个步长之间插值视觉状态，delta 上限为 250 ms。
+- **运行时没有 shader 编译**：根本没有 shader。
+
+## 验证状态
+
+- 完整的 Windows 构建（MSYS2 UCRT64，g++ 15.2，CMake 4.2，Ninja），开启
+  `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`：零错误，零警告。
+- 五个可执行文件在测试机上以 CPU 模式运行，640×360，开启线程池（窗口在前台）：驾驶
+  **100 fps**，演示 78，瞄准训练 128，平台游戏 451（像素少，正交相机）。驾驶时光栅
+  化器每帧 10 ms，命令构建 0.03 ms。
+- 编辑器以 1280×720 无缩放渲染（文字保持清晰）：**49 fps**，其中 16 ms 是光栅化器
+  （scissor 只画 viewport），4 ms 是 GDI 界面。参考图：`APEX_PROFILE=1` 会打印每个
+  阶段的耗时。
+- 进程内存：驾驶 6.6 MB 私有，编辑器 11.3 MB（4 MiB arena，编辑器 6 MiB）。整个
+  arena 只分配一次然后切分，循环里没有 `malloc`。
+- 编辑器用消息验证，不碰指针：在代码面板第 6 行第 8 列点击，然后按 `下方向键`，状态
+  栏显示 `Ligne 7, Col 8`（窗口截图）。
+- 代码编辑器用消息验证：`ApexEditor.exe src/games/Drive.cpp` 在标签页里打开
+  `Drive.cpp`，viewport 里保留默认场景（7 个实体），`Ctrl+S` 重写文件，`F5` 启动编
+  译（状态栏显示 `build ok`，`build.log` = `ninja: no work to do`）。
+- 撤销用消息验证，从不用鼠标：输入三个字母后按 `Ctrl+Z`，`Drive.cpp` 回到原来的
+  SHA-256，`Ctrl+Y` 把它们放回去，历史仍然按标签页隔离。
+- 配对验证：`(` 得到 `()`，`{` 然后 `Enter` 然后 `x` 得到 `{\n  x`，`Ctrl+Home`
+  把光标放到文件开头。
+- 曲面片验证：`APEX_PROFILE=1` 在静止画面上打印 `0 tesselles, 2 en cache`，驾驶截图
+  显示两个平滑的山丘。
+- 图标验证：对 `ApexDrive.exe` 调用 `ExtractAssociatedIcon` 返回青色三角形，每个尺
+  寸的角都是透明的，六个可执行文件都是 GUI 子系统，只有 `ApexSceneCheck` 例外（控制
+  台工具）。
+- 静默编译验证：编辑器里按 F5 把 `ninja: no work to do.` 写进 `build.log`，不打开
+  控制台。
+- 安装程序端到端验证：`--silent --dir=...` 写入八个文件、注册表键和三个快捷方式；
+  安装后的编辑器能截图；`Uninstall.exe --uninstall --silent` 删除文件夹、键和快捷方
+  式。动画窗口在安装过程中被截取。
+- 场景解析器在 `scenes/courtyard.apex` 上验证：20 个实体，33 行，0 行格式错误，由
+  `ApexSceneCheck` 无窗口打印，并由 `APEX_SCENE` 在编辑器里打开，不用敲一个键。
+- 双击从资源管理器验证：五个可执行文件保持打开（没有缺失的 DLL，`objdump` 只显示系
+  统 DLL）。
+- 图片验证：`docs/*.png` 来自引擎缓冲（`APEX_SHOT`），显示草、沥青、砖、车轮、靶
+  子、金属高光、编辑器标题栏和代码面板的彩色文本。
+- 原生 GPU 模式还不存在：一切都走 CPU 光栅化器。
+
+## 下一步
+
+为 Windows 写 `backend_gpu/gpu_backend.cpp`（Direct3D 11），然后 Apple（Metal）和
+Linux（Vulkan），基于已经就位的接口。之后：在瓦片上做线程池（瓦片本来就是独立的），
+以及用包围体而不是中心做剔除。
