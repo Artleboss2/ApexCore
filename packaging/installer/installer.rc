@@ -1,6 +1,8 @@
-// The payload travels inside the setup executable as one RCDATA resource.
-// build_installer.sh writes payload.apxb next to this file, then windres packs
-// the two together.
+// The payload travels inside the setup executable as one RCDATA resource, and
+// the setup itself carries the ApexCore icon.
+// build_installer.sh writes payload.apxb into build/, then windres packs the two
+// together.
 #include <windows.h>
 
 101 RCDATA "payload.apxb"
+2 ICON "apex.ico"
