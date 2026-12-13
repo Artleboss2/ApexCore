@@ -146,33 +146,36 @@ bool Window::pump() noexcept
         hasLastCursor_ = true;
     }
 
-    if (captured_) {
-        // Delta since the previous frame. Measuring movement (instead of the
-        // distance to the window centre) means a failed recentre cannot spin
-        // the camera: the worst case is one frame of a fast flick.
+    // A captured pointer goes back to the centre of the window on every frame,
+    // so a turn never stops at the edge of the screen. Movement is measured
+    // between two frames, not from the centre: if the recentre fails, the worst
+    // case is one frame of the last movement, not a spin. The pointer is only
+    // taken while this window has the focus, so another program keeps its own.
+    const bool grabbed = captured_ && GetForegroundWindow() == hwnd;
+    if (grabbed) {
         mouseDeltaX_ = static_cast<f32>(cursor.x - lastCursorX_);
         mouseDeltaY_ = static_cast<f32>(cursor.y - lastCursorY_);
 
         RECT client{};
         GetClientRect(hwnd, &client);
-        const i32 margin = 64;
-        if (cursor.x < 0 || cursor.y < 0 || cursor.x > client.right - client.left ||
-            cursor.y > client.bottom - client.top) {
-            POINT center{};
-            center.x = (client.right - client.left) / 2;
-            center.y = (client.bottom - client.top) / 2;
-            ClientToScreen(hwnd, &center);
-            SetCursorPos(center.x, center.y);
+        POINT center{};
+        center.x = (client.right - client.left) / 2;
+        center.y = (client.bottom - client.top) / 2;
+        ClientToScreen(hwnd, &center);
+
+        if (SetCursorPos(center.x, center.y) != 0) {
             lastCursorX_ = center.x;
             lastCursorY_ = center.y;
+        } else {
+            lastCursorX_ = cursor.x;
+            lastCursorY_ = cursor.y;
         }
-        (void)margin;
     } else {
         mouseDeltaX_ = 0.0f;
         mouseDeltaY_ = 0.0f;
+        lastCursorX_ = cursor.x;
+        lastCursorY_ = cursor.y;
     }
-    lastCursorX_ = cursor.x;
-    lastCursorY_ = cursor.y;
 
     for (int i = 0; i < 3; ++i) {
         mousePressed_[i] = false;
@@ -231,6 +234,10 @@ void Window::captureMouse(bool captured) noexcept
     }
     mouseDeltaX_ = 0.0f;
     mouseDeltaY_ = 0.0f;
+    // The next frame takes the pointer as a new starting point: a click that
+    // grabs the mouse again must not turn the view by the distance moved while
+    // it was free.
+    hasLastCursor_ = false;
 }
 
 void Window::onResize(u32 width, u32 height) noexcept
