@@ -287,6 +287,7 @@ cmake --build build
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
+./build/ApexGameCheck.exe   # regles des jeux, entrees scriptees, sans fenetre
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
@@ -298,7 +299,8 @@ aucune console, ni avant ni après le jeu. Rien à garder ouvert, rien à fermer
 Lancé depuis un terminal, l'affichage de log reste visible dans ce terminal :
 le sous-système ne coupe pas les sorties héritées.
 
-Seul `ApexSceneCheck` reste un outil console : il imprime les entités et sort.
+Seuls `ApexSceneCheck` et `ApexGameCheck` restent des outils console : l'un
+imprime les entités d'une scène, l'autre les règles des trois jeux.
 
 Chaque programme porte l'icône `src/platform/apex.ico` (triangles cyan et blanc
 sur fond bleu nuit), compilée par `src/platform/apex_icon.rc`. Explorer, la
@@ -548,6 +550,10 @@ target_link_libraries(MyGame PRIVATE apexcore)
   la clé de registre et trois raccourcis ; l'éditeur installé capture une image ;
   `Uninstall.exe --uninstall --silent` retire le dossier, la clé et les
   raccourcis. La fenêtre animée a été capturée en cours d'installation.
+- Règles des jeux vérifiées sans fenêtre : `ApexGameCheck` imprime `ok` sur 21
+  règles (buffer de saut, temps de grâce, touche maintenue, série et réaction du
+  tir, comptage des tours) et sort en 0. Vider le buffer de saut fait échouer
+  trois règles avec le code 1, donc une règle cassée ne passe pas inaperçue.
 - Analyseur de scène vérifié sur `scenes/courtyard.apex` : 20 entités, 33
   lignes, 0 ligne invalide, affichées par `ApexSceneCheck` sans fenêtre et
   ouvertes dans l'éditeur par `APEX_SCENE`, sans une seule frappe.
