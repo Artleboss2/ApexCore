@@ -120,6 +120,11 @@ private:
 void Editor::onStart(apex::Engine &engine) noexcept
 {
     engine.setClearColor(apex::Vec3(0.11f, 0.12f, 0.16f));
+    // Only the middle rectangle is 3D: the panels cover the rest, so those
+    // pixels are not shaded at all.
+    engine.setViewport(kLeftWidth, kTopBarHeight, kCodeX - kLeftWidth,
+                       static_cast<apex::i32>(engine.config().renderHeight) - kStatusHeight -
+                           kTopBarHeight);
     engine.camera().setPerspective(45.0f);
     engine.camera().lookFrom(apex::Vec3(0.0f, 11.0f, 24.0f), apex::Vec3(0.0f, 2.0f, -6.0f));
 
@@ -558,7 +563,7 @@ int main(int argc, char **argv)
     config.renderWidth = 1280;
     config.renderHeight = 720;
     config.entityCapacity = 512;
-    config.arenaBytes = 24u * 1024u * 1024u;
+    config.arenaBytes = 6u * 1024u * 1024u;
 
     const char *scenePath = argc > 1 ? argv[1] : std::getenv("APEX_SCENE");
 
