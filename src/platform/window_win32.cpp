@@ -20,6 +20,28 @@ constexpr const wchar_t *kWindowTitle = L"ApexCore";
 
 LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
+// A game launched from Explorer gets a console window of its own, and closing
+// that black window kills the game. Hide it when it belongs to this process
+// only; when the game runs from a terminal, the terminal stays visible.
+void hideOwnConsole() noexcept
+{
+    DWORD processes[4] = {};
+    const DWORD count = GetConsoleProcessList(processes, 4);
+    if (count == 1) {
+        if (HWND console = GetConsoleWindow()) {
+            ShowWindow(console, SW_HIDE);
+        }
+    }
+}
+
+// Last-resort report: no console may be visible, so a failed start shows a
+// message box instead of disappearing without a word.
+void reportStartupFailure() noexcept
+{
+    MessageBoxW(nullptr, L"ApexCore could not open its window.", L"ApexCore",
+                MB_OK | MB_ICONERROR);
+}
+
 } // namespace
 
 Window::~Window()
@@ -32,6 +54,8 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
     if (handle_ != nullptr) {
         return true;
     }
+
+    hideOwnConsole();
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
 
@@ -56,8 +80,14 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
                                 rect.right - rect.left, rect.bottom - rect.top,
                                 nullptr, nullptr, instance, this);
     if (hwnd == nullptr) {
+        reportStartupFailure();
         return false;
     }
+
+    // The console is hidden now, so the game window has to come forward by
+    // itself: a window behind another one reads as "the .exe did nothing".
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
 
     handle_ = hwnd;
     deviceContext_ = GetDC(hwnd);
@@ -111,6 +141,18 @@ bool Window::pump() noexcept
     // screen edge.
     POINT cursor{};
     GetCursorPos(&cursor);
+
+    // Cursor position in back-buffer pixels: the overlay and the editor work in
+    // render resolution, not in window pixels.
+    POINT client = cursor;
+    ScreenToClient(hwnd, &client);
+    if (bufferWidth_ > 0 && bufferHeight_ > 0 && width_ > 0 && height_ > 0) {
+        mouseX_ = static_cast<i32>((static_cast<i64>(client.x) * bufferWidth_) /
+                                   static_cast<i64>(width_));
+        mouseY_ = static_cast<i32>((static_cast<i64>(client.y) * bufferHeight_) /
+                                   static_cast<i64>(height_));
+    }
+
     if (!hasLastCursor_) {
         lastCursorX_ = cursor.x;
         lastCursorY_ = cursor.y;
@@ -217,13 +259,20 @@ void Window::onKey(int virtualKey, bool down) noexcept
     }
 }
 
-void Window::onMouseButton(int button, bool down) noexcept
+void Window::onMouseButton(int button, bool down, i32 clientX, i32 clientY) noexcept
 {
     if (button < 0 || button >= 3) {
         return;
     }
     if (down && !mouseDown_[button]) {
         mousePressed_[button] = true;
+        // Client pixels to back-buffer pixels, the space of the 2D overlay.
+        if (bufferWidth_ > 0 && bufferHeight_ > 0 && width_ > 0 && height_ > 0) {
+            clickX_ = static_cast<i32>((static_cast<i64>(clientX) * bufferWidth_) /
+                                       static_cast<i64>(width_));
+            clickY_ = static_cast<i32>((static_cast<i64>(clientY) * bufferHeight_) /
+                                       static_cast<i64>(height_));
+        }
     }
     mouseDown_[button] = down;
 }
@@ -469,22 +518,25 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
         }
         return 0;
     case WM_LBUTTONDOWN:
-        self->onMouseButton(0, true);
+        self->onMouseButton(0, true, static_cast<i32>(static_cast<short>(LOWORD(lparam))),
+                            static_cast<i32>(static_cast<short>(HIWORD(lparam))));
         return 0;
     case WM_LBUTTONUP:
-        self->onMouseButton(0, false);
+        self->onMouseButton(0, false, 0, 0);
         return 0;
     case WM_RBUTTONDOWN:
-        self->onMouseButton(1, true);
+        self->onMouseButton(1, true, static_cast<i32>(static_cast<short>(LOWORD(lparam))),
+                            static_cast<i32>(static_cast<short>(HIWORD(lparam))));
         return 0;
     case WM_RBUTTONUP:
-        self->onMouseButton(1, false);
+        self->onMouseButton(1, false, 0, 0);
         return 0;
     case WM_MBUTTONDOWN:
-        self->onMouseButton(2, true);
+        self->onMouseButton(2, true, static_cast<i32>(static_cast<short>(LOWORD(lparam))),
+                            static_cast<i32>(static_cast<short>(HIWORD(lparam))));
         return 0;
     case WM_MBUTTONUP:
-        self->onMouseButton(2, false);
+        self->onMouseButton(2, false, 0, 0);
         return 0;
     case WM_CHAR:
         self->onChar(static_cast<u32>(wparam));
