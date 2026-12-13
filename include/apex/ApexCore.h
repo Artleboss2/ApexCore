@@ -30,18 +30,24 @@ using Texture = renderer::TextureId;
 // Virtual key codes, the same values the Win32 window reports.
 enum class Key : int {
     Escape = 0x1B,
+    Control = 0x11,
     Space = 0x20,
     Left = 0x25,
     Up = 0x26,
     Right = 0x27,
     Down = 0x28,
     A = 0x41,
+    B = 0x42,
     D = 0x44,
-    F5 = 0x74,
+    O = 0x4F,
     P = 0x50,
     R = 0x52,
     S = 0x53,
     W = 0x57,
+    F4 = 0x73,
+    F5 = 0x74,
+    F6 = 0x75,
+    F7 = 0x76,
 };
 
 enum class MouseButton : int {
