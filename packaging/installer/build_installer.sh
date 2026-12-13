@@ -36,8 +36,10 @@ items+=("README.md=$ROOT/README.md")
 "$BUILD/packer.exe" "$BUILD/payload.apxb" "${items[@]}"
 
 echo "3/3 installer"
-"$WINDRES" -I "$BUILD" -O coff -o "$BUILD/installer_res.o" "$HERE/installer.rc"
-"$CXX" -std=c++20 -O2 -municode -static -o "$BUILD/ApexCore-Setup.exe" \
+"$WINDRES" -I "$BUILD" -I "$ROOT/src/platform" -O coff -o "$BUILD/installer_res.o" \
+  "$HERE/installer.rc"
+# -mwindows: the setup opens its own window, never a console.
+"$CXX" -std=c++20 -O2 -municode -mwindows -static -o "$BUILD/ApexCore-Setup.exe" \
   "$HERE/Installer.cpp" "$BUILD/installer_res.o" \
   -lgdi32 -luser32 -ladvapi32 -lshell32 -lshlwapi -lole32 -luuid
 
