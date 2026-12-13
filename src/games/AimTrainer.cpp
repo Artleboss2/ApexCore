@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "apex/ApexCore.h"
+#include "games/game_logic.h"
 
 namespace {
 
@@ -43,6 +44,9 @@ Basis cameraBasis(apex::f32 yaw, apex::f32 pitch) noexcept
 struct Target {
     apex::Vec3 position{0.0f};
     apex::f32 radius = 0.5f;
+    // Session time at which the target appeared, so the reaction is measured
+    // from the target and not from the previous shot.
+    apex::f32 appeared = 0.0f;
     apex::u32 ball = apex::World::kInvalidEntity;
     apex::u32 bullseye = apex::World::kInvalidEntity;
 };
@@ -67,10 +71,7 @@ private:
     apex::u32 hits_ = 0;
     apex::u32 shots_ = 0;
     apex::u32 best_ = 0;
-    apex::u32 streak_ = 0;
-    apex::u32 bestStreak_ = 0;
-    apex::f32 sinceHit_ = 0.0f;
-    apex::f32 bestReaction_ = 0.0f;
+    gamelogic::AimStats aim_;
     apex::u32 spawnCounter_ = 0;
 
     Target targets_[kTargetCount]{};
@@ -150,6 +151,7 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
 {
     Target &target = targets_[index];
     const apex::u32 seed = spawnCounter_++;
+    target.appeared = time_;
 
     target.position = apex::Vec3(-8.0f + 16.0f * apex::hash01(seed, 1u),
                                  0.9f + 4.5f * apex::hash01(seed, 2u),
@@ -188,8 +190,7 @@ void AimTrainer::restart(apex::Engine &engine) noexcept
     score_ = 0;
     hits_ = 0;
     shots_ = 0;
-    streak_ = 0;
-    sinceHit_ = 0.0f;
+    aim_.resetSession();
     yaw_ = 0.0f;
     pitch_ = 0.0f;
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
@@ -203,7 +204,7 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
     std::snprintf(status_, sizeof(status_),
                   "Score: %u | Precision: %u%% | Serie: %u | Ref: %.2f s | Temps: %u s",
                   static_cast<unsigned>(score_), static_cast<unsigned>(accuracy),
-                  static_cast<unsigned>(streak_), static_cast<double>(bestReaction_),
+                  static_cast<unsigned>(aim_.streak), static_cast<double>(aim_.bestReaction),
                   static_cast<unsigned>(time_));
     engine.setStatus(status_);
 }
@@ -283,24 +284,15 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         if (bestIndex < kTargetCount) {
             ++hits_;
             ++score_;
-            ++streak_;
-            if (streak_ > bestStreak_) {
-                bestStreak_ = streak_;
-            }
-            // Time between two hits: the shortest one is the reference.
-            if (bestReaction_ <= 0.0f || sinceHit_ < bestReaction_) {
-                bestReaction_ = sinceHit_;
-            }
-            sinceHit_ = 0.0f;
+            aim_.registerHit(gamelogic::reactionSeconds(time_, targets_[bestIndex].appeared));
             placeTarget(engine, bestIndex);
         } else {
-            streak_ = 0;
+            aim_.registerMiss();
         }
         (void)world;
     }
 
     time_ += dt;
-    sinceHit_ += dt;
     if (time_ >= kSessionSeconds) {
         if (score_ > best_) {
             best_ = score_;
@@ -309,8 +301,10 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         score_ = 0;
         hits_ = 0;
         shots_ = 0;
-        streak_ = 0;
-        sinceHit_ = 0.0f;
+        aim_.resetSession();
+        for (apex::u32 i = 0; i < kTargetCount; ++i) {
+            targets_[i].appeared = 0.0f;
+        }
     }
 
     updateStatus(engine);
