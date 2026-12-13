@@ -53,9 +53,17 @@ public:
     void begin(Vec3 clearColor) noexcept;
 
     // Appends one instanced draw for an entity. The command is skipped when the
-    // entity falls outside the view volume.
+    // entity falls outside the view volume. The mesh indices are absolute into
+    // the shared arrays, so the base vertex of that command is zero.
     void draw(const Geometry &geometry, MeshId mesh, TextureId texture, u32 color,
               const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale) noexcept;
+
+    // Same path as draw(), for geometry that already knows its ranges: a
+    // tessellated Bezier patch submits its cached vertex and index slice. The
+    // indices are relative to firstVertex, exactly like a base-vertex draw.
+    void drawRange(u32 firstVertex, u32 firstIndex, u32 indexCount, TextureId texture,
+                   u32 color, const Mat4 &model, const Mat4 &viewProjection,
+                   Vec2 uvScale) noexcept;
 
     // Closes the frame: pushes the present command.
     void end() noexcept;
