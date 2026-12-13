@@ -7,7 +7,10 @@
 //   F5    scene tab: re-read the text.  C++ tab: build the project.
 //   F4    jump to the line of the first compiler error.
 //   Ctrl+S save the active file.  Ctrl+O open any file.
+//   Ctrl+Z undo, Ctrl+Y redo: a history of snapshots per tab.
 //   F6/F7 next and previous tab.
+//   Home/End, Ctrl+Word, Ctrl+Home/End, PageUp/PageDown: caret movement.
+//   Brackets and quotes close themselves; Enter keeps the indentation.
 //
 // C++ files get a real highlighter (comments, strings, preprocessor, keywords,
 // types, numbers) and horizontal scrolling, so long lines stay editable. The
@@ -99,6 +102,17 @@ enum Kind : apex::u32 {
     kPreproc = 6,
 };
 
+// One point of the undo history: the whole text plus the caret, so undo and
+// redo are a plain copy. The snapshots live on the heap and each tab keeps its
+// own list, capped in count: 48 states of a 40 KiB file at most.
+struct UndoState {
+    char *text = nullptr;
+    apex::u32 length = 0;
+    apex::u32 caret = 0;
+};
+
+constexpr apex::u32 kUndoDepth = 48;
+
 struct Doc {
     char text[kDocBytes]{};
     char path[260]{};
@@ -108,6 +122,10 @@ struct Doc {
     apex::u32 hScroll = 0;
     bool dirty = false;
     bool scene = false;
+    UndoState history[kUndoDepth]{};
+    apex::u32 historyCount = 0;
+    apex::u32 historyIndex = 0;
+    apex::u32 runKind = 0; // typing run that one undo step covers
 };
 
 Doc gDocs[kMaxDocs];
@@ -248,6 +266,277 @@ void eraseBack(Doc &doc) noexcept
     doc.dirty = true;
 }
 
+void eraseForward(Doc &doc) noexcept
+{
+    if (doc.caret >= doc.length) {
+        return;
+    }
+    for (apex::u32 i = doc.caret; i < doc.length; ++i) {
+        doc.text[i] = doc.text[i + 1u];
+    }
+    --doc.length;
+    doc.dirty = true;
+}
+
+// --------------------------------------------------------------- undo / redo
+
+void freeHistory(Doc &doc) noexcept
+{
+    for (apex::u32 i = 0; i < doc.historyCount; ++i) {
+        std::free(doc.history[i].text);
+        doc.history[i].text = nullptr;
+    }
+    doc.historyCount = 0;
+    doc.historyIndex = 0;
+    doc.runKind = 0;
+}
+
+void applyState(Doc &doc, const UndoState &state) noexcept
+{
+    const apex::u32 length = std::min(state.length, kDocBytes - 1u);
+    if (state.text != nullptr) {
+        std::memcpy(doc.text, state.text, length);
+    }
+    doc.length = length;
+    doc.text[doc.length] = '\0';
+    doc.caret = std::min(state.caret, doc.length);
+    doc.dirty = true;
+}
+
+// Stores the current text at the top of the history. Coalesced calls replace
+// the top state, so a run of typed letters is one undo step.
+bool pushState(Doc &doc, bool coalesce) noexcept
+{
+    // A new edit after an undo drops the redo tail.
+    while (doc.historyCount > doc.historyIndex + 1u) {
+        --doc.historyCount;
+        std::free(doc.history[doc.historyCount].text);
+        doc.history[doc.historyCount].text = nullptr;
+    }
+
+    const bool replaceTop = coalesce && doc.runKind != 0 &&
+                            doc.historyCount == doc.historyIndex + 1u && doc.historyCount > 1u;
+    if (replaceTop) {
+        std::free(doc.history[doc.historyCount - 1u].text);
+        doc.history[doc.historyCount - 1u].text = nullptr;
+        --doc.historyCount;
+    } else if (doc.historyCount >= kUndoDepth) {
+        std::free(doc.history[0].text);
+        for (apex::u32 i = 1; i < doc.historyCount; ++i) {
+            doc.history[i - 1u] = doc.history[i];
+        }
+        --doc.historyCount;
+        if (doc.historyIndex > 0) {
+            --doc.historyIndex;
+        }
+    }
+
+    char *copy = static_cast<char *>(std::malloc(doc.length + 1u));
+    if (copy == nullptr) {
+        return false;
+    }
+    std::memcpy(copy, doc.text, doc.length);
+    copy[doc.length] = '\0';
+
+    UndoState &state = doc.history[doc.historyCount];
+    state.text = copy;
+    state.length = doc.length;
+    state.caret = doc.caret;
+    ++doc.historyCount;
+    doc.historyIndex = doc.historyCount - 1u;
+    return true;
+}
+
+// Starts a fresh history: called when a file is opened.
+void resetHistory(Doc &doc) noexcept
+{
+    freeHistory(doc);
+    (void)pushState(doc, false);
+}
+
+void commitEdit(Doc &doc, apex::u32 kind) noexcept
+{
+    const bool coalesce = kind != 0 && kind == doc.runKind;
+    (void)pushState(doc, coalesce);
+    doc.runKind = kind;
+    doc.dirty = true;
+}
+
+bool undoEdit(Doc &doc) noexcept
+{
+    if (doc.historyCount == 0 || doc.historyIndex == 0) {
+        return false;
+    }
+    --doc.historyIndex;
+    applyState(doc, doc.history[doc.historyIndex]);
+    doc.runKind = 0;
+    return true;
+}
+
+bool redoEdit(Doc &doc) noexcept
+{
+    if (doc.historyCount == 0 || doc.historyIndex + 1u >= doc.historyCount) {
+        return false;
+    }
+    ++doc.historyIndex;
+    applyState(doc, doc.history[doc.historyIndex]);
+    doc.runKind = 0;
+    return true;
+}
+
+// ------------------------------------------------- brackets, indentation
+
+bool pairClose(char c, char &close) noexcept
+{
+    switch (c) {
+    case '(':
+        close = ')';
+        return true;
+    case '[':
+        close = ']';
+        return true;
+    case '{':
+        close = '}';
+        return true;
+    case '"':
+        close = '"';
+        return true;
+    case '\'':
+        close = '\'';
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Typed text with the VS Code behaviour for the pairs: an opening bracket adds
+// its closing partner and the caret lands between them, and typing the closing
+// one right before it only moves the caret forward.
+void typeChar(Doc &doc, char c) noexcept
+{
+    if (doc.caret < doc.length && doc.text[doc.caret] == c &&
+        (c == ')' || c == ']' || c == '}' || c == '"' || c == '\'')) {
+        ++doc.caret;
+        return;
+    }
+    char close = 0;
+    if (pairClose(c, close)) {
+        insertChar(doc, c);
+        insertChar(doc, close);
+        --doc.caret;
+        commitEdit(doc, 0);
+        return;
+    }
+    insertChar(doc, c);
+    commitEdit(doc, 1);
+}
+
+// Backspace removes both halves when the caret sits between an empty pair.
+void erasePairBack(Doc &doc) noexcept
+{
+    char close = 0;
+    if (doc.caret > 0 && doc.caret < doc.length && pairClose(doc.text[doc.caret - 1u], close) &&
+        doc.text[doc.caret] == close) {
+        eraseForward(doc);
+        eraseBack(doc);
+        commitEdit(doc, 2);
+        return;
+    }
+    eraseBack(doc);
+    commitEdit(doc, 2);
+}
+
+void outdentAtCaret(Doc &doc) noexcept
+{
+    apex::u32 removed = 0;
+    while (removed < 2u && doc.caret > 0 && doc.text[doc.caret - 1u] == ' ') {
+        eraseBack(doc);
+        ++removed;
+    }
+    if (removed > 0) {
+        commitEdit(doc, 0);
+    }
+}
+
+void insertNewlineIndented(Doc &doc) noexcept
+{
+    apex::u32 start = doc.caret;
+    while (start > 0 && doc.text[start - 1u] != '\n') {
+        --start;
+    }
+    apex::u32 indent = 0;
+    while (start + indent < doc.length && doc.text[start + indent] == ' ') {
+        ++indent;
+    }
+    apex::u32 before = doc.caret;
+    while (before > start && doc.text[before - 1u] == ' ') {
+        --before;
+    }
+    const bool opensBlock = before > start && doc.text[before - 1u] == '{';
+
+    insertChar(doc, '\n');
+    for (apex::u32 i = 0; i < indent; ++i) {
+        insertChar(doc, ' ');
+    }
+    if (opensBlock) {
+        insertChar(doc, ' ');
+        insertChar(doc, ' ');
+    }
+    commitEdit(doc, 0);
+}
+
+// ------------------------------------------------------- caret movement
+
+bool isWordChar(char c) noexcept
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_';
+}
+
+void moveCaretWord(Doc &doc, apex::i32 direction) noexcept
+{
+    apex::u32 at = doc.caret > doc.length ? doc.length : doc.caret;
+    if (direction < 0) {
+        while (at > 0 && !isWordChar(doc.text[at - 1u])) {
+            --at;
+        }
+        while (at > 0 && isWordChar(doc.text[at - 1u])) {
+            --at;
+        }
+    } else {
+        while (at < doc.length && isWordChar(doc.text[at])) {
+            ++at;
+        }
+        while (at < doc.length && !isWordChar(doc.text[at])) {
+            ++at;
+        }
+    }
+    doc.caret = at;
+}
+
+// Smart Home: first to the first character of the line, then to column 1.
+void moveCaretHome(Doc &doc) noexcept
+{
+    apex::u32 start = doc.caret;
+    while (start > 0 && doc.text[start - 1u] != '\n') {
+        --start;
+    }
+    apex::u32 first = start;
+    while (first < doc.length && doc.text[first] == ' ') {
+        ++first;
+    }
+    doc.caret = doc.caret == first ? start : first;
+}
+
+void moveCaretEnd(Doc &doc) noexcept
+{
+    apex::u32 end = doc.caret;
+    while (end < doc.length && doc.text[end] != '\n') {
+        ++end;
+    }
+    doc.caret = end;
+}
+
 bool saveDoc(Doc &doc) noexcept
 {
     if (doc.path[0] == '\0') {
@@ -290,12 +579,13 @@ int openDoc(const char *path) noexcept
     std::fclose(file);
     doc.text[doc.length] = '\0';
 
-    std::snprintf(doc.path, sizeof(doc.path), "%s", path);
+    std::snprintf(doc.path, sizeof(doc.path), "%.259s", path);
     doc.scene = endsWith(path, ".apex");
     doc.caret = 0;
     doc.scroll = 0;
     doc.hScroll = 0;
     doc.dirty = false;
+    resetHistory(doc);
     gActive = gDocCount;
     ++gDocCount;
     return static_cast<int>(gActive);
@@ -307,12 +597,17 @@ int addSceneDoc(const char *path) noexcept
         return -1;
     }
     Doc &doc = gDocs[gDocCount];
-    std::snprintf(doc.path, sizeof(doc.path), "%s", path != nullptr ? path : "scene.apex");
+    std::snprintf(doc.path, sizeof(doc.path), "%.259s",
+                  path != nullptr ? path : "scene.apex");
     const size_t length = std::min<size_t>(std::strlen(kDefaultScene), kDocBytes - 1u);
     std::memcpy(doc.text, kDefaultScene, length);
     doc.length = static_cast<apex::u32>(length);
     doc.text[doc.length] = '\0';
     doc.scene = true;
+    doc.caret = 0;
+    doc.scroll = 0;
+    doc.hScroll = 0;
+    resetHistory(doc);
     gActive = gDocCount;
     ++gDocCount;
     return static_cast<int>(gActive);
@@ -600,7 +895,7 @@ void Editor::openAtStart(const char *path) noexcept
 {
     const int opened = openDoc(path);
     if (opened == -2) {
-        std::snprintf(status_, sizeof(status_), "fichier introuvable : %s", path);
+        std::snprintf(status_, sizeof(status_), "fichier introuvable : %.110s", path);
     }
 }
 
@@ -655,7 +950,7 @@ void Editor::loadScene(apex::Engine &engine) noexcept
     // starts at the origin for one frame.
     engine.world().beginStep();
 
-    std::snprintf(status_, sizeof(status_), "%u entites  |  %s",
+    std::snprintf(status_, sizeof(status_), "%u entites  |  %.100s",
                   static_cast<unsigned>(entityCount_), baseName(doc.path));
     engine.setStatus(status_);
     gDocs[gSceneDoc].dirty = false;
@@ -698,7 +993,7 @@ void Editor::jumpToError() noexcept
         slot = openDoc(gErrorFile);
     }
     if (slot < 0) {
-        std::snprintf(status_, sizeof(status_), "erreur dans %s (fichier ferme)",
+        std::snprintf(status_, sizeof(status_), "erreur dans %.100s (fichier ferme)",
                       baseName(gErrorFile));
         return;
     }
@@ -725,29 +1020,38 @@ void Editor::handleInput(apex::Engine &engine) noexcept
     Doc &doc = gDocs[gActive];
     const bool control = engine.isKeyDown(apex::Key::Control);
 
+    const bool shift = engine.isKeyDown(apex::Key::Shift);
+
+    // Typed text. Tab is a key, not a character: the window sends both, and
+    // acting on the character as well would insert four spaces.
     char c = engine.nextChar();
     while (c != 0) {
         if (!control) {
             if (c == '\r') {
-                insertChar(doc, '\n');
+                insertNewlineIndented(doc);
             } else if (c == '\b') {
-                eraseBack(doc);
-            } else if (c == '\t') {
-                insertChar(doc, ' ');
-                insertChar(doc, ' ');
+                erasePairBack(doc);
             } else if (c >= 32 && c <= 126) {
-                insertChar(doc, c);
+                typeChar(doc, c);
             }
         }
         c = engine.nextChar();
     }
 
     // Edges, not states: one move per press, not one per fixed step.
-    if (pressed(apex::Key::Left) && doc.caret > 0) {
-        --doc.caret;
+    if (pressed(apex::Key::Left)) {
+        if (control) {
+            moveCaretWord(doc, -1);
+        } else if (doc.caret > 0) {
+            --doc.caret;
+        }
     }
-    if (pressed(apex::Key::Right) && doc.caret < doc.length) {
-        ++doc.caret;
+    if (pressed(apex::Key::Right)) {
+        if (control) {
+            moveCaretWord(doc, 1);
+        } else if (doc.caret < doc.length) {
+            ++doc.caret;
+        }
     }
     if (pressed(apex::Key::Up)) {
         moveCaretLines(doc, -1);
@@ -755,13 +1059,52 @@ void Editor::handleInput(apex::Engine &engine) noexcept
     if (pressed(apex::Key::Down)) {
         moveCaretLines(doc, 1);
     }
-
-    // Tabs.
-    if (pressed(apex::Key::F6) && gDocCount > 1) {
-        gActive = (gActive + 1u) % gDocCount;
+    if (pressed(apex::Key::Home)) {
+        if (control) {
+            doc.caret = 0;
+        } else {
+            moveCaretHome(doc);
+        }
     }
-    if (pressed(apex::Key::F7) && gDocCount > 1) {
-        gActive = (gActive + gDocCount - 1u) % gDocCount;
+    if (pressed(apex::Key::End)) {
+        if (control) {
+            doc.caret = doc.length;
+        } else {
+            moveCaretEnd(doc);
+        }
+    }
+    const apex::i32 pageLines =
+        (static_cast<apex::i32>(engine.config().renderHeight) - kStatusHeight - kCodeTop) /
+        kLineHeight;
+    if (pressed(apex::Key::PageUp)) {
+        moveCaretLines(doc, -pageLines);
+    }
+    if (pressed(apex::Key::PageDown)) {
+        moveCaretLines(doc, pageLines);
+    }
+    if (pressed(apex::Key::Delete)) {
+        eraseForward(doc);
+        commitEdit(doc, 2);
+    }
+    if (pressed(apex::Key::Tab)) {
+        if (shift) {
+            outdentAtCaret(doc);
+        } else {
+            insertChar(doc, ' ');
+            insertChar(doc, ' ');
+            commitEdit(doc, 3);
+        }
+    }
+
+    // Undo and redo, per tab. The message stays in the status bar, so a press
+    // that does nothing says so instead of looking broken.
+    if (control && pressed(apex::Key::Z)) {
+        std::snprintf(status_, sizeof(status_), "%s",
+                      undoEdit(doc) ? "annule" : "rien a annuler");
+    }
+    if (control && pressed(apex::Key::Y)) {
+        std::snprintf(status_, sizeof(status_), "%s",
+                      redoEdit(doc) ? "retabli" : "rien a retablir");
     }
 
     if (pressed(apex::Key::F5)) {
@@ -778,9 +1121,9 @@ void Editor::handleInput(apex::Engine &engine) noexcept
 
     if (control && pressed(apex::Key::S)) {
         if (saveDoc(doc)) {
-            std::snprintf(status_, sizeof(status_), "sauve : %s", doc.path);
+            std::snprintf(status_, sizeof(status_), "sauve : %.110s", doc.path);
         } else {
-            std::snprintf(status_, sizeof(status_), "ecriture impossible : %s", doc.path);
+            std::snprintf(status_, sizeof(status_), "ecriture impossible : %.110s", doc.path);
         }
     }
     if (control && pressed(apex::Key::O)) {
@@ -788,12 +1131,20 @@ void Editor::handleInput(apex::Engine &engine) noexcept
         if (askFile(chosen, sizeof(chosen)) == 1) {
             const int slot = openDoc(chosen);
             if (slot < 0) {
-                std::snprintf(status_, sizeof(status_), "ouverture impossible : %s", chosen);
+                std::snprintf(status_, sizeof(status_), "ouverture impossible : %.110s", chosen);
             } else if (gDocs[slot].scene) {
                 gSceneDoc = static_cast<apex::u32>(slot);
                 loadScene(engine);
             }
         }
+    }
+
+    // Tabs last: everything above writes into the tab it started in.
+    if (pressed(apex::Key::F6) && gDocCount > 1) {
+        gActive = (gActive + 1u) % gDocCount;
+    }
+    if (pressed(apex::Key::F7) && gDocCount > 1) {
+        gActive = (gActive + gDocCount - 1u) % gDocCount;
     }
 
     // Build result, collected once the worker thread has finished.
@@ -851,7 +1202,7 @@ void Editor::drawTabs(apex::Engine &engine) noexcept
                             toColor(kAccent));
         }
         char name[24];
-        std::snprintf(name, sizeof(name), "%s%s", baseName(gDocs[i].path),
+        std::snprintf(name, sizeof(name), "%.20s%s", baseName(gDocs[i].path),
                       gDocs[i].dirty ? "*" : "");
         // Keep the tab label inside its width.
         apex::u32 keep = 0;
@@ -927,7 +1278,7 @@ void Editor::drawCode(apex::Engine &engine) noexcept
         errorLine = gErrorLine;
     }
 
-    char lineNumber[8];
+    char lineNumber[16];
     for (apex::u32 lineIndex = firstLine; lineIndex < lastLine; ++lineIndex) {
         const apex::u32 start = starts[lineIndex];
         const apex::u32 end = lineIndex + 1u < totalLines ? starts[lineIndex + 1u] - 1u : doc.length;
@@ -1041,7 +1392,7 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
     // Three zones, left to right: caret and file, then the message, then the
     // key hints. Each zone has its own x so the texts never overlap.
     char leftLine[120];
-    std::snprintf(leftLine, sizeof(leftLine), "Ligne %u, Col %u  |  %s%s  |  %u ent.",
+    std::snprintf(leftLine, sizeof(leftLine), "Ligne %u, Col %u  |  %.40s%s  |  %u ent.",
                   static_cast<unsigned>(caretLine), static_cast<unsigned>(caretColumn),
                   gDocCount > 0 ? baseName(gDocs[gActive].path) : "aucun fichier",
                   gDocCount > 0 && gDocs[gActive].dirty ? " *" : "",
@@ -1058,8 +1409,8 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
     }
     engine.drawText(450, panelBottom + 8, toColor(kDimColor), message, 12, false);
 
-    engine.drawText(width - 230, panelBottom + 8, toColor(kDimColor),
-                    "Ctrl+S  Ctrl+O  F6  F4", 12, false);
+    engine.drawText(width - 330, panelBottom + 8, toColor(kDimColor),
+                    "Ctrl+S  Ctrl+O  Ctrl+Z/Y  F6  F4", 12, false);
 }
 
 void Editor::onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept
@@ -1081,6 +1432,9 @@ void Editor::onShutdown(apex::Engine &engine) noexcept
     (void)engine;
     if (gBuildThread.joinable()) {
         gBuildThread.join();
+    }
+    for (apex::u32 i = 0; i < gDocCount; ++i) {
+        freeHistory(gDocs[i]);
     }
 }
 
