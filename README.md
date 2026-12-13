@@ -31,7 +31,8 @@ Trois conséquences, qui sont devenues les règles du projet :
    textures et le rastraiser sont dans le dépôt.
 2. **Le mode CPU est le mode par défaut.** Le moteur ne s'arrête pas sur un
    message d'erreur si le pilote est vieux : il baisse la résolution interne et
-   continue. Sur le X250, il tourne à plus de 150 images par seconde.
+   continue. Aucun appel à OpenGL, Direct3D ou Vulkan n'est fait, donc un
+   pilote arrêté à OpenGL 4.4 ne peut pas bloquer le jeu.
 3. **Tout est prévisible.** Une arène allouée au démarrage, zéro allocation par
    frame, pas de compilation de shader au lancement, un pas de simulation fixe
    à 60 Hz.
@@ -47,8 +48,10 @@ Trois conséquences, qui sont devenues les règles du projet :
 Le personnage de la plateforme est un assemblage de sept boîtes texturées
 (corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de
 l'aim trainer est un assemblage de cinq boîtes attachées à la caméra (crosse en
-bois, glissière, canon, guidon, flash de bouche). La voiture est un assemblage
-de châssis, cabine, capot, coffre, quatre roues avec jantes, phares et feux.
+bois, glissière, canon, guidon, flash de bouche). La voiture a une **coque
+lissée** : deux surfaces courbes (carrosserie et verrière) générées par loft de
+sections transversales arrondies, avec des normales lissées. Aucune arête de
+boîte : le reflet glisse le long du flanc, comme sur une vraie carrosserie.
 
 | Plateforme 2D | Aim trainer | Conduite |
 | --- | --- | --- |
@@ -182,6 +185,8 @@ Pour une capture reproductible (documentation, test) :
 
 ```sh
 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # temps par phase
+APEX_THREADS=1 ./build/ApexDrive.exe                                            # un seul thread
 ```
 
 Le moteur rend 60 frames, écrit `frame.bmp` (24 bits) et quitte : aucun clic ni
@@ -218,6 +223,14 @@ commandes. Aucune traduction de données entre les deux modes.
 
 ### Le rastraiser CPU
 
+- **Un thread par cœur.** L'écran est coupé en bandes horizontales, une par
+  thread (main incluse, jusqu'à quatre). Chaque bande possède ses lignes du
+  tampon couleur et du Z-buffer : aucun verrou dans la boucle de pixels, et le
+  rendu suit le nombre de cœurs. `APEX_THREADS=1` force le mode mono-thread
+  pour comparer.
+- **Scissor.** `Engine::setViewport()` limite le rendu 3D à un rectangle. Dans
+  l'éditeur, les panneaux couvrent la moitié de l'écran : leurs pixels ne sont
+  jamais ombrés, ce qui divise le coût du rendu par deux.
 - **Tuiles de 32×32 pixels.** Une tuile = 4 Kio de couleur + 2 Kio de
   profondeur : elle tient dans le cache L1, le test de profondeur ne sort jamais
   du cache et aucun verrou n'est nécessaire.
@@ -319,10 +332,10 @@ int main() {
 | --- | --- |
 | `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
-| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
+| `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, taille)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
 | `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
-| `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad` |
+| `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad`, `CarBody`, `CarCanopy` |
 | `apex::Texture` | `White`, `Checker`, `Brick`, `Grass`, `Asphalt`, `Metal`, `Target`, `Wood` |
 | `apex::Vec2` / `Vec3` / `Mat4` | maths maison : produits, normalisation, `perspective`, `orthographic`, `lookAt` |
 
@@ -345,8 +358,9 @@ target_link_libraries(MonJeu PRIVATE apexcore)
 ## Mémoire et déterminisme
 
 - **Une allocation système au démarrage** : l'arène réserve `Config::arenaBytes`
-  (16 Mio par défaut). Géométrie, atlas, command buffer, tableaux du monde et
-  Z-buffer sont découpés dedans.
+  (4 Mio par défaut, 6 Mio pour l'éditeur). Géométrie, atlas, command buffer,
+  tableaux du monde et Z-buffer sont découpés dedans. Le processus complet
+  tourne à 6,6 Mo privés pour la conduite.
 - **Zéro allocation par frame** : la boucle ne fait que des écritures dans des
   tableaux pré-alloués. Le titre est formaté dans un tampon de pile.
 - **Structure of Arrays** : une entité = 16 mots de 4 octets (64 octets) répartis
@@ -363,14 +377,17 @@ target_link_libraries(MonJeu PRIVATE apexcore)
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
   avertissement.
 - Les cinq exécutables tournent en mode CPU sur la machine de test, en
-  640×360 : environ 35 à 40 images par seconde pour la démo et la conduite,
-  plus de 250 pour la plateforme (peu de pixels couverts, caméra
-  orthographique), et davantage encore pour l'aim trainer. L'éclairage par
-  pixel coûte des images : c'est le prix du reflet et de la normale par pixel,
-  payé une fois par triangle sur les faces plates.
+  640×360, avec le pool de threads (fenêtre au premier plan) : **100 i/s** pour
+  la conduite, 78 pour la démo, 128 pour l'aim trainer, 451 pour la plateforme
+  (peu de pixels, caméra orthographique). Le rastraiser prend 10 ms par frame
+  dans la conduite, la construction des commandes 0,03 ms.
 - L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net) :
-  environ 13 images par seconde sur cette machine. C'est le coût du rastraiser
-  logiciel en 720p, pas celui de l'interface.
+  **49 i/s**, dont 16 ms de rastraiser (le scissor ne dessine que le viewport)
+  et 4 ms d'interface GDI. Une image de référence : `APEX_PROFILE=1` imprime
+  le temps de chaque phase.
+- Mémoire du processus : 6,6 Mo privés pour la conduite, 11,3 Mo pour
+  l'éditeur (arène de 4 Mio, 6 Mio pour l'éditeur). L'arène entière est allouée
+  une fois et découpée, il n'y a aucun `malloc` dans la boucle.
 - Éditeur vérifié par messages, sans toucher au pointeur : un clic à la ligne 6
   colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
   `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
