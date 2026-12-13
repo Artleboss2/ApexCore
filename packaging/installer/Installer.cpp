@@ -314,8 +314,17 @@ bool extractPayload() noexcept
 
 void installWorker() noexcept
 {
+    // COM belongs to the thread that uses it. This worker creates the .lnk files
+    // through IShellLink, so it needs its own apartment: without this call
+    // CoCreateInstance fails, every shortcut is skipped, and the install looks
+    // finished while the Start menu stays empty.
+    const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+
     gProgress.store(2);
     if (!extractPayload()) {
+        if (comReady) {
+            CoUninitialize();
+        }
         gState.store(2);
         return;
     }
@@ -348,10 +357,16 @@ void installWorker() noexcept
     }
     gProgress.store(92);
 
-    createShortcuts();
+    const bool shortcuts = createShortcuts();
     gProgress.store(96);
     writeRegistry();
     gProgress.store(100);
+    if (comReady) {
+        CoUninitialize();
+    }
+    if (!shortcuts) {
+        setMessage("fichiers installes, raccourcis non crees");
+    }
     gState.store(1);
 }
 
