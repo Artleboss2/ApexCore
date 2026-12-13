@@ -46,13 +46,9 @@ private:
     apex::f32 cameraZ_ = 0.0f;
     bool offRoad_ = false;
 
-    apex::u32 chassis_ = apex::World::kInvalidEntity;
-    apex::u32 cabin_ = apex::World::kInvalidEntity;
-    apex::u32 hood_ = apex::World::kInvalidEntity;
-    apex::    u32 trunk_ = apex::World::kInvalidEntity;
-    apex::u32 roof_ = apex::World::kInvalidEntity;
-    apex::u32 windshield_ = apex::World::kInvalidEntity;
-    apex::u32 rearWindow_ = apex::World::kInvalidEntity;
+        apex::u32 body_ = apex::World::kInvalidEntity;
+    apex::u32 canopy_ = apex::World::kInvalidEntity;
+    apex::u32 spoiler_ = apex::World::kInvalidEntity;
     apex::u32 headlight_[2]{};
     apex::u32 taillight_[2]{};
     apex::u32 wheel_[4]{};
@@ -138,48 +134,36 @@ void Drive::onStart(apex::Engine &engine) noexcept
          apex::Vec3(1.1f, 0.10f, kRoadWidth), apex::Vec3(0.96f, 0.96f, 0.90f),
          apex::Texture::White);
 
-    // Car.
-    // Proportions of a small hatchback: 4.2 m long, 1.8 m wide, 1.45 m high,
-    // wheels at the four corners, headlights and tail lights on the bumpers.
-    chassis_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.66f, z_), apex::Vec3(4.2f, 0.58f, 1.80f),
-                    apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
-    cabin_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.16f, z_ - 0.10f), apex::Vec3(1.95f, 0.56f, 1.66f),
-                  apex::Vec3(0.14f, 0.16f, 0.20f), apex::Texture::White);
-    hood_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.84f, z_ + 1.45f), apex::Vec3(1.25f, 0.20f, 1.78f),
-                 apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
-    trunk_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.88f, z_ - 1.62f), apex::Vec3(0.95f, 0.24f, 1.78f),
-                  apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
-
-    // Glass and roof break the box silhouette: a raked windshield, a sloped
-    // rear window and a thin painted roof read as a car, not as a crate.
-    roof_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.47f, z_ - 0.16f),
-                 apex::Vec3(1.62f, 0.10f, 1.28f), apex::Vec3(0.78f, 0.10f, 0.08f),
-                 apex::Texture::Metal);
-    windshield_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.24f, z_ + 0.62f),
-                       apex::Vec3(1.58f, 0.62f, 0.06f), apex::Vec3(0.10f, 0.13f, 0.16f),
-                       apex::Texture::Metal);
-    rearWindow_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.26f, z_ - 0.92f),
-                       apex::Vec3(1.52f, 0.56f, 0.06f), apex::Vec3(0.10f, 0.13f, 0.16f),
-                       apex::Texture::Metal);
+    // Car: a lofted shell, not a stack of boxes. The body and its glasshouse
+    // are curved surfaces with smooth normals, so the highlight runs along the
+    // flank the way it does on a real car.
+    // 4.2 m long, 1.9 m wide, 1.3 m high, wheels at the four corners.
+    body_ = part(apex::Mesh::CarBody, apex::Vec3(x_, 0.0f, z_), apex::Vec3(1.0f),
+                 apex::Vec3(0.82f, 0.10f, 0.07f), apex::Texture::Metal);
+    canopy_ = part(apex::Mesh::CarCanopy, apex::Vec3(x_, 0.0f, z_), apex::Vec3(1.0f),
+                   apex::Vec3(0.07f, 0.08f, 0.10f), apex::Texture::Metal);
+    spoiler_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.86f, z_ - 1.98f),
+                    apex::Vec3(1.44f, 0.05f, 0.26f), apex::Vec3(0.14f, 0.14f, 0.16f),
+                    apex::Texture::Metal);
 
     for (int i = 0; i < 2; ++i) {
-        const apex::f32 side = i == 0 ? -0.58f : 0.58f;
-        headlight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.74f, z_ + 2.08f),
-                             apex::Vec3(0.46f, 0.20f, 0.09f), apex::Vec3(1.0f, 0.97f, 0.82f),
+        const apex::f32 side = i == 0 ? -0.42f : 0.42f;
+        headlight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.58f, z_ + 2.04f),
+                             apex::Vec3(0.30f, 0.09f, 0.05f), apex::Vec3(1.0f, 0.97f, 0.82f),
                              apex::Texture::White);
-        taillight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.78f, z_ - 2.08f),
-                             apex::Vec3(0.44f, 0.18f, 0.09f), apex::Vec3(0.85f, 0.12f, 0.10f),
+        taillight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.62f, z_ - 2.07f),
+                             apex::Vec3(0.28f, 0.08f, 0.04f), apex::Vec3(0.85f, 0.12f, 0.10f),
                              apex::Texture::White);
     }
 
     // Wheels: a black tyre plus a smaller metal hub, both cylinders turned so
     // their axis becomes the axle (rotationZ = 90 degrees, set every frame).
     for (apex::u32 i = 0; i < 4; ++i) {
-        wheel_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.40f, z_),
-                         apex::Vec3(0.80f, 0.26f, 0.80f), apex::Vec3(0.13f, 0.13f, 0.14f),
+        wheel_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f, z_),
+                         apex::Vec3(0.72f, 0.26f, 0.72f), apex::Vec3(0.11f, 0.11f, 0.12f),
                          apex::Texture::White);
-        rim_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.40f, z_),
-                       apex::Vec3(0.48f, 0.28f, 0.48f), apex::Vec3(0.82f, 0.84f, 0.87f),
+        rim_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f, z_),
+                       apex::Vec3(0.44f, 0.28f, 0.44f), apex::Vec3(0.80f, 0.82f, 0.85f),
                        apex::Texture::Metal);
     }
 
@@ -201,30 +185,23 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
         world.setRotationY(entity, heading_);
     };
 
-    place(chassis_, 0.0f, 0.0f, 0.66f);
-    place(cabin_, 0.0f, -0.10f, 1.16f);
-    place(hood_, 0.0f, 1.45f, 0.84f);
-    place(trunk_, 0.0f, -1.62f, 0.88f);
-    place(roof_, 0.0f, -0.16f, 1.47f);
-    place(windshield_, 0.0f, 0.62f, 1.24f);
-    place(rearWindow_, 0.0f, -0.92f, 1.26f);
-    // Rake: the top of each window leans back over the cabin.
-    world.setRotationX(windshield_, -0.38f);
-    world.setRotationX(rearWindow_, 0.34f);
-    place(headlight_[0], -0.58f, 2.08f, 0.74f);
-    place(headlight_[1], 0.58f, 2.08f, 0.74f);
-    place(taillight_[0], -0.58f, -2.08f, 0.78f);
-    place(taillight_[1], 0.58f, -2.08f, 0.78f);
+    place(body_, 0.0f, 0.0f, 0.0f);
+    place(canopy_, 0.0f, 0.0f, 0.0f);
+    place(spoiler_, 0.0f, -1.98f, 0.86f);
+    place(headlight_[0], -0.42f, 2.04f, 0.58f);
+    place(headlight_[1], 0.42f, 2.04f, 0.58f);
+    place(taillight_[0], -0.42f, -2.07f, 0.62f);
+    place(taillight_[1], 0.42f, -2.07f, 0.62f);
 
-    const apex::f32 wheelSide[4] = {-0.96f, 0.96f, -0.96f, 0.96f};
-    const apex::f32 wheelForward[4] = {1.42f, 1.42f, -1.42f, -1.42f};
+    const apex::f32 wheelSide[4] = {-0.84f, 0.84f, -0.84f, 0.84f};
+    const apex::f32 wheelForward[4] = {1.36f, 1.36f, -1.36f, -1.36f};
     for (apex::u32 i = 0; i < 4; ++i) {
         const apex::f32 px = x_ + rx * wheelSide[i] + fx * wheelForward[i];
         const apex::f32 pz = z_ + rz * wheelSide[i] + fz * wheelForward[i];
         const apex::f32 wheelYaw = heading_ + (i < 2 ? steerAngle : 0.0f);
         const apex::u32 parts[2] = {wheel_[i], rim_[i]};
         for (int p = 0; p < 2; ++p) {
-            world.setPosition(parts[p], apex::Vec3(px, 0.40f, pz));
+            world.setPosition(parts[p], apex::Vec3(px, 0.36f, pz));
             world.setRotationY(parts[p], wheelYaw);
             world.setRotationX(parts[p], wheelSpin_);
             // Cylinder axis Y becomes the axle along X.
