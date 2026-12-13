@@ -85,7 +85,39 @@ void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u3
     command.color = color;
     command.indexCount = range.indexCount;
     command.firstIndex = range.firstIndex;
-    command.firstVertex = range.firstVertex;
+    // Baked indices are absolute into the shared array: no base vertex.
+    command.firstVertex = 0;
+    command.instanceCount = 1;
+    command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
+    command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
+    for (u32 i = 0; i < 16; ++i) {
+        command.mvp[i] = mvp.m[i];
+        command.model[i] = model.m[i];
+    }
+}
+
+void Renderer::drawRange(u32 firstVertex, u32 firstIndex, u32 indexCount, TextureId texture,
+                         u32 color, const Mat4 &model, const Mat4 &viewProjection,
+                         Vec2 uvScale) noexcept
+{
+    if (count_ + 2 >= maxCommands_ || indexCount == 0) {
+        if (count_ + 2 >= maxCommands_) {
+            overflowed_ = true;
+        }
+        return;
+    }
+
+    const Mat4 mvp = viewProjection * model;
+
+    RenderCommand &command = commands_[count_++];
+    command = RenderCommand{};
+    command.type = static_cast<u32>(CommandType::DrawIndexed);
+    command.mesh = 0;
+    command.texture = static_cast<u32>(texture);
+    command.color = color;
+    command.indexCount = indexCount;
+    command.firstIndex = firstIndex;
+    command.firstVertex = firstVertex;
     command.instanceCount = 1;
     command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
     command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
