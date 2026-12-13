@@ -1,0 +1,6 @@
+// The payload travels inside the setup executable as one RCDATA resource.
+// build_installer.sh writes payload.apxb next to this file, then windres packs
+// the two together.
+#include <windows.h>
+
+101 RCDATA "payload.apxb"
