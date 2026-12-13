@@ -63,7 +63,7 @@ int main(int argc, char **argv)
             continue;
         }
 
-        apex::memory::ArenaAllocator arena(32u * 1024u * 1024u);
+        apex::memory::ArenaAllocator arena(4u * 1024u * 1024u);
         apex::World world;
         if (!world.init(arena, 1024)) {
             std::printf("[fail] %s: world allocation failed\n", argv[file]);
