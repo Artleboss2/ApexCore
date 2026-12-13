@@ -64,12 +64,17 @@ inline constexpr u32 kTileSize = 64;
 struct Geometry {
     Vertex *vertices = nullptr;
     u32 *indices = nullptr;
-    u32 vertexCount = 0;
+    u32 vertexCount = 0;  // baked geometry
     u32 indexCount = 0;
+    // Room left after the baked meshes: the Bezier patch cache tessellates in
+    // place there, so a patch rebuild allocates nothing.
+    u32 vertexCapacity = 0;
+    u32 indexCapacity = 0;
     MeshRange meshes[kMeshCount]{};
 };
 
-// Builds the box, sphere, cylinder and ground quad.
+// Builds the box, sphere, cylinder, ground quad, car shell and canopy, and
+// leaves room in the same arrays for the tessellated Bezier patches.
 [[nodiscard]] bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept;
 
 // Builds the 4x4, 64-pixel-per-tile atlas (checker, brick, grass, asphalt,
