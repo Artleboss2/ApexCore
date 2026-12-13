@@ -920,8 +920,10 @@ complex object from simple parts.
 the camera.
 
 **Why:** an aim trainer must not stop at the screen edge. The window layer hides
-the cursor and reports the delta per frame, which the game turns into yaw and
-pitch, with pitch clamped so the view cannot flip.
+the cursor, puts it back at the centre of the window on every frame and reports
+the movement of that frame, so a turn never stops. The game adds up the movement
+between two simulation steps, so the aim feels the same at 60 and at 200 fps,
+and the pitch is clamped so the view cannot flip. Escape gives the pointer back.
 
 ### 99. Can I change the games?
 
@@ -938,7 +940,8 @@ command, or F5 in the editor.
 for the aim trainer, W/S/A/D for driving, R to restart in all three.
 
 **Why:** the three schemes are the ones each genre expects, so a player starts
-without a manual. Escape or the window cross closes any of them.
+without a manual. The window cross closes any of them, and in the aim trainer
+Escape gives the pointer back to the desktop.
 
 ### 101. Can the games run without a window?
 
