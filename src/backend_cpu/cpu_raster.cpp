@@ -13,6 +13,12 @@
 #include "backend_cpu/cpu_raster.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
 
 #include "core/arena.h"
 
@@ -91,11 +97,14 @@ struct SrgbTable {
     }
 };
 
+// One table for the whole program, built before main runs. A function-local
+// static would put a thread-safe initialisation guard in the pixel loop.
+const SrgbTable g_srgb;
+
 inline u32 encodeSrgb(f32 linear) noexcept
 {
-    static const SrgbTable table;
     const f32 scaled = clampf(linear, 0.0f, 1.0f) * 1023.0f + 0.5f;
-    return static_cast<u32>(table.value[static_cast<u32>(scaled)]);
+    return static_cast<u32>(g_srgb.value[static_cast<u32>(scaled)]);
 }
 
 inline u32 packRgb(f32 r, f32 g, f32 b) noexcept
@@ -164,7 +173,109 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height) noexc
     }
     width_ = width;
     height_ = height;
+    scissorWidth_ = static_cast<i32>(width);
+    scissorHeight_ = static_cast<i32>(height);
+
+    // Flush denormals to zero. A specular term raised to the 32nd power falls
+    // far below 1e-38, and on x86 a denormal multiply costs about a hundred
+    // cycles instead of one: the whole pixel loop would crawl for nothing.
+#if defined(__SSE2__)
+    _mm_setcsr(_mm_getcsr() | 0x8040u);
+#endif
+
+    // One strip per core, main thread included. APEX_THREADS lets a capture or
+    // a benchmark force the single-threaded path for comparison.
+    u32 workers = 0;
+    const u32 cores = std::thread::hardware_concurrency();
+    if (cores > 1) {
+        workers = cores - 1u;
+        if (workers > kMaxWorkers) {
+            workers = kMaxWorkers;
+        }
+    }
+    if (const char *setting = std::getenv("APEX_THREADS")) {
+        const int parsed = std::atoi(setting);
+        workers = parsed > 0 ? static_cast<u32>(parsed - 1) : 0u;
+        if (workers > kMaxWorkers) {
+            workers = kMaxWorkers;
+        }
+    }
+
+    for (u32 i = 0; i < workers; ++i) {
+        workers_[i] = std::thread([this, i] { worker(i); });
+    }
+    workerCount_ = workers;
+    std::printf("[ApexCore] render threads: %u\n", static_cast<unsigned>(workers + 1u));
     return true;
+}
+
+void CpuRaster::shutdown() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_) {
+            return;
+        }
+        stop_ = true;
+    }
+    wake_.notify_all();
+    for (u32 i = 0; i < workerCount_; ++i) {
+        if (workers_[i].joinable()) {
+            workers_[i].join();
+        }
+    }
+    workerCount_ = 0;
+}
+
+CpuRaster::~CpuRaster()
+{
+    shutdown();
+}
+
+void CpuRaster::setScissor(i32 x, i32 y, i32 width, i32 height) noexcept
+{
+    if (width <= 0 || height <= 0) {
+        scissorX_ = 0;
+        scissorY_ = 0;
+        scissorWidth_ = static_cast<i32>(width_);
+        scissorHeight_ = static_cast<i32>(height_);
+        return;
+    }
+    scissorX_ = x < 0 ? 0 : (x > static_cast<i32>(width_) ? static_cast<i32>(width_) : x);
+    scissorY_ = y < 0 ? 0 : (y > static_cast<i32>(height_) ? static_cast<i32>(height_) : y);
+    scissorWidth_ = x + width > static_cast<i32>(width_) ? static_cast<i32>(width_) - scissorX_
+                                                         : width;
+    scissorHeight_ = y + height > static_cast<i32>(height_)
+                         ? static_cast<i32>(height_) - scissorY_
+                         : height;
+}
+
+void CpuRaster::worker(u32 index) noexcept
+{
+    u32 seen = 0;
+    for (;;) {
+        Job job;
+        u32 bands = 1;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            wake_.wait(lock, [this, seen] { return stop_ || generation_ != seen; });
+            if (stop_) {
+                return;
+            }
+            seen = generation_;
+            job = job_;
+            bands = bands_;
+        }
+
+        renderBand(job, index + 1u, bands);
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (--pending_ == 0u) {
+                done_.notify_one();
+            }
+        }
+    }
 }
 
 void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 *target,
@@ -175,26 +286,73 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
         return;
     }
 
-    const usize pixels = static_cast<usize>(width_) * height_;
+    Job job;
+    job.commands = commands;
+    job.count = count;
+    job.target = target;
+    job.geometry = &geometry;
+    job.atlas = atlas;
+    job.sky = skyColor;
+    job.camera = cameraPosition;
+    job.width = width_;
+    job.height = height_;
 
-    for (u32 i = 0; i < count; ++i) {
-        const renderer::RenderCommand &command = commands[i];
+    if (workerCount_ == 0) {
+        renderBand(job, 0, 1);
+        return;
+    }
+
+    const u32 bands = workerCount_ + 1u;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        job_ = job;
+        bands_ = bands;
+        pending_ = workerCount_;
+        ++generation_;
+    }
+    wake_.notify_all();
+
+    renderBand(job, 0, bands);
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    done_.wait(lock, [this] { return pending_ == 0u; });
+}
+
+void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
+{
+    const u32 top = static_cast<u32>((static_cast<u64>(job.height) * band) / bands);
+    const u32 bottom = static_cast<u32>((static_cast<u64>(job.height) * (band + 1u)) / bands);
+    if (top >= bottom) {
+        return;
+    }
+
+    for (u32 i = 0; i < job.count; ++i) {
+        const renderer::RenderCommand &command = job.commands[i];
         switch (static_cast<renderer::CommandType>(command.type)) {
         case renderer::CommandType::Clear: {
             const f32 cr = static_cast<f32>((command.color >> 16) & 0xFFu) * (1.0f / 255.0f);
             const f32 cg = static_cast<f32>((command.color >> 8) & 0xFFu) * (1.0f / 255.0f);
             const f32 cb = static_cast<f32>(command.color & 0xFFu) * (1.0f / 255.0f);
             const u32 clearPixel = packRgb(cr, cg, cb);
-            for (usize p = 0; p < pixels; ++p) {
-                target[p] = clearPixel;
-            }
-            for (usize p = 0; p < pixels; ++p) {
-                depth_[p] = 0xFFFFu;
+            const u32 x0 = static_cast<u32>(scissorX_);
+            const u32 x1 = x0 + static_cast<u32>(scissorWidth_);
+            const i32 clearTop = static_cast<i32>(top) < scissorY_ ? scissorY_
+                                                                  : static_cast<i32>(top);
+            const i32 clearBottom = static_cast<i32>(bottom) > scissorY_ + scissorHeight_
+                                        ? scissorY_ + scissorHeight_
+                                        : static_cast<i32>(bottom);
+            for (i32 y = clearTop; y < clearBottom; ++y) {
+                u32 *row = job.target + static_cast<usize>(y) * job.width;
+                u16 *depthRow = depth_ + static_cast<usize>(y) * job.width;
+                for (u32 x = x0; x < x1; ++x) {
+                    row[x] = clearPixel;
+                    depthRow[x] = 0xFFFFu;
+                }
             }
             break;
         }
         case renderer::CommandType::DrawIndexed:
-            drawIndexed(command, target, geometry, atlas, skyColor, cameraPosition);
+            drawIndexed(job, command, top, bottom);
             break;
         case renderer::CommandType::SetPipeline:
         case renderer::CommandType::Present:
@@ -203,11 +361,10 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
     }
 }
 
-void CpuRaster::drawIndexed(const renderer::RenderCommand &command, u32 *target,
-                            const renderer::Geometry &geometry, const u32 *atlas,
-                            Vec3 skyColor, Vec3 cameraPosition) noexcept
+void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &command,
+                            u32 bandTop, u32 bandBottom) noexcept
 {
-    const renderer::MeshRange &range = geometry.meshes[command.mesh];
+    const renderer::MeshRange &range = job.geometry->meshes[command.mesh];
     if (range.indexCount == 0) {
         return;
     }
@@ -219,20 +376,21 @@ void CpuRaster::drawIndexed(const renderer::RenderCommand &command, u32 *target,
     surface.base = Vec3(static_cast<f32>((command.color >> 16) & 0xFFu) * (1.0f / 255.0f),
                         static_cast<f32>((command.color >> 8) & 0xFFu) * (1.0f / 255.0f),
                         static_cast<f32>(command.color & 0xFFu) * (1.0f / 255.0f));
-    surface.camera = cameraPosition;
+    surface.camera = job.camera;
     surface.specular = specularFor(static_cast<renderer::TextureId>(command.texture));
 
     const Vec3 light = normalize(Vec3(kLightX, kLightY, kLightZ));
 
     for (u32 i = 0; i + 2 < command.indexCount; i += 3) {
-        const u32 i0 = geometry.indices[command.firstIndex + i + 0];
-        const u32 i1 = geometry.indices[command.firstIndex + i + 1];
-        const u32 i2 = geometry.indices[command.firstIndex + i + 2];
+        const u32 i0 = job.geometry->indices[command.firstIndex + i + 0];
+        const u32 i1 = job.geometry->indices[command.firstIndex + i + 1];
+        const u32 i2 = job.geometry->indices[command.firstIndex + i + 2];
 
         // Indices are absolute into the global vertex array, so firstVertex is
         // only metadata for a GPU backend's base-vertex call.
-        const renderer::Vertex *v[3] = {&geometry.vertices[i0], &geometry.vertices[i1],
-                                        &geometry.vertices[i2]};
+        const renderer::Vertex *v[3] = {&job.geometry->vertices[i0],
+                                        &job.geometry->vertices[i1],
+                                        &job.geometry->vertices[i2]};
 
         // ---- Vertex stage: transform and fog. Lighting waits for the pixel.
         ClipVertex input[3];
@@ -292,15 +450,17 @@ void CpuRaster::drawIndexed(const renderer::RenderCommand &command, u32 *target,
                     vz = vz * invView + light.z;
                     const f32 halfLength = std::sqrt(vx * vx + vy * vy + vz * vz);
                     if (halfLength > 1e-5f) {
-                        f32 s = (input[0].nx * vx + input[0].ny * vy + input[0].nz * vz) /
-                                halfLength;
-                        if (s > 0.0f) {
-                            s *= s;
-                            s *= s;
-                            s *= s;
-                            s *= s;
-                            s *= s;
-                            flatSpec = surface.specular * s;
+                        const f32 s = (input[0].nx * vx + input[0].ny * vy +
+                                       input[0].nz * vz) / halfLength;
+                        // Below 0.55 the 32nd power is invisible, and the
+                        // squarings would only produce denormals.
+                        if (s > 0.55f) {
+                            f32 p = s * s;
+                            p *= p;
+                            p *= p;
+                            p *= p;
+                            p *= p;
+                            flatSpec = surface.specular * p;
                         }
                     }
                 }
@@ -345,8 +505,8 @@ void CpuRaster::drawIndexed(const renderer::RenderCommand &command, u32 *target,
                 const f32 ndcZ = src[k]->clip.z * invW;
 
                 ScreenVertex &out = sv[k];
-                out.x = (ndcX * 0.5f + 0.5f) * static_cast<f32>(width_);
-                out.y = (0.5f - ndcY * 0.5f) * static_cast<f32>(height_);
+                out.x = (ndcX * 0.5f + 0.5f) * static_cast<f32>(job.width);
+                out.y = (0.5f - ndcY * 0.5f) * static_cast<f32>(job.height);
                 out.z = ndcZ * 0.5f + 0.5f;
                 out.u = src[k]->u * invW;
                 out.v = src[k]->v * invW;
@@ -361,15 +521,18 @@ void CpuRaster::drawIndexed(const renderer::RenderCommand &command, u32 *target,
                 out.flatSpec = flatSpec;
                 out.flat = flat;
             }
-            rasterizeTriangle(sv, command.texture, target, atlas, surface, skyColor);
+            rasterizeTriangle(sv, command.texture, job, surface, bandTop, bandBottom);
         }
     }
 }
 
-void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, u32 *target,
-                                  const u32 *atlas, const Surface &surface,
-                                  Vec3 skyColor) noexcept
+void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
+                                  const Surface &surface, u32 bandTop,
+                                  u32 bandBottom) noexcept
 {
+    const u32 *target = job.target;
+    const u32 *atlas = job.atlas;
+    const Vec3 skyColor = job.sky;
     const Vec3 light = normalize(Vec3(kLightX, kLightY, kLightZ));
     const bool shiny = surface.specular > 0.001f;
     const u32 tileBase = ((texture / 4u) * renderer::kTileSize) * renderer::kAtlasSize +
@@ -410,14 +573,36 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, u32 *target,
     const i32 minY = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
     const i32 maxY = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
 
-    const i32 pxMin = (minX >> kSubPixelBits) < 0 ? 0 : (minX >> kSubPixelBits);
-    const i32 pyMin = (minY >> kSubPixelBits) < 0 ? 0 : (minY >> kSubPixelBits);
-    const i32 pxMax = (maxX >> kSubPixelBits) >= static_cast<i32>(width_)
-                          ? static_cast<i32>(width_) - 1
-                          : (maxX >> kSubPixelBits);
-    const i32 pyMax = (maxY >> kSubPixelBits) >= static_cast<i32>(height_)
-                          ? static_cast<i32>(height_) - 1
-                          : (maxY >> kSubPixelBits);
+    i32 pxMin = (minX >> kSubPixelBits) < 0 ? 0 : (minX >> kSubPixelBits);
+    i32 pxMax = (maxX >> kSubPixelBits) >= static_cast<i32>(job.width)
+                    ? static_cast<i32>(job.width) - 1
+                    : (maxX >> kSubPixelBits);
+    const i32 bandLow = static_cast<i32>(bandTop);
+    const i32 bandHigh = static_cast<i32>(bandBottom) - 1;
+    i32 pyMin = (minY >> kSubPixelBits) < 0 ? 0 : (minY >> kSubPixelBits);
+    i32 pyMax = (maxY >> kSubPixelBits) >= static_cast<i32>(job.height)
+                    ? static_cast<i32>(job.height) - 1
+                    : (maxY >> kSubPixelBits);
+    // Scissor: an editor panel never needs the pixels behind it.
+    if (pxMin < scissorX_) {
+        pxMin = scissorX_;
+    }
+    if (pxMax > scissorX_ + scissorWidth_ - 1) {
+        pxMax = scissorX_ + scissorWidth_ - 1;
+    }
+    if (pyMin < scissorY_) {
+        pyMin = scissorY_;
+    }
+    if (pyMax > scissorY_ + scissorHeight_ - 1) {
+        pyMax = scissorY_ + scissorHeight_ - 1;
+    }
+    // Keep the scan inside the strip owned by this thread.
+    if (pyMin < bandLow) {
+        pyMin = bandLow;
+    }
+    if (pyMax > bandHigh) {
+        pyMax = bandHigh;
+    }
     if (pxMin > pxMax || pyMin > pyMax) {
         return;
     }
@@ -449,8 +634,8 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, u32 *target,
                 i64 w1 = edgeFunction(x2, y2, x0, y0, sampleX0, sampleY);
                 i64 w2 = edgeFunction(x0, y0, x1, y1, sampleX0, sampleY);
 
-                u16 *depthRow = depth_ + static_cast<usize>(y) * width_;
-                u32 *colorRow = target + static_cast<usize>(y) * width_;
+                u16 *depthRow = depth_ + static_cast<usize>(y) * job.width;
+                u32 *colorRow = const_cast<u32 *>(target) + static_cast<usize>(y) * job.width;
 
                 for (i32 x = xStart; x <= xEnd; ++x) {
                     if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
@@ -537,14 +722,18 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, u32 *target,
                                         const f32 halfLength =
                                             std::sqrt(vx * vx + vy * vy + vz * vz);
                                         if (halfLength > 1e-5f) {
-                                            f32 s = (nx * vx + ny * vy + nz * vz) / halfLength;
-                                            if (s > 0.0f) {
-                                                s *= s; // 2
-                                                s *= s; // 4
-                                                s *= s; // 8
-                                                s *= s; // 16
-                                                s *= s; // 32
-                                                specular = surface.specular * s;
+                                            const f32 s = (nx * vx + ny * vy + nz * vz) /
+                                                          halfLength;
+                                            // No visible highlight below 0.55, and no
+                                            // denormal squarings either.
+                                            if (s > 0.55f) {
+                                                f32 p = s * s; // 1
+                                                p *= p; // 2
+                                                p *= p; // 4
+                                                p *= p; // 8
+                                                p *= p; // 16
+                                                p *= p; // 32
+                                                specular = surface.specular * p;
                                             }
                                         }
                                     }
@@ -553,9 +742,9 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, u32 *target,
 
                             // Fog from the pixel's own view depth. Interpolating fog
                             // from the corners bends it badly on a clipped ground
-                            // plane: the whole field would fade to sky.
-                            const f32 viewDepth = wRecip > 0.0f ? 1.0f / wRecip : 0.0f;
-                            const f32 fog = clampf((viewDepth - 70.0f) * (1.0f / 130.0f),
+                            // plane: the whole field would fade to sky. wRecip is
+                            // already the view depth 1/invW, no second division.
+                            const f32 fog = clampf((wRecip - 70.0f) * (1.0f / 130.0f),
                                                    0.0f, 0.85f);
                             const f32 rr = baseR * r * lum + specular;
                             const f32 gg = baseG * g * lum + specular;
