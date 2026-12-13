@@ -54,7 +54,7 @@ Three consequences, which became the rules of the project:
 | Executable | Type | Controls |
 | --- | --- | --- |
 | `ApexPlatformer` | 2D platformer, orthographic camera, AABB collisions, gravity, jump, coins, finish flag | A/D or arrows, Space to jump, R to restart |
-| `ApexAimTrainer` | first-person aim trainer: gun in view, targets on a shooting range, 60 s session | mouse to aim, left click to shoot, R to restart |
+| `ApexAimTrainer` | first-person aim trainer: gun in view, targets on a shooting range, 60 s session | mouse to aim, left click to shoot, R to restart, Escape frees the pointer |
 | `ApexDrive` | 3D driving simulator: bicycle model (wheelbase, steering, engine force, drag), oval track, kerbs, brake lights, lap timer | W/S accelerate and brake, A/D steer, R to restart |
 
 The platformer character is an assembly of seven textured boxes (body, head,
