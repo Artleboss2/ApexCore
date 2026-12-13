@@ -36,6 +36,10 @@ enum class MeshId : u32 {
     Sphere,
     Cylinder,
     Quad,
+    // Smooth car body and glasshouse, lofted from cross-sections: a curved
+    // shell reads as a car, where a pile of boxes reads as a crate.
+    CarBody,
+    CarCanopy,
     Count,
 };
 
