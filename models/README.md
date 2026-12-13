@@ -10,7 +10,7 @@ header, and without that header the engine still compiles.
 | File | Role |
 | --- | --- |
 | `crate.scad` | the parametric source of the wooden crate |
-| `crate.stl` | the export of that source, 192 triangles |
+| `crate.stl` | the same part as a mesh, 192 triangles |
 | `forgent3d_link.sh` | prints the Forgent3D link that opens a source in the browser |
 | `../packaging/models/bake.cpp` | the STL to header baker |
 | `../packaging/models/bake_models.sh` | runs the baker on a model |
@@ -29,7 +29,11 @@ uploaded.
 
 Change a size (`SIZE`, `BEAM`, `SLAT`), check the shape, then export the STL.
 Forgent3D also gives a STEP file, which keeps true surfaces for a CAD program;
-the engine wants the STL.
+the engine wants the STL. Save it as `models/crate.stl` and bake again, and the
+part in the three programs is the one you see in Forgent3D.
+
+The `crate.stl` of this folder holds the same part, so the build works before
+anybody opens the site. Replace it with your export when you change a size.
 
 Other parts come from the Forgent3D generators, and the parameters travel in the
 link: a spur gear is
