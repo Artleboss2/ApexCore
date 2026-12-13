@@ -32,7 +32,7 @@ moteurs modernes. Son pilote s'arrête à **OpenGL 4.4**, sans
 `ARB_direct_state_access`. Résultat : la moitié des jeux et des moteurs refusent
 de démarrer, ou rampent à 12 images par seconde.
 
-Ça devenait vraiment saoulant de ne pas pouvoir jouer sur cette machine alors
+C'était vraiment pénible de ne pas pouvoir jouer sur cette machine alors
 qu'elle est parfaitement capable d'afficher un jeu simple. Alors plutôt que de
 chercher un moteur qui veuille bien tourner dessus, j'en ai écrit un : un moteur
 qui n'a **rien** à demander au pilote graphique, parce qu'il dessine lui-même
@@ -57,7 +57,7 @@ Trois conséquences, qui sont devenues les règles du projet :
 | --- | --- | --- |
 | `ApexPlatformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
 | `ApexAimTrainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer |
-| `ApexDrive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop | W/S accélérer et freiner, A/D braquer, R pour repartir |
+| `ApexDrive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop, chrono au tour | W/S accélérer et freiner, A/D braquer, R pour repartir |
 
 Le personnage de la plateforme est un assemblage de sept boîtes texturées
 (corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de l'aim
@@ -79,7 +79,7 @@ autour.
 ## L'éditeur
 
 `ApexEditor` est la fenêtre où on code, scène ou jeu complet. Le panneau de
-droite tient six fichiers en onglets : un `.apex` place les entités, un `.cpp`
+droite contient six fichiers en onglets : un `.apex` place les entités, un `.cpp`
 porte la logique du jeu. Pas de fichier à ouvrir à la main : on écrit le texte,
 on appuie sur **F5**, la scène est relue ou le projet est recompilé, et le rendu
 suit à gauche.
@@ -106,7 +106,7 @@ Les commandes :
 | `clic gauche` dans le code | place le curseur à la ligne et à la colonne cliquées |
 | `flèches haut/bas` | ligne précédente ou suivante, même colonne |
 | `flèches gauche/droite` | un caractère |
-| `Entrée` / `Retour` | nouvelle ligne / effacer |
+| `Entrée` / `Retour arrière` | nouvelle ligne / effacer |
 | `Tab` / `Maj+Tab` | deux espaces / recule de deux espaces |
 | `Début` / `Fin` | premier caractère de la ligne / fin de la ligne |
 | `Ctrl+Début` / `Ctrl+Fin` | début / fin du fichier |
@@ -122,11 +122,12 @@ Les commandes :
 | `F5` | scène : relit le texte et reconstruit le monde ; code C++ : compile le projet |
 | `F4` | saute à la première erreur de compilation |
 
-Sur une scène, **F5** relit le fichier dans `World::clear()` puis `World::spawn()`.
-Sur du code C++, **F5** lance `cmake --build build` dans le dossier courant, écrit
-la sortie dans `build.log` et lit les lignes `fichier:ligne:colonne: error:`. Le
-message s'affiche dans la barre d'état, et **F4** ouvre le fichier à cette ligne.
-La compilation demande `cmake` et `ninja` dans le `PATH`.
+Sur une scène, **F5** relit le fichier via `World::clear()` puis
+`World::spawn()`. Sur du code C++, **F5** lance `cmake --build build` dans le
+dossier courant, écrit la sortie dans `build.log` et lit les lignes
+`fichier:ligne:colonne: error:`. Le message s'affiche dans la barre d'état, et
+**F4** ouvre le fichier à cette ligne. La compilation demande `cmake` et `ninja`
+dans le `PATH`.
 
 Le clic utilise les coordonnées de l'événement souris (pas la position courante
 du pointeur), donc le curseur tombe exactement là où on a cliqué. Les flèches
@@ -171,7 +172,7 @@ Une scène est une ligne par entité :
 <mesh> <x> <y> <z> <sizeX> <sizeY> <sizeZ> <texture> [r g b]
 ```
 
-- `<maillage>` : `box`, `sphere`, `cylinder` ou `quad`.
+- `<mesh>` : `box`, `sphere`, `cylinder` ou `quad`.
 - `<texture>` : `white`, `checker`, `brick`, `grass`, `asphalt`, `metal`,
   `target` ou `wood`.
 - `[r g b]` : couleur de 0 à 1, facultative (blanc par défaut).
@@ -216,7 +217,7 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
 `ApexSceneCheck` lit le fichier, lance le même analyseur et imprime chaque entité
 (maillage, texture, position, taille). Il sort en erreur si une ligne est
 incomplète ou si la scène est vide, donc il peut servir de test de non-régression
-sur le langage de scène.
+du langage de scène.
 
 ## Modèles 3D : Forgent3D
 
@@ -249,13 +250,13 @@ Inno Setup ni NSIS :
 - la fenêtre est dessinée par GDI dans un bitmap mémoire : dégradé, trois vagues
   qui défilent, barres qui rebondissent, barre de progression avec un reflet qui
   la traverse, pourcentage ;
-- l'extraction tourne sur un fil de travail : l'animation ne s'arrête jamais ;
+- l'extraction tourne sur un thread de travail : l'animation ne s'arrête jamais ;
 - il écrit les fichiers dans `%LOCALAPPDATA%\ApexCore`, crée les raccourcis du
   menu Démarrer et du bureau (IShellLink) et la ligne « Applications » du
   registre (`HKCU\...\Uninstall\ApexCore`) ;
-- il copie le même exécutable en `Uninstall.exe` : `--uninstall` retire les
-  raccourcis, la clé de registre et les fichiers, puis le dossier disparaît tout
-  seul (cmd attend la fin du processus) ;
+- il copie le même exécutable sous le nom de `Uninstall.exe` : `--uninstall`
+  retire les raccourcis, la clé de registre et les fichiers, puis le dossier
+  disparaît tout seul (cmd attend la fin du processus) ;
 - `--silent` et `--dir=<chemin>` servent aux scripts et aux tests.
 
 ![Installateur](docs/setup.png)
@@ -291,7 +292,7 @@ cmake --build build
 ./build/ApexDrive.exe
 ```
 
-Les cinq exécutables sont aussi lancés par double-clic. Ils sont compilés en
+Les cinq exécutables se lancent aussi par double-clic. Ils sont compilés en
 application fenêtre (`WIN32_EXECUTABLE`, sous-système GUI) : Windows n'ouvre
 aucune console, ni avant ni après le jeu. Rien à garder ouvert, rien à fermer.
 Lancé depuis un terminal, l'affichage de log reste visible dans ce terminal :
@@ -468,8 +469,8 @@ int main() {
 | `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
 | `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
-| `apex::World` | `spawn(mesh, position, taille)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
-| `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
+| `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
+| `apex::Camera` | `lookFrom(position, target)`, `setPerspective(fov)`, `setOrthographic(halfHeight)` |
 | `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad`, `CarBody`, `CarCanopy` |
 | `apex::Texture` | `White`, `Checker`, `Brick`, `Grass`, `Asphalt`, `Metal`, `Target`, `Wood` |
 | `apex::Vec2` / `Vec3` / `Mat4` | maths maison : produits, normalisation, `perspective`, `orthographic`, `lookAt` |
@@ -523,16 +524,17 @@ target_link_libraries(MyGame PRIVATE apexcore)
 - Mémoire du processus : 6,6 Mo privés pour la conduite, 11,3 Mo pour
   l'éditeur (arène de 4 Mio, 6 Mio pour l'éditeur). L'arène entière est allouée
   une fois et découpée, il n'y a aucun `malloc` dans la boucle.
-- Éditeur vérifié par messages, sans toucher au pointeur : un clic à la ligne 6
-  colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
+- Éditeur vérifié par envoi de messages, sans toucher au pointeur : un clic à la
+  ligne 6 colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
   `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
-- Éditeur de code vérifié par messages : `ApexEditor.exe src/games/Drive.cpp`
-  ouvre `Drive.cpp` dans son onglet, garde la scène par défaut dans le viewport
-  (7 entités), `Ctrl+S` réécrit le fichier et `F5` lance la compilation
-  (`build ok` dans la barre d'état, `build.log` = `ninja: no work to do`).
-- Annulation vérifiée par messages, jamais à la souris : trois lettres tapées
-  puis `Ctrl+Z` ramènent `Drive.cpp` à son empreinte SHA-256 d'origine, `Ctrl+Y`
-  les remet, et l'historique reste propre à chaque onglet.
+- Éditeur de code vérifié par envoi de messages :
+  `ApexEditor.exe src/games/Drive.cpp` ouvre `Drive.cpp` dans son onglet, garde la
+  scène par défaut dans le viewport (7 entités), `Ctrl+S` réécrit le fichier et
+  `F5` lance la compilation (`build ok` dans la barre d'état, `build.log` =
+  `ninja: no work to do`).
+- Annulation vérifiée par envoi de messages, jamais à la souris : trois lettres
+  tapées puis `Ctrl+Z` ramènent `Drive.cpp` à son empreinte SHA-256 d'origine,
+  `Ctrl+Y` les remet, et l'historique reste propre à chaque onglet.
 - Paires vérifiées : `(` donne `()`, `{` puis `Entrée` puis `x` donnent
   `{\n  x`, `Ctrl+Début` place le curseur en tête du fichier.
 - Patchs vérifiés : `APEX_PROFILE=1` imprime `0 tesselles, 2 en cache` sur une
@@ -548,7 +550,7 @@ target_link_libraries(MyGame PRIVATE apexcore)
   raccourcis. La fenêtre animée a été capturée en cours d'installation.
 - Analyseur de scène vérifié sur `scenes/courtyard.apex` : 20 entités, 33
   lignes, 0 ligne invalide, affichées par `ApexSceneCheck` sans fenêtre et
-  ouvertes dans l'éditeur par `APEX_SCENE`, sans une frappe.
+  ouvertes dans l'éditeur par `APEX_SCENE`, sans une seule frappe.
 - Double-clic vérifié depuis l'Explorateur : les cinq exécutables restent
   ouverts (aucune DLL manquante, `objdump` ne montre que les DLL système).
 - Images vérifiées : `docs/*.png` sortent du tampon du moteur (`APEX_SHOT`) et
@@ -560,6 +562,6 @@ target_link_libraries(MyGame PRIVATE apexcore)
 ## Étape suivante
 
 Écrire `backend_gpu/gpu_backend.cpp` pour Windows (Direct3D 11), puis Apple
-(Metal) et Linux (Vulkan), sur l'interface déjà en place. Ensuite : pool de
+(Metal) et Linux (Vulkan), sur l'interface déjà en place. Ensuite : un pool de
 threads sur les tuiles (les tuiles sont déjà indépendantes), et culling par
 volume englobant plutôt que par centre.
