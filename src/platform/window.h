@@ -79,6 +79,12 @@ private:
     void *memoryDc_ = nullptr;    // HDC holding the DIB, for overlay drawing
     u32 *bits_ = nullptr;         // DIB pixels
 
+    // Overlay state: the GDI objects stay selected between calls, because
+    // selecting a font for every string costs more than the string itself.
+    void *font_ = nullptr;
+    u32 textColor_ = 0xFFFFFFFFu;
+    bool textState_ = false;
+
     char charQueue_[256]{};
     u32 charHead_ = 0;
     u32 charTail_ = 0;
