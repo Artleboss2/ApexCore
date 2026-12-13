@@ -268,6 +268,10 @@ Seul `ApexSceneCheck` reste un outil console : il imprime les entités et sort.
 Chaque programme porte l'icône `src/platform/apex.ico` (triangles cyan et blanc
 sur fond bleu nuit), compilée par `src/platform/apex_icon.rc`. Explorer, la
 barre des tâches et les raccourcis de l'installateur montrent la même image.
+Le dessin vient de `src/platform/apex.png`, avec un fond transparent au-delà du
+carré arrondi : aucun liseré blanc autour de l'icône. Le `.ico` reprend cette
+image à sept tailles (16 à 256), en bitmap 32 bits pour que `LoadIcon` la lise,
+et en PNG pour la grande taille.
 
 Dans l'éditeur, **F5** lance la compilation par `CreateProcess` avec
 `CREATE_NO_WINDOW` et la sortie redirigée vers `build.log` : la compilation ne
