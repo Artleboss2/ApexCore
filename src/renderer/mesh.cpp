@@ -4,6 +4,16 @@
 
 #include "core/arena.h"
 
+// The baked prop: written by packaging/models/bake_models.sh from an STL
+// exported from Forgent3D. Optional on purpose, so a clone with no model still
+// builds and runs.
+#if __has_include("renderer/prop_mesh.h")
+#include "renderer/prop_mesh.h"
+#define APEX_HAS_BAKED_PROP 1
+#else
+#define APEX_HAS_BAKED_PROP 0
+#endif
+
 namespace apex::renderer {
 
 namespace {
@@ -379,6 +389,27 @@ bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
     buildQuad(b, geometry.meshes[static_cast<u32>(MeshId::Quad)]);
     buildCarBody(b, geometry.meshes[static_cast<u32>(MeshId::CarBody)]);
     buildCarCanopy(b, geometry.meshes[static_cast<u32>(MeshId::CarCanopy)]);
+
+#if APEX_HAS_BAKED_PROP
+    // Last baked mesh, before the patch region. The stored indices are absolute
+    // like the other baked meshes, so the rasterizer still needs no base vertex.
+    {
+        MeshRange &range = geometry.meshes[static_cast<u32>(MeshId::Prop)];
+        if (b.vertexCount + kPropVertexCount <= kMaxVertices &&
+            b.indexCount + kPropIndexCount <= kMaxIndices) {
+            range.firstVertex = b.vertexCount;
+            range.firstIndex = b.indexCount;
+            for (u32 i = 0; i < kPropVertexCount; ++i) {
+                b.vertices[b.vertexCount++] = kPropVertices[i];
+            }
+            for (u32 i = 0; i < kPropIndexCount; ++i) {
+                b.indices[b.indexCount++] = kPropIndices[i] + range.firstVertex;
+            }
+            range.vertexCount = b.vertexCount - range.firstVertex;
+            range.indexCount = b.indexCount - range.firstIndex;
+        }
+    }
+#endif
 
     geometry.vertexCount = b.vertexCount;
     geometry.indexCount = b.indexCount;
