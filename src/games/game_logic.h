@@ -1,0 +1,72 @@
+// Rules shared by the three games and by the headless check (ApexGameCheck):
+// the jump aids of the platformer, the aim stats of the aim trainer and the lap
+// counter of the driving game. The check runs exactly these structures, so a
+// rule proved there is the rule the game uses.
+
+#pragma once
+
+#include "apex/ApexCore.h"
+
+namespace gamelogic {
+
+// A jump that forgives two mistakes: the press is kept for `bufferSeconds`, so
+// it still counts just before landing, and the ground stays valid for
+// `coyoteSeconds` after the edge, so leaving a platform late still jumps.
+struct JumpAids {
+    apex::f32 coyoteSeconds = 0.10f;
+    apex::f32 bufferSeconds = 0.12f;
+    apex::f32 coyoteTimer = 0.0f;
+    apex::f32 bufferTimer = 0.0f;
+    bool wasDown = false;
+
+    void reset() noexcept;
+    // True on the frame a jump must start.
+    [[nodiscard]] bool update(bool spaceDown, bool onGround, apex::f32 dt) noexcept;
+};
+
+// Time between a target appearing and the shot that hits it. The clock is
+// monotonic per session, so a target seen for six seconds reports six seconds,
+// not the time since the previous hit.
+[[nodiscard]] apex::f32 reactionSeconds(apex::f32 now, apex::f32 appeared) noexcept;
+
+// Streak and reaction reference of an aim session. The bests survive a reset:
+// a new session starts with a clean streak but keeps the record.
+struct AimStats {
+    apex::u32 streak = 0;
+    apex::u32 bestStreak = 0;
+    apex::f32 lastReaction = 0.0f;
+    apex::f32 bestReaction = 0.0f;
+
+    void resetSession() noexcept;
+    void registerHit(apex::f32 reaction) noexcept;
+    void registerMiss() noexcept;
+};
+
+// Lap counter of the oval track. A lap starts when the car crosses the start
+// line going up (z grows) near the start point, in the direction it took at the
+// start, and only after `minLapDistance` metres, so the line never counts twice
+// and a cut across the infield never counts.
+struct LapTracker {
+    apex::f32 startX = 0.0f;
+    apex::f32 startZ = 0.0f;
+    apex::f32 lineRadius = 3.0f;
+    apex::f32 minLapDistance = 100.0f;
+    apex::f32 lapTime = 0.0f;
+    apex::f32 lastLap = 0.0f;
+    apex::f32 bestLap = 0.0f;
+    apex::f32 lapDistance = 0.0f;
+    apex::f32 prevZ = 0.0f;
+    apex::u32 lap = 0;
+
+    LapTracker() noexcept = default;
+    LapTracker(apex::f32 startXIn, apex::f32 startZIn, apex::f32 lineRadiusIn,
+               apex::f32 minLapDistanceIn) noexcept;
+
+    // Clears the lap in progress. The best lap is kept across a restart.
+    void reset() noexcept;
+    // True on the frame a lap is completed.
+    [[nodiscard]] bool update(apex::f32 x, apex::f32 z, apex::f32 distance,
+                              apex::f32 dt) noexcept;
+};
+
+} // namespace gamelogic
