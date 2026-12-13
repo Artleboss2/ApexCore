@@ -67,6 +67,10 @@ private:
     apex::u32 hits_ = 0;
     apex::u32 shots_ = 0;
     apex::u32 best_ = 0;
+    apex::u32 streak_ = 0;
+    apex::u32 bestStreak_ = 0;
+    apex::f32 sinceHit_ = 0.0f;
+    apex::f32 bestReaction_ = 0.0f;
     apex::u32 spawnCounter_ = 0;
 
     Target targets_[kTargetCount]{};
@@ -150,7 +154,11 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
     target.position = apex::Vec3(-8.0f + 16.0f * apex::hash01(seed, 1u),
                                  0.9f + 4.5f * apex::hash01(seed, 2u),
                                  -8.0f - 10.0f * apex::hash01(seed, 3u));
-    target.radius = 0.45f + 0.40f * apex::hash01(seed, 4u);
+    // Targets shrink as the score climbs: the range gets harder at the same
+    // pace as the aim, down to 55 % of the first size.
+    const apex::f32 shrink = apex::clampf(1.0f - static_cast<apex::f32>(score_) * 0.015f,
+                                          0.55f, 1.0f);
+    target.radius = (0.45f + 0.40f * apex::hash01(seed, 4u)) * shrink;
 
     const apex::Vec3 bullseyePosition = target.position + apex::Vec3(0.0f, 0.0f,
                                                                      target.radius * 0.72f);
@@ -180,6 +188,8 @@ void AimTrainer::restart(apex::Engine &engine) noexcept
     score_ = 0;
     hits_ = 0;
     shots_ = 0;
+    streak_ = 0;
+    sinceHit_ = 0.0f;
     yaw_ = 0.0f;
     pitch_ = 0.0f;
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
@@ -191,9 +201,10 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
 {
     const apex::u32 accuracy = shots_ > 0 ? (hits_ * 100u) / shots_ : 0u;
     std::snprintf(status_, sizeof(status_),
-                  "Score: %u | Precision: %u%% | Temps: %u s | Record: %u",
+                  "Score: %u | Precision: %u%% | Serie: %u | Ref: %.2f s | Temps: %u s",
                   static_cast<unsigned>(score_), static_cast<unsigned>(accuracy),
-                  static_cast<unsigned>(time_), static_cast<unsigned>(best_));
+                  static_cast<unsigned>(streak_), static_cast<double>(bestReaction_),
+                  static_cast<unsigned>(time_));
     engine.setStatus(status_);
 }
 
@@ -272,12 +283,24 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         if (bestIndex < kTargetCount) {
             ++hits_;
             ++score_;
+            ++streak_;
+            if (streak_ > bestStreak_) {
+                bestStreak_ = streak_;
+            }
+            // Time between two hits: the shortest one is the reference.
+            if (bestReaction_ <= 0.0f || sinceHit_ < bestReaction_) {
+                bestReaction_ = sinceHit_;
+            }
+            sinceHit_ = 0.0f;
             placeTarget(engine, bestIndex);
+        } else {
+            streak_ = 0;
         }
         (void)world;
     }
 
     time_ += dt;
+    sinceHit_ += dt;
     if (time_ >= kSessionSeconds) {
         if (score_ > best_) {
             best_ = score_;
@@ -286,6 +309,8 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         score_ = 0;
         hits_ = 0;
         shots_ = 0;
+        streak_ = 0;
+        sinceHit_ = 0.0f;
     }
 
     updateStatus(engine);
