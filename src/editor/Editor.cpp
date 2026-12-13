@@ -822,6 +822,51 @@ void readBuildLog(int exitCode) noexcept
     }
 }
 
+#ifdef _WIN32
+// The editor is a window program: on Windows a plain std::system() would open a
+// console for every build. CreateProcess with CREATE_NO_WINDOW keeps cmd off
+// the screen, and the child writes straight into build.log.
+int runBuildCommand() noexcept
+{
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = TRUE;
+    const HANDLE log = CreateFileA("build.log", GENERIC_WRITE, FILE_SHARE_READ, &attributes,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log == INVALID_HANDLE_VALUE) {
+        return std::system("cmake --build build > build.log 2>&1");
+    }
+
+    STARTUPINFOA startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = log;
+    startup.hStdError = log;
+    startup.hStdInput = nullptr;
+
+    PROCESS_INFORMATION process{};
+    char command[] = "cmd.exe /c cmake --build build";
+    if (CreateProcessA(nullptr, command, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                       nullptr, &startup, &process) == 0) {
+        CloseHandle(log);
+        return std::system("cmake --build build > build.log 2>&1");
+    }
+
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    CloseHandle(log);
+    return static_cast<int>(exitCode);
+}
+#else
+int runBuildCommand() noexcept
+{
+    return std::system("cmake --build build > build.log 2>&1");
+}
+#endif
+
 void startBuild() noexcept
 {
     if (gBuildThread.joinable()) {
@@ -832,10 +877,7 @@ void startBuild() noexcept
     }
     gBuildResult.store(0, std::memory_order_release);
     gBuildMessage[0] = '\0';
-    gBuildThread = std::thread([] {
-        const int code = std::system("cmake --build build > build.log 2>&1");
-        readBuildLog(code);
-    });
+    gBuildThread = std::thread([] { readBuildLog(runBuildCommand()); });
 }
 
 #ifdef _WIN32
