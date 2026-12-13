@@ -55,6 +55,7 @@ class AimTrainer final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override;
+    void onOverlay(apex::Engine &engine) noexcept override;
 
 private:
     void placeTarget(apex::Engine &engine, apex::u32 index) noexcept;
@@ -63,8 +64,14 @@ private:
     void restart(apex::Engine &engine) noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
 
-    apex::f32 yaw_ = 0.0f;
-    apex::f32 pitch_ = 0.0f;
+    gamelogic::Look look_;
+    // False after Escape: the pointer is free, a click takes it back.
+    bool grabbed_ = true;
+    // Movement and clicks of the frames since the last fixed step: at 100 fps
+    // two frames happen between two steps, and nothing must be lost.
+    apex::f32 pendingLookX_ = 0.0f;
+    apex::f32 pendingLookY_ = 0.0f;
+    bool clicked_ = false;
     apex::f32 time_ = 0.0f;
     apex::f32 flashTimer_ = 0.0f;
     apex::u32 score_ = 0;
@@ -121,27 +128,27 @@ void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
     // The slide points along the view axis: rotationY then rotationX match the
     // camera basis used to build `forward`.
     world.setPosition(slide_, root + basis.forward * 0.16f);
-    world.setRotationY(slide_, yaw_);
-    world.setRotationX(slide_, pitch_);
+    world.setRotationY(slide_, look_.yaw);
+    world.setRotationX(slide_, look_.pitch);
 
     world.setPosition(barrel_, root + basis.forward * 0.30f);
-    world.setRotationY(barrel_, yaw_);
-    world.setRotationX(barrel_, pitch_);
+    world.setRotationY(barrel_, look_.yaw);
+    world.setRotationX(barrel_, look_.pitch);
 
     world.setPosition(grip_, root - basis.forward * 0.02f - basis.up * 0.13f);
-    world.setRotationY(grip_, yaw_);
-    world.setRotationX(grip_, pitch_ + 0.35f);
+    world.setRotationY(grip_, look_.yaw);
+    world.setRotationX(grip_, look_.pitch + 0.35f);
 
     world.setPosition(sight_, root + basis.forward * 0.28f + basis.up * 0.07f);
-    world.setRotationY(sight_, yaw_);
-    world.setRotationX(sight_, pitch_);
+    world.setRotationY(sight_, look_.yaw);
+    world.setRotationX(sight_, look_.pitch);
 
     // Muzzle flash: the box is scaled up for a few frames after a shot.
     if (flashTimer_ > 0.0f) {
         flashTimer_ -= engine.frameMs() * 0.001f;
         world.setPosition(flash_, root + basis.forward * 0.50f + basis.up * 0.015f);
         world.setScale(flash_, apex::Vec3(0.16f));
-        world.setRotationY(flash_, yaw_ + flashTimer_ * 40.0f);
+        world.setRotationY(flash_, look_.yaw + flashTimer_ * 40.0f);
     } else {
         world.setScale(flash_, apex::Vec3(0.0f));
     }
@@ -191,8 +198,7 @@ void AimTrainer::restart(apex::Engine &engine) noexcept
     hits_ = 0;
     shots_ = 0;
     aim_.resetSession();
-    yaw_ = 0.0f;
-    pitch_ = 0.0f;
+    look_.reset();
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
         placeTarget(engine, i);
     }
@@ -207,6 +213,17 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
                   static_cast<unsigned>(aim_.streak), static_cast<double>(aim_.bestReaction),
                   static_cast<unsigned>(time_));
     engine.setStatus(status_);
+}
+
+void AimTrainer::onOverlay(apex::Engine &engine) noexcept
+{
+    // Input is read once per drawn frame and used by the fixed step.
+    const apex::Vec2 delta = engine.mouseDelta();
+    pendingLookX_ += delta.x;
+    pendingLookY_ += delta.y;
+    if (engine.mouseClicked(apex::MouseButton::Left)) {
+        clicked_ = true;
+    }
 }
 
 void AimTrainer::onStart(apex::Engine &engine) noexcept
@@ -252,16 +269,30 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         restart(engine);
     }
 
-    const apex::Vec2 delta = engine.mouseDelta();
-    yaw_ += delta.x * kSensitivity;
-    pitch_ -= delta.y * kSensitivity;
-    pitch_ = apex::clampf(pitch_, -1.35f, 1.35f);
+    // Escape gives the pointer back to the desktop, a click takes it again: the
+    // window can be moved or closed without a hidden cursor.
+    if (engine.isKeyDown(apex::Key::Escape)) {
+        engine.setMouseCaptured(false);
+        grabbed_ = false;
+    }
+    const bool clicked = clicked_;
+    clicked_ = false;
+    bool justGrabbed = false;
+    if (!grabbed_ && clicked) {
+        engine.setMouseCaptured(true);
+        grabbed_ = true;
+        justGrabbed = true;
+    }
 
-    const Basis basis = cameraBasis(yaw_, pitch_);
+    look_.move(pendingLookX_, pendingLookY_, kSensitivity);
+    pendingLookX_ = 0.0f;
+    pendingLookY_ = 0.0f;
+
+    const Basis basis = cameraBasis(look_.yaw, look_.pitch);
     engine.camera().lookFrom(kEye, kEye + basis.forward);
     updateWeapon(engine, basis);
 
-    if (engine.mouseClicked(apex::MouseButton::Left)) {
+    if (!justGrabbed && clicked) {
         ++shots_;
         apex::f32 bestDistance = 1.0e30f;
         apex::u32 bestIndex = kTargetCount;
