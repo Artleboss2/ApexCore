@@ -161,6 +161,17 @@ void Drive::onStart(apex::Engine &engine) noexcept
          apex::Vec3(1.1f, 0.10f, kRoadWidth), apex::Vec3(0.96f, 0.96f, 0.90f),
          apex::Texture::White);
 
+    // Crates beside the start line, on the inside of the track: the model baked
+    // from models/crate.stl, exported from Forgent3D. Nothing is drawn when no
+    // model was baked, so the game runs either way.
+    for (int i = 0; i < 3; ++i) {
+        const apex::f32 step = static_cast<apex::f32>(i);
+        part(apex::Mesh::Prop,
+             apex::Vec3(kRadiusX - 2.4f + step * 1.7f, 0.6f + step * 0.02f,
+                        kRoadWidth * 0.5f + 3.2f + step * 1.1f),
+             apex::Vec3(1.2f), apex::Vec3(0.66f, 0.45f, 0.26f), apex::Texture::Wood);
+    }
+
     // Car: a lofted shell, not a stack of boxes. The body and its glasshouse
     // are curved surfaces with smooth normals, so the highlight runs along the
     // flank the way it does on a real car.
