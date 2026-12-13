@@ -25,6 +25,33 @@ constexpr apex::f32 kMaxSpeed = 55.0f;
 constexpr apex::f32 kMaxReverse = 8.0f;
 constexpr apex::f32 kWheelbase = 2.7f;
 
+// One bicubic Bezier patch shaped as a smooth mound: sixteen control points on
+// a 4x4 grid, the middle ones raised, and the normals come from the analytic
+// tangents, so the highlight runs over the hill without a facet.
+void addMound(apex::Engine &engine, apex::Vec3 centre, apex::f32 width, apex::f32 depth,
+              apex::f32 height, apex::u32 salt) noexcept
+{
+    apex::renderer::BezierPatch patch;
+    const apex::f32 shape[4] = {0.0f, 0.78f, 0.78f, 0.0f};
+    for (apex::u32 a = 0; a < 4; ++a) {
+        for (apex::u32 b = 0; b < 4; ++b) {
+            const apex::f32 across = static_cast<apex::f32>(b) / 3.0f - 0.5f;
+            const apex::f32 along = static_cast<apex::f32>(a) / 3.0f - 0.5f;
+            const apex::f32 wobble = 0.85f + apex::hash01(a * 4u + b, salt) * 0.30f;
+            patch.control[a * 4u + b] =
+                apex::Vec3(centre.x + across * width,
+                           centre.y + height * shape[a] * shape[b] * wobble,
+                           centre.z + along * depth);
+        }
+    }
+    patch.uSegments = 12;
+    patch.vSegments = 12;
+    patch.texture = apex::Texture::Grass;
+    patch.color = apex::packColor(apex::Vec3(0.38f, 0.56f, 0.32f));
+    patch.uvScale = apex::Vec3(4.0f, 4.0f, 4.0f);
+    (void)engine.patches().add(patch);
+}
+
 class Drive final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
@@ -166,6 +193,11 @@ void Drive::onStart(apex::Engine &engine) noexcept
                        apex::Vec3(0.44f, 0.28f, 0.44f), apex::Vec3(0.80f, 0.82f, 0.85f),
                        apex::Texture::Metal);
     }
+
+    // Smooth forms: the dunes inside the oval are Bezier patches, tessellated
+    // once and then drawn from the cache while the camera moves.
+    addMound(engine, apex::Vec3(30.0f, 0.0f, 14.0f), 18.0f, 14.0f, 5.6f, 7u);
+    addMound(engine, apex::Vec3(9.0f, 0.0f, 21.0f), 24.0f, 18.0f, 3.8f, 13u);
 
     restart();
 }
