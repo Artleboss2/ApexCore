@@ -347,9 +347,13 @@ void Window::fillRect(i32 x, i32 y, i32 width, i32 height, u32 rgb) noexcept
     rect.top = y;
     rect.right = x + width;
     rect.bottom = y + height;
-    HBRUSH brush = CreateSolidBrush(RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
-    FillRect(static_cast<HDC>(memoryDc_), &rect, brush);
-    DeleteObject(brush);
+    // The stock DC_BRUSH takes its colour from SetDCBrushColor: no brush is
+    // created and no brush is deleted, which matters when the editor paints
+    // forty rectangles per frame.
+    HDC dc = static_cast<HDC>(memoryDc_);
+    const HBRUSH brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
+    FillRect(dc, &rect, brush);
 }
 
 namespace {
@@ -399,13 +403,19 @@ void Window::drawText(i32 x, i32 y, u32 rgb, const char *text, i32 pixelSize,
     }
     HDC dc = static_cast<HDC>(memoryDc_);
     HFONT font = fontFor(pixelSize, bold);
-    HGDIOBJ previous = font != nullptr ? SelectObject(dc, font) : nullptr;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
-    TextOutA(dc, x, y, text, static_cast<int>(std::strlen(text)));
-    if (previous != nullptr) {
-        SelectObject(dc, previous);
+    if (font != nullptr && font != font_) {
+        SelectObject(dc, font);
+        font_ = font;
     }
+    if (!textState_) {
+        SetBkMode(dc, TRANSPARENT);
+        textState_ = true;
+    }
+    if (textColor_ != rgb) {
+        SetTextColor(dc, RGB((rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
+        textColor_ = rgb;
+    }
+    TextOutA(dc, x, y, text, static_cast<int>(std::strlen(text)));
 }
 
 i32 Window::textWidth(const char *text, i32 pixelSize) const noexcept
