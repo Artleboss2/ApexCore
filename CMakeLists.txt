@@ -22,6 +22,15 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
 endif()
 
+# Windows programs carry the ApexCore icon and are window programs: double-click
+# opens the window with no console behind it. windres needs the folder of the
+# .ico on its search path.
+if(WIN32)
+  # The quotes matter: the path has spaces, and windres splits on them.
+  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I\"${CMAKE_CURRENT_SOURCE_DIR}/src/platform\"")
+  set(APEX_ICON_SOURCE src/platform/apex_icon.rc)
+endif()
+
 # ---------------------------------------------------------------------------
 # Engine library
 # ---------------------------------------------------------------------------
@@ -84,7 +93,11 @@ target_compile_options(apexcore PRIVATE
 add_executable(ApexCore
   src/main.cpp
   src/demo/DemoGame.cpp
+  ${APEX_ICON_SOURCE}
 )
+if(WIN32)
+  set_target_properties(ApexCore PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
 
 target_link_libraries(ApexCore PRIVATE apexcore)
 target_compile_options(ApexCore PRIVATE
@@ -95,7 +108,11 @@ target_compile_options(ApexCore PRIVATE
 add_executable(ApexEditor
   src/editor/Editor.cpp
   src/editor/SceneParser.cpp
+  ${APEX_ICON_SOURCE}
 )
+if(WIN32)
+  set_target_properties(ApexEditor PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
 # comdlg32: Ctrl+O opens any file of the project (scene or C++ source).
 if(WIN32)
   target_link_libraries(ApexEditor PRIVATE apexcore comdlg32)
@@ -124,7 +141,10 @@ set(APEX_GAMES
 )
 
 foreach(game ${APEX_GAMES})
-  add_executable(Apex${game} src/games/${game}.cpp)
+  add_executable(Apex${game} src/games/${game}.cpp ${APEX_ICON_SOURCE})
+  if(WIN32)
+    set_target_properties(Apex${game} PROPERTIES WIN32_EXECUTABLE TRUE)
+  endif()
   target_link_libraries(Apex${game} PRIVATE apexcore)
   target_compile_options(Apex${game} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
