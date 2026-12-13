@@ -56,7 +56,7 @@ Trois conséquences, qui sont devenues les règles du projet :
 | Exécutable | Type | Commandes |
 | --- | --- | --- |
 | `ApexPlatformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
-| `ApexAimTrainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer |
+| `ApexAimTrainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer, Échap libère le pointeur |
 | `ApexDrive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop, chrono au tour | W/S accélérer et freiner, A/D braquer, R pour repartir |
 
 Le personnage de la plateforme est un assemblage de sept boîtes texturées
