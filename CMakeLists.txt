@@ -1,9 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
-project(ApexCore LANGUAGES C CXX)
+project(ApexCore LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
-# ApexCore: minimal, deterministic, low-memory 3D engine core.
-# Third-party code is vendored in third_party/ so the build needs no network.
+# ApexCore: game engine and renderer written from scratch.
+#
+# No third-party dependency at all: no OpenGL, no GLFW, no GLM, no stb.
+# The renderer is a software rasterizer (tiled, 16-bit depth, 28.4 fixed point)
+# that writes straight into the window back buffer.
+#
+# Targets:
+#   apexcore      static library: engine + renderer + Win32 window
+#   ApexCore      demo scene
+#   ApexPlatformer / ApexAimTrainer / ApexDrive   the three games
 # ---------------------------------------------------------------------------
 
 set(CMAKE_CXX_STANDARD 20)
@@ -14,71 +22,169 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
 endif()
 
-# GLFW: library only. Examples, tests, docs and install rules would only add
-# build time and binary size.
-# GLFW 3.4 stops configuration when the Wayland tooling (wayland-scanner) is
-# missing. ApexCore needs a single backend, so X11 (or XWayland) is the default.
-# Pass -DGLFW_BUILD_WAYLAND=ON on a Wayland-only system.
-if(NOT DEFINED GLFW_BUILD_WAYLAND)
-  set(GLFW_BUILD_WAYLAND OFF CACHE BOOL "Build GLFW with Wayland support")
+# Windows programs carry the ApexCore icon and are window programs: double-click
+# opens the window with no console behind it. windres needs the folder of the
+# .ico on its search path.
+if(WIN32)
+  # The quotes matter: the path has spaces, and windres splits on them.
+  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I\"${CMAKE_CURRENT_SOURCE_DIR}/src/platform\"")
+  set(APEX_ICON_SOURCE src/platform/apex_icon.rc)
 endif()
 
-# GLFW 3.4 still declares cmake_minimum_required(VERSION 3.4) and CMake 4
-# refuses a policy floor below 3.5. Raise it for the vendored subproject only.
-set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+# ---------------------------------------------------------------------------
+# Engine library
+# ---------------------------------------------------------------------------
+# Window layer: Win32 on Windows, the offscreen buffer everywhere else. The
+# engine above it is the same code on every platform.
+if(WIN32)
+  set(APEX_PLATFORM_SOURCES src/platform/window_win32.cpp)
+else()
+  set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp)
+endif()
 
-set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
-set(GLFW_INSTALL        OFF CACHE BOOL "" FORCE)
-add_subdirectory(third_party/glfw EXCLUDE_FROM_ALL)
-
-add_executable(ApexCore
-  src/main.cpp
-  src/core/Window.cpp
-  src/core/FixedTimestep.cpp
-  src/core/FrameStats.cpp
-  src/core/World.cpp
-  src/memory/ArenaAllocator.cpp
-  src/math/Camera.cpp
-  src/renderer/Mesh.cpp
-  src/renderer/ShaderProgram.cpp
-  src/renderer/Renderer.cpp
-  src/renderer/TextureLoader.cpp
-  src/renderer/stb_image_impl.cpp
-  third_party/glad/src/gl.c
+add_library(apexcore STATIC
+  src/core/engine.cpp
+  src/core/fixed_timestep.cpp
+  src/core/frame_stats.cpp
+  src/core/math.cpp
+  src/core/arena.cpp
+  src/core/camera.cpp
+  src/core/world.cpp
+  src/renderer/mesh.cpp
+  src/renderer/patch.cpp
+  src/renderer/renderer.cpp
+  src/backend_cpu/cpu_raster.cpp
+  src/backend_gpu/gpu_backend.cpp
+  ${APEX_PLATFORM_SOURCES}
 )
 
-target_include_directories(ApexCore PRIVATE
-  src
-  third_party/glad/include
-  third_party/glfw/include
-  third_party/glm
-  third_party/cgltf
-  third_party/stb
+# include/apex/ApexCore.h is the entry point. It pulls the small engine headers
+# (math, world, camera, meshes) from src/, so both paths are public.
+target_include_directories(apexcore
+  PUBLIC
+    include
+    src
 )
 
-target_link_libraries(ApexCore PRIVATE glfw)
+# Windows back buffer blit: GDI only, no GPU library, no OpenGL.
+if(WIN32)
+  target_link_libraries(apexcore PUBLIC gdi32 user32)
+endif()
+
+# MinGW: link the C++ runtime into the executable. A release zip then needs no
+# libstdc++/libgcc/winpthread DLL next to the binaries.
+if(WIN32 AND MINGW)
+  target_link_options(apexcore INTERFACE -static -static-libgcc -static-libstdc++)
+endif()
 
 # Low-level engine flags:
-#   -O3                 throughput for the simulation and render code
+#   -O3                 throughput for the rasterizer and the simulation
 #   -fno-exceptions     no unwinding tables, no throw paths, smaller binary
-#   -fno-rtti           no type_info objects, no vtable-based dispatch
+#   -fno-rtti           no type_info objects
 #   -Wall -Wextra       all useful warnings
 #   -Werror             a warning is a build failure, so the tree stays clean
+target_compile_options(apexcore PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# ---------------------------------------------------------------------------
+# Executables
+# ---------------------------------------------------------------------------
+add_executable(ApexCore
+  src/main.cpp
+  src/demo/DemoGame.cpp
+  ${APEX_ICON_SOURCE}
+)
+if(WIN32)
+  set_target_properties(ApexCore PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
+target_link_libraries(ApexCore PRIVATE apexcore)
 target_compile_options(ApexCore PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
-# Shader sources are read from disk once at start-up, then released.
-target_compile_definitions(ApexCore PRIVATE
-  APEX_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+# Editor: scene text on the right, live 3D viewport on the left, F5 to reload.
+add_executable(ApexEditor
+  src/editor/Editor.cpp
+  src/editor/SceneParser.cpp
+  ${APEX_ICON_SOURCE}
+)
+if(WIN32)
+  set_target_properties(ApexEditor PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+# comdlg32: Ctrl+O opens any file of the project (scene or C++ source).
+if(WIN32)
+  target_link_libraries(ApexEditor PRIVATE apexcore comdlg32)
+else()
+  target_link_libraries(ApexEditor PRIVATE apexcore)
+endif()
+target_compile_options(ApexEditor PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
-# Vendored generated/third-party translation units: silence their warnings,
-# the warnings of our own code stay enabled.
-set_source_files_properties(
-  third_party/glad/src/gl.c
-  src/renderer/stb_image_impl.cpp
-  PROPERTIES COMPILE_OPTIONS "-w"
+# Headless check of the scene language: parses scene files, prints the entities.
+# It needs no window, so it proves the parser without typing anything.
+add_executable(ApexSceneCheck
+  src/editor/SceneCheck.cpp
+  src/editor/SceneParser.cpp
 )
+target_link_libraries(ApexSceneCheck PRIVATE apexcore)
+target_compile_options(ApexSceneCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+set(APEX_GAMES
+  Platformer   # 2D side-scrolling platformer, orthographic camera
+  AimTrainer   # first-person aim trainer with a pistol, captured cursor
+  Drive        # 3D driving simulator, kinematic bicycle physics
+)
+
+foreach(game ${APEX_GAMES})
+  add_executable(Apex${game} src/games/${game}.cpp ${APEX_ICON_SOURCE})
+  if(WIN32)
+    set_target_properties(Apex${game} PROPERTIES WIN32_EXECUTABLE TRUE)
+  endif()
+  target_link_libraries(Apex${game} PRIVATE apexcore)
+  target_compile_options(Apex${game} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+  )
+endforeach()
+
+# ---------------------------------------------------------------------------
+# Install and packages
+#
+# ApexCore ships as plain program folders plus one installer per platform:
+#   Windows   ZIP + the self-extracting installer built by packaging/windows
+#   macOS     DragNDrop (.dmg) + ZIP
+#   Linux     DEB + TGZ
+# The GitHub workflow runs the same cpack command on macOS and Linux.
+# ---------------------------------------------------------------------------
+install(TARGETS ApexCore ApexEditor ApexPlatformer ApexAimTrainer ApexDrive
+                ApexSceneCheck
+        RUNTIME DESTINATION bin
+        BUNDLE DESTINATION .)
+install(FILES README.md DESTINATION share/ApexCore)
+install(DIRECTORY scenes DESTINATION share/ApexCore)
+
+set(CPACK_PACKAGE_NAME "ApexCore")
+set(CPACK_PACKAGE_VENDOR "ApexCore")
+set(CPACK_PACKAGE_VERSION "1.0.0")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Game engine, renderer, three games and an editor, no third-party dependency")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "ApexCore")
+set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+set(CPACK_PACKAGE_FILE_NAME "apexcore-${CPACK_PACKAGE_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+
+if(WIN32)
+  set(CPACK_GENERATOR "ZIP")
+elseif(APPLE)
+  # The DMG is made with hdiutil in .github/workflows/installers.yml: it does not
+  # need an app bundle, which this project has none of yet.
+  set(CPACK_GENERATOR "ZIP")
+else()
+  set(CPACK_GENERATOR "DEB;TGZ")
+  set(CPACK_DEBIAN_PACKAGE_MAINTAINER "ApexCore")
+  set(CPACK_DEBIAN_PACKAGE_SECTION "games")
+  set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6, libstdc++6, libx11-6")
+endif()
+include(CPack)

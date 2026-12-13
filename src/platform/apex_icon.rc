@@ -1,0 +1,5 @@
+// The application icon, compiled into every ApexCore program so Explorer, the
+// taskbar and the shortcuts of the installer show the same mark.
+#include <windows.h>
+
+101 ICON "apex.ico"
