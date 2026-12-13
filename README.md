@@ -258,10 +258,21 @@ cmake --build build
 ```
 
 Les cinq exécutables sont aussi lancés par double-clic. Ils sont compilés en
-application console : Windows leur crée une fenêtre noire, et fermer cette
-fenêtre tue le jeu (symptôme « ça ouvre puis ça se ferme »). Le moteur cache
-donc la console quand elle n'appartient qu'à lui, et met la fenêtre du jeu au
-premier plan ; lancé depuis un terminal, l'affichage de log reste visible.
+application fenêtre (`WIN32_EXECUTABLE`, sous-système GUI) : Windows n'ouvre
+aucune console, ni avant ni après le jeu. Rien à garder ouvert, rien à fermer.
+Lancé depuis un terminal, l'affichage de log reste visible dans ce terminal :
+le sous-système ne coupe pas les sorties héritées.
+
+Seul `ApexSceneCheck` reste un outil console : il imprime les entités et sort.
+
+Chaque programme porte l'icône `src/platform/apex.ico` (triangles cyan et blanc
+sur fond bleu nuit), compilée par `src/platform/apex_icon.rc`. Explorer, la
+barre des tâches et les raccourcis de l'installateur montrent la même image.
+
+Dans l'éditeur, **F5** lance la compilation par `CreateProcess` avec
+`CREATE_NO_WINDOW` et la sortie redirigée vers `build.log` : la compilation ne
+fait pas clignoter de console, ce qui compte maintenant que l'éditeur est un
+programme fenêtre.
 
 La fenêtre se ferme avec la croix, ou avec `Engine::quit()`. Le titre affiche
 `ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <état du jeu>`.
@@ -487,6 +498,11 @@ target_link_libraries(MonJeu PRIVATE apexcore)
   `{\n  x`, `Ctrl+Début` place le curseur en tête du fichier.
 - Patchs vérifiés : `APEX_PROFILE=1` imprime `0 tesselles, 2 en cache` sur une
   image immobile, et la capture de la conduite montre les deux collines lisses.
+- Icône vérifiée : `ExtractAssociatedIcon` sur `ApexDrive.exe` rend bien le
+  triangle cyan, et les six exécutables sont en sous-système GUI sauf
+  `ApexSceneCheck` (outil console).
+- Compilation silencieuse vérifiée : F5 dans l'éditeur écrit
+  `ninja: no work to do.` dans `build.log` sans ouvrir de console.
 - Installateur vérifié de bout en bout : `--silent --dir=...` pose huit fichiers,
   la clé de registre et trois raccourcis ; l'éditeur installé capture une image ;
   `Uninstall.exe --uninstall --silent` retire le dossier, la clé et les
