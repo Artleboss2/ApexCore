@@ -245,6 +245,7 @@ cmake --build build
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
+./build/ApexGameCheck.exe   # 游戏规则，脚本输入，无窗口
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
@@ -255,7 +256,8 @@ cmake --build build
 有要关掉的东西。从终端启动时，日志输出仍然显示在那个终端里：子系统不会切断继承的
 输出。
 
-只有 `ApexSceneCheck` 仍然是控制台工具：它打印实体然后退出。
+只有 `ApexSceneCheck` 和 `ApexGameCheck` 仍然是控制台工具：一个打印场景的实体，
+另一个打印三个游戏的规则。
 
 每个程序都带有 `src/platform/apex.ico` 图标（深蓝底上的青色和白色三角形），由
 `src/platform/apex_icon.rc` 编译进去。资源管理器、任务栏和安装程序的快捷方式都显示
@@ -473,6 +475,9 @@ target_link_libraries(MyGame PRIVATE apexcore)
 - 安装程序端到端验证：`--silent --dir=...` 写入八个文件、注册表键和三个快捷方式；
   安装后的编辑器能截图；`Uninstall.exe --uninstall --silent` 删除文件夹、键和快捷方
   式。动画窗口在安装过程中被截取。
+- 游戏规则无窗口验证：`ApexGameCheck` 对 21 条规则打印 `ok`（跳跃缓冲、离地宽限、
+  按住空格、射击连击与反应、圈数统计）并以 0 退出。把跳跃缓冲清空会让三条规则失
+  败、退出码为 1，所以规则坏掉不会被忽略。
 - 场景解析器在 `scenes/courtyard.apex` 上验证：20 个实体，33 行，0 行格式错误，由
   `ApexSceneCheck` 无窗口打印，并由 `APEX_SCENE` 在编辑器里打开，不用敲一个键。
 - 双击从资源管理器验证：五个可执行文件保持打开（没有缺失的 DLL，`objdump` 只显示系
