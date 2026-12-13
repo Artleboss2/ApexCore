@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "apex/ApexCore.h"
+#include "games/game_logic.h"
 
 namespace {
 
@@ -19,11 +20,9 @@ constexpr apex::f32 kHalfWidth = 0.45f;
 constexpr apex::f32 kHalfHeight = 0.75f;
 constexpr apex::f32 kStartX = 0.0f;
 constexpr apex::u32 kCoinCount = 9;
-// Jump aids: a press counts for 0.12 s and the ground stays valid 0.10 s after
-// the edge, so a jump taken just before landing is not lost. Releasing Space
-// early rises less, because gravity is stronger while the key is up.
-constexpr apex::f32 kCoyoteSeconds = 0.10f;
-constexpr apex::f32 kJumpBufferSeconds = 0.12f;
+// Releasing Space early rises less, because gravity is stronger while the key
+// is up. The press buffer and the coyote time live in gamelogic::JumpAids, so
+// ApexGameCheck runs the same rule.
 constexpr apex::f32 kJumpCutGravity = 2.2f;
 
 struct Solid {
@@ -82,9 +81,7 @@ private:
     apex::u32 collected_ = 0;
     apex::f32 clock_ = 0.0f;
     apex::f32 bestTime_ = 0.0f;
-    apex::f32 coyoteTimer_ = 0.0f;
-    apex::f32 jumpBuffer_ = 0.0f;
-    bool spaceWasDown_ = false;
+    gamelogic::JumpAids jump_;
 
     apex::u32 body_ = apex::World::kInvalidEntity;
     apex::u32 head_ = apex::World::kInvalidEntity;
@@ -177,9 +174,7 @@ void Platformer::restart(apex::Engine &engine) noexcept
     jumps_ = 0;
     runTime_ = 0.0f;
     clock_ = 0.0f;
-    coyoteTimer_ = 0.0f;
-    jumpBuffer_ = 0.0f;
-    spaceWasDown_ = false;
+    jump_.reset();
     cameraX_ = x_;
 
     apex::World &world = engine.world();
@@ -278,24 +273,11 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     const apex::f32 delta = wanted - velocityX_;
     velocityX_ += apex::clampf(delta, -acceleration, acceleration);
 
-    // A press fills a short buffer and the ground stays valid a little after
-    // the edge: a jump asked just before landing still happens.
+    // The press is buffered and the ground stays valid a little after the edge.
     const bool spaceDown = engine.isKeyDown(apex::Key::Space);
-    if (spaceDown && !spaceWasDown_) {
-        jumpBuffer_ = kJumpBufferSeconds;
-    } else {
-        jumpBuffer_ = apex::clampf(jumpBuffer_ - dt, 0.0f, kJumpBufferSeconds);
-    }
-    spaceWasDown_ = spaceDown;
-
-    coyoteTimer_ = onGround_ ? kCoyoteSeconds
-                             : apex::clampf(coyoteTimer_ - dt, 0.0f, kCoyoteSeconds);
-
-    if (jumpBuffer_ > 0.0f && coyoteTimer_ > 0.0f) {
+    if (jump_.update(spaceDown, onGround_, dt)) {
         velocityY_ = kJumpSpeed;
         onGround_ = false;
-        coyoteTimer_ = 0.0f;
-        jumpBuffer_ = 0.0f;
         ++jumps_;
     }
 
