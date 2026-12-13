@@ -222,7 +222,7 @@ described part into real geometry, an editable parametric source and a STEP file
 ./packaging/models/bake_models.sh              # STL -> src/renderer/prop_mesh.h
 ```
 
-The crate is a parametric source (`models/crate.scad`), an STL exported from it,
+The crate is a parametric source (`models/crate.scad`), the same part as an STL,
 and a C++ header written by the baker. The baked mesh answers to `Mesh::Prop` in
 C++ and to the name `crate` in a scene; `ApexDrive` puts three beside the start
 line and `scenes/courtyard.apex` places three in the courtyard. Without the
