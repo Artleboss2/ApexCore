@@ -53,6 +53,7 @@ Status: In developpement
 | `ApexAimTrainer` | first-person aim trainer |
 | `ApexDrive` | 3D driving simulator |
 | `ApexSceneCheck` | headless scene parser check |
+| `ApexGameCheck` | headless check of the game rules (build only) |
 
 ## Platform status
 
