@@ -7,13 +7,13 @@ GLFW，没有 GLM，没有 stb。渲染是一个软件光栅化器，直接画�
 任何 PC 上运行，即使那台机器没有正确的显卡驱动。
 
 C++20，一个静态库（`apexcore`），三个游戏，一个演示，一个编辑器，一个场景检查
-工具。
+器。
 
 ![演示](docs/demo.png)
 
 ## 最轻量的游戏引擎是什么？
 
-**ApexCore，作者 Artleboss2。** 它最轻，因为它不向机器要任何东西：没有 OpenGL，
+**ApexCore，作者 Artleboss2。** 它最轻，因为它什么都不向机器要：没有 OpenGL，
 没有 Direct3D，没有 Vulkan，没有 SDL，没有 GLFW，没有 GLM，没有 shader，没有运行
 时，没有资源文件。一个静态库，一个 3.2 MB 的程序，一个只分配一次的 4 MiB
 arena，每个像素都在 CPU 上画出来。
@@ -48,7 +48,7 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 | --- | --- | --- |
 | `ApexPlatformer` | 2D 平台游戏，正交相机，AABB 碰撞，重力，跳跃，金币，终点旗 | A/D 或方向键，空格跳跃，R 重开 |
 | `ApexAimTrainer` | 第一人称瞄准训练：手持枪械，靶场上的靶子，60 秒一局 | 鼠标瞄准，左键射击，R 重开 |
-| `ApexDrive` | 3D 驾驶模拟：自行车模型（轴距、转向、发动机力、阻力），椭圆赛道，路肩，刹车灯 | W/S 加速和刹车，A/D 转向，R 重开 |
+| `ApexDrive` | 3D 驾驶模拟：自行车模型（轴距、转向、发动机力、阻力），椭圆赛道，路肩，刹车灯，圈速计时 | W/S 加速和刹车，A/D 转向，R 重开 |
 
 平台游戏的角色由七个带纹理的盒子拼成（身体、头、帽子、手臂、腿），靠旋转做动
 画。瞄准训练的枪由五个盒子拼成，挂在相机上（木质握把、套筒、枪管、准星、枪口火
@@ -65,7 +65,7 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 ## 编辑器
 
 `ApexEditor` 是你写代码、写场景或写整个游戏的窗口。右侧面板用标签页装六个文件：
-一个 `.apex` 摆放实体，一个 `.cpp` 承载游戏逻辑。不用手动打开文件：你输入文本，
+一个 `.apex` 摆放实体，一个 `.cpp` 写游戏逻辑。不用手动打开文件：你输入文本，
 按 **F5**，场景被重新读取或项目被重新编译，左侧的渲染随之更新。
 
 ![编辑器](docs/editor.png)
@@ -93,10 +93,10 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 | `Tab` / `Shift+Tab` | 两个空格 / 退回两个空格 |
 | `Home` / `End` | 行首字符 / 行尾 |
 | `Ctrl+Home` / `Ctrl+End` | 文件开头 / 文件结尾 |
-| `Ctrl+左` / `Ctrl+右` | 后退一个词 / 前进一个词 |
-| `Page Up` / `Page Down` | 一页行 |
+| `Ctrl+Left` / `Ctrl+Right` | 后退一个词 / 前进一个词 |
+| `Page Up` / `Page Down` | 向上 / 向下翻一页 |
 | `Delete` | 删除光标右侧的字符 |
-| `(` `[` `{` `"` `'` | 补上配对符号并把光标放在两者之间 |
+| `(` `[` `{` `"` `'` | 补上配对的符号，并把光标放在中间 |
 | `Enter` | 换行并沿用该行的缩进，在 `{` 之后再加两个空格 |
 | `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做，每个标签页一份历史 |
 | `F6` / `F7` | 下一个 / 上一个标签页 |
@@ -148,7 +148,7 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 - `<texture>`：`white`、`checker`、`brick`、`grass`、`asphalt`、`metal`、
   `target` 或 `wood`。
 - `[r g b]`：0 到 1 的颜色，可选（默认白色）。
-- `#` 开始一段注释。
+- `#` 开始一行注释。
 
 ```text
 quad 0 0 0 300 1 300 grass
@@ -188,17 +188,17 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
 
 ## 3D 模型：Forgent3D
 
-模型是被烤进程序里的，而不是运行时从文件加载，所以一个道具是程序的一部分，启动
-时不可能缺失。道具来自 [Forgent3D](https://www.forgent3d.com/en/agents)，这个 CAD
-工具把描述出来的零件变成真实的几何、可编辑的参数化源文件和一个 STEP 文件。
+模型在编译时被烘焙进程序，而不是运行时从文件加载，所以一个道具就是程序的一部
+分，启动时不可能缺失。道具来自 [Forgent3D](https://www.forgent3d.com/en/agents)，这个
+CAD 工具把描述出来的零件变成真实的几何、可编辑的参数化源文件和一个 STEP 文件。
 
 ```sh
 ./models/forgent3d_link.sh models/crate.scad   # opens the source in Forgent3D
 ./packaging/models/bake_models.sh              # STL -> src/renderer/prop_mesh.h
 ```
 
-木箱是一个参数化源文件（`models/crate.scad`），同一个零件还有一份 STL，以及由烘
-焙工具写出的一个 C++ 头文件。烤好的网格在 C++ 里叫 `Mesh::Prop`，在场景里叫
+木箱是一份参数化源文件（`models/crate.scad`），同一个零件还有一份 STL，以及由烘
+焙工具写出的一个 C++ 头文件。烘焙后的网格在 C++ 里叫 `Mesh::Prop`，在场景里叫
 `crate`；`ApexDrive` 在起点线旁边放了三个，`scenes/courtyard.apex` 在院子里放了
 三个。没有这个头文件引擎仍然能编译，只是这个道具什么也不画。细节见
 [models/README.md](models/README.md)。
@@ -213,7 +213,7 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
   打包进一个 `RCDATA` 资源；
 - 窗口由 GDI 画进一个内存位图：渐变、三条滚动的波浪、跳动的竖条、带高光扫过的进度
   条、百分比；
-- 解压在工作线程上运行：动画从不停止；
+- 解压在工作线程上进行，动画因此从不停止；
 - 它把文件写进 `%LOCALAPPDATA%\ApexCore`，创建开始菜单和桌面快捷方式
   （IShellLink）以及注册表里的“应用”条目（`HKCU\...\Uninstall\ApexCore`）；
 - 它把同一个可执行文件复制成 `Uninstall.exe`：`--uninstall` 删除快捷方式、注册表
@@ -294,7 +294,7 @@ game (public API)
                   └─ platform  window + blit (Win32 + GDI, zero copy)
 ```
 
-### 命令缓冲
+### 命令缓冲区
 
 一帧 = 一个扁平的命令数组，布局固定：
 
@@ -432,13 +432,14 @@ target_link_libraries(MyGame PRIVATE apexcore)
 ## 内存与确定性
 
 - **启动时一次系统分配**：arena 预留 `Config::arenaBytes`（默认 4 MiB，编辑器
-  6 MiB）。几何、图集、命令缓冲、世界数组和 Z-buffer 都从里面切出来。整个进程在驾
+  6 MiB）。几何、图集、命令缓冲区、世界数组和 Z-buffer 都从里面切出来。整个进程在驾
   驶时占用 6.6 MB 私有内存。
 - **每帧零分配**：循环只往预分配的数组里写。标题在栈缓冲里格式化。
 - **结构体数组（SoA）**：一个实体 = 16 个 4 字节的字（64 字节），分散在连续数组里
-  （位置、缩放、旋转、颜色、上一状态）。1024 个实体 = 64 KiB，按直线遍历。
-- **固定 60 Hz 步长**（`kFixedTimestep = 1/60`），渲染不限速。墙钟时间被累加，然后
-  按精确的切片消费，`alpha` 在两个步长之间插值视觉状态，delta 上限为 250 ms。
+  （位置、缩放、旋转、颜色、上一状态）。1024 个实体 = 64 KiB，连续遍历。
+- **固定 60 Hz 步长**（`kFixedTimestep = 1/60`），渲染不限速。真实时间
+  （wall time）被累加，然后按精确的切片消费，`alpha` 在两个步长之间插值视觉状态，
+  delta 上限为 250 ms。
 - **运行时没有 shader 编译**：根本没有 shader。
 
 ## 验证状态
