@@ -20,20 +20,6 @@ constexpr const wchar_t *kWindowTitle = L"ApexCore";
 
 LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
-// A game launched from Explorer gets a console window of its own, and closing
-// that black window kills the game. Hide it when it belongs to this process
-// only; when the game runs from a terminal, the terminal stays visible.
-void hideOwnConsole() noexcept
-{
-    DWORD processes[4] = {};
-    const DWORD count = GetConsoleProcessList(processes, 4);
-    if (count == 1) {
-        if (HWND console = GetConsoleWindow()) {
-            ShowWindow(console, SW_HIDE);
-        }
-    }
-}
-
 // Last-resort report: no console may be visible, so a failed start shows a
 // message box instead of disappearing without a word.
 void reportStartupFailure() noexcept
@@ -55,8 +41,6 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
         return true;
     }
 
-    hideOwnConsole();
-
     const HINSTANCE instance = GetModuleHandleW(nullptr);
 
     WNDCLASSEXW windowClass{};
@@ -66,6 +50,9 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
     windowClass.hInstance = instance;
     windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
     windowClass.hbrBackground = nullptr;
+    // Icon embedded by apex_icon.rc: the same mark in Explorer and the taskbar.
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    windowClass.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(101));
     windowClass.lpszClassName = kClassName;
     if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         return false;
