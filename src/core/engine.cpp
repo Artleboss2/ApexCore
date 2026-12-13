@@ -1,5 +1,6 @@
 #include "apex/ApexCore.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -279,6 +280,7 @@ bool Engine::run(Game &game) noexcept
         }
 
         // ---- Frame: build the command buffer, then execute it.
+        const auto profileStart = std::chrono::steady_clock::now();
         engine.renderer.begin(engine.clearColor);
         const f32 alpha = engine.timestep.alpha();
         const Mat4 viewProjection = engine.camera.viewProjection();
@@ -304,12 +306,31 @@ bool Engine::run(Game &game) noexcept
                                  viewProjection, Vec2(repeat, repeat));
         }
         engine.renderer.end();
+        const auto profileRasterStart = std::chrono::steady_clock::now();
 
         engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
                               engine.target, engine.geometry, engine.atlas, engine.clearColor,
                               engine.camera.position());
+        const auto profileRasterEnd = std::chrono::steady_clock::now();
         game.onOverlay(*this);
         engine.window.present();
+        if (std::getenv("APEX_PROFILE") != nullptr) {
+            static double buildMs = 0.0;
+            static double rasterMs = 0.0;
+            static double restMs = 0.0;
+            static u32 frames = 0;
+            const auto profileEnd = std::chrono::steady_clock::now();
+            using ms = std::chrono::duration<double, std::milli>;
+            rasterMs += ms(profileRasterEnd - profileRasterStart).count();
+            buildMs += ms(profileRasterStart - profileStart).count();
+            restMs += ms(profileEnd - profileRasterEnd).count();
+            if (++frames == 120u) {
+                std::fprintf(stderr, "[profile] build %.2f ms | raster %.2f ms | overlay+blit %.2f ms\n",
+                             buildMs / 120.0, rasterMs / 120.0, restMs / 120.0);
+                buildMs = rasterMs = restMs = 0.0;
+                frames = 0;
+            }
+        }
 
         if (engine.shotPath != nullptr && ++engine.shotCounter >= engine.shotFrames) {
             saveBmp(engine.shotPath, engine.target, engine.config.renderWidth,
@@ -401,6 +422,13 @@ void Engine::setClearColor(Vec3 rgb) noexcept
 {
     if (impl_ != nullptr) {
         impl_->clearColor = rgb;
+    }
+}
+
+void Engine::setViewport(i32 x, i32 y, i32 width, i32 height) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->raster.setScissor(x, y, width, height);
     }
 }
 
