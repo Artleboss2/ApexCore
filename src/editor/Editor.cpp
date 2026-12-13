@@ -5,28 +5,27 @@
 // rebuilds the world, so you edit and see the result in the same window, the
 // way a Godot scene tab works.
 //
-// Scene language, one entity per line:
-//   <mesh> <x> <y> <z> <sizeX> <sizeY> <sizeZ> <texture> [r g b]
-//   mesh    : box | sphere | cylinder | quad
-//   texture : white | checker | brick | grass | asphalt | metal | target | wood
-//   colour  : three 0..1 values, optional (white by default)
+// The scene grammar and the parser live in SceneParser.cpp, shared with the
+// headless checker (ApexSceneCheck), so the language is tested without typing.
 //
 // The interface is drawn with the platform overlay (GDI text on the window
 // buffer): the runtime games do not use it, the editor does.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "apex/ApexCore.h"
+#include "editor/SceneParser.h"
 
 namespace {
 
 constexpr apex::u32 kBufferBytes = 4096;
+constexpr apex::u32 kMaxSceneLines = 256;
 constexpr apex::i32 kLineHeight = 19;
 constexpr apex::i32 kTextSize = 14;
-constexpr apex::u32 kMaxTokens = 12;
 
 // Layout, in back-buffer pixels.
 constexpr apex::i32 kTopBarHeight = 30;
@@ -35,6 +34,8 @@ constexpr apex::i32 kLeftWidth = 230;
 constexpr apex::i32 kCodeX = 900;
 constexpr apex::i32 kCodeWidth = 380;
 constexpr apex::i32 kCodeTop = 64;
+constexpr apex::i32 kGutterWidth = 34;
+constexpr apex::i32 kCodeTextX = kCodeX + kGutterWidth + 8;
 
 // Colours, 0x00RRGGBB.
 constexpr apex::u32 kBarColor = 0x1b1b24;
@@ -69,47 +70,49 @@ apex::Vec3 toColor(apex::u32 rgb) noexcept
                       static_cast<apex::f32>(rgb & 0xFFu) / 255.0f);
 }
 
-const char *meshName(apex::Mesh mesh) noexcept
-{
-    switch (mesh) {
-    case apex::Mesh::Box:
-        return "box";
-    case apex::Mesh::Sphere:
-        return "sphere";
-    case apex::Mesh::Cylinder:
-        return "cylinder";
-    case apex::Mesh::Quad:
-        return "quad";
-    default:
-        return "?";
-    }
-}
-
 class Editor final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept override;
     void onOverlay(apex::Engine &engine) noexcept override;
 
+    // Scene file to open at start-up (command line or APEX_SCENE).
+    void setScenePath(const char *path) noexcept { scenePath_ = path; }
+
 private:
     void insert(char c) noexcept;
     void loadScene(apex::Engine &engine) noexcept;
+    bool loadFile(const char *path) noexcept;
     void handleInput(apex::Engine &engine) noexcept;
 
+    // Text navigation.
+    [[nodiscard]] apex::u32 lineCount() const noexcept;
+    [[nodiscard]] apex::u32 lineStart(apex::u32 line) const noexcept;
     void caretLineColumn(apex::u32 &line, apex::u32 &column) const noexcept;
+    void gotoLineColumn(apex::u32 line, apex::u32 column) noexcept;
+    void moveCaretLines(apex::i32 delta) noexcept;
+    void placeCaretAt(apex::i32 x, apex::i32 y) noexcept;
+
     void drawPanels(apex::Engine &engine) noexcept;
     void drawCode(apex::Engine &engine) noexcept;
     void drawCharRun(apex::Engine &engine, const char *text, apex::u32 length, apex::i32 x,
                      apex::i32 y, apex::u32 color) noexcept;
 
     char buffer_[kBufferBytes]{};
+    const char *scenePath_ = nullptr;
     apex::u32 length_ = 0;
     apex::u32 caret_ = 0;
     apex::u32 entityCount_ = 0;
+    apex::u32 scroll_ = 0; // first visible code line, 0-based
+    apex::u32 malformed_ = 0;
     // Advance of one character: the font is monospace, so a run of N characters
     // is N times this. Measuring each run would cost one GDI call per run.
     apex::i32 advance_ = 8;
     bool reloadLatch_ = false;
+    bool leftLatch_ = false;
+    bool rightLatch_ = false;
+    bool upLatch_ = false;
+    bool downLatch_ = false;
     bool dirty_ = false;
     char status_[96]{};
 };
@@ -130,7 +133,30 @@ void Editor::onStart(apex::Engine &engine) noexcept
     const apex::i32 tenChars = engine.textWidth("MMMMMMMMMM", kTextSize);
     advance_ = tenChars > 10 ? tenChars / 10 : 8;
 
+    // A path on the command line or in APEX_SCENE opens that scene, so a
+    // capture script (or a person) can show another level without typing.
+    if (scenePath_ != nullptr && scenePath_[0] != '\0') {
+        (void)loadFile(scenePath_);
+    }
+
     loadScene(engine);
+}
+
+bool Editor::loadFile(const char *path) noexcept
+{
+    std::FILE *file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        std::snprintf(status_, sizeof(status_), "fichier introuvable : %s", path);
+        return false;
+    }
+    const size_t read = std::fread(buffer_, 1, kBufferBytes - 1u, file);
+    std::fclose(file);
+    length_ = static_cast<apex::u32>(read);
+    buffer_[length_] = '\0';
+    caret_ = 0;
+    scroll_ = 0;
+    dirty_ = false;
+    return true;
 }
 
 void Editor::insert(char c) noexcept
@@ -147,7 +173,90 @@ void Editor::insert(char c) noexcept
     buffer_[caret_] = c;
     ++caret_;
     ++length_;
+    buffer_[length_] = '\0';
     dirty_ = true;
+}
+
+apex::u32 Editor::lineCount() const noexcept
+{
+    apex::u32 lines = 1;
+    for (apex::u32 i = 0; i < length_; ++i) {
+        if (buffer_[i] == '\n') {
+            ++lines;
+        }
+    }
+    return lines;
+}
+
+apex::u32 Editor::lineStart(apex::u32 line) const noexcept
+{
+    if (line <= 1) {
+        return 0;
+    }
+    apex::u32 current = 1;
+    for (apex::u32 i = 0; i < length_; ++i) {
+        if (buffer_[i] == '\n' && ++current == line) {
+            return i + 1u;
+        }
+    }
+    return length_;
+}
+
+void Editor::caretLineColumn(apex::u32 &line, apex::u32 &column) const noexcept
+{
+    line = 1;
+    column = 1;
+    for (apex::u32 i = 0; i < caret_ && i < length_; ++i) {
+        if (buffer_[i] == '\n') {
+            ++line;
+            column = 1;
+        } else {
+            ++column;
+        }
+    }
+}
+
+void Editor::gotoLineColumn(apex::u32 line, apex::u32 column) noexcept
+{
+    const apex::u32 total = lineCount();
+    if (line > total) {
+        line = total;
+    }
+    const apex::u32 start = lineStart(line);
+    apex::u32 end = start;
+    while (end < length_ && buffer_[end] != '\n') {
+        ++end;
+    }
+    // Column 1 means "before the first character"; clamp to the line end.
+    const apex::u32 length = end - start;
+    if (column < 1) {
+        column = 1;
+    }
+    if (column - 1u > length) {
+        column = length + 1u;
+    }
+    caret_ = start + column - 1u;
+}
+
+void Editor::moveCaretLines(apex::i32 delta) noexcept
+{
+    apex::u32 line = 0;
+    apex::u32 column = 0;
+    caretLineColumn(line, column);
+    const apex::u32 target =
+        delta < 0 ? (line > 1 ? line - 1u : 1u) : line + 1u;
+    gotoLineColumn(target, column);
+}
+
+void Editor::placeCaretAt(apex::i32 x, apex::i32 y) noexcept
+{
+    if (x < kCodeTextX || x >= kCodeX + kCodeWidth || y < kCodeTop) {
+        return;
+    }
+    const apex::i32 row = (y - kCodeTop) / kLineHeight;
+    const apex::i32 column = (x - kCodeTextX) / (advance_ > 0 ? advance_ : 8);
+    const apex::u32 line = scroll_ + (row > 0 ? static_cast<apex::u32>(row) : 0u) + 1u;
+    gotoLineColumn(line, column > 0 ? static_cast<apex::u32>(column) + 1u : 1u);
 }
 
 void Editor::handleInput(apex::Engine &engine) noexcept
@@ -174,11 +283,33 @@ void Editor::handleInput(apex::Engine &engine) noexcept
         c = engine.nextChar();
     }
 
-    if (engine.isKeyDown(apex::Key::Left) && caret_ > 0) {
+    // Edges, not states: one line per press, not one per fixed step.
+    const bool left = engine.isKeyDown(apex::Key::Left);
+    const bool right = engine.isKeyDown(apex::Key::Right);
+    const bool up = engine.isKeyDown(apex::Key::Up);
+    const bool down = engine.isKeyDown(apex::Key::Down);
+
+    if (left && !leftLatch_ && caret_ > 0) {
         --caret_;
     }
-    if (engine.isKeyDown(apex::Key::Right) && caret_ < length_) {
+    if (right && !rightLatch_ && caret_ < length_) {
         ++caret_;
+    }
+    if (up && !upLatch_) {
+        moveCaretLines(-1);
+    }
+    if (down && !downLatch_) {
+        moveCaretLines(1);
+    }
+    leftLatch_ = left;
+    rightLatch_ = right;
+    upLatch_ = up;
+    downLatch_ = down;
+
+    // Click in the code panel: the caret goes to that line and column.
+    if (engine.mouseClicked(apex::MouseButton::Left)) {
+        const apex::Vec2 click = engine.mouseClickPosition();
+        placeCaretAt(static_cast<apex::i32>(click.x), static_cast<apex::i32>(click.y));
     }
 
     const bool reload = engine.isKeyDown(apex::Key::F5);
@@ -188,133 +319,18 @@ void Editor::handleInput(apex::Engine &engine) noexcept
     reloadLatch_ = reload;
 }
 
-void Editor::caretLineColumn(apex::u32 &line, apex::u32 &column) const noexcept
-{
-    line = 1;
-    column = 1;
-    for (apex::u32 i = 0; i < caret_ && i < length_; ++i) {
-        if (buffer_[i] == '\n') {
-            ++line;
-            column = 1;
-        } else {
-            ++column;
-        }
-    }
-}
-
 void Editor::loadScene(apex::Engine &engine) noexcept
 {
-    apex::World &world = engine.world();
-    world.clear();
-    entityCount_ = 0;
-
-    char line[256];
-    apex::u32 lineLength = 0;
-    apex::u32 cursor = 0;
-
-    while (cursor <= length_) {
-        const char c = cursor < length_ ? buffer_[cursor] : '\n';
-        if (c == '\n') {
-            line[lineLength] = '\0';
-
-            // Strip the comment, then split on spaces.
-            for (apex::u32 i = 0; i < lineLength; ++i) {
-                if (line[i] == '#') {
-                    line[i] = '\0';
-                    lineLength = i;
-                    break;
-                }
-            }
-
-            char *tokens[kMaxTokens]{};
-            apex::u32 tokenCount = 0;
-            apex::u32 i = 0;
-            while (i < lineLength && tokenCount < kMaxTokens) {
-                while (i < lineLength && line[i] == ' ') {
-                    ++i;
-                }
-                if (i >= lineLength) {
-                    break;
-                }
-                tokens[tokenCount++] = &line[i];
-                while (i < lineLength && line[i] != ' ') {
-                    ++i;
-                }
-                if (i < lineLength) {
-                    line[i] = '\0';
-                    ++i;
-                }
-            }
-
-            if (tokenCount >= 8) {
-                apex::Mesh mesh = apex::Mesh::Box;
-                bool knownMesh = true;
-                if (std::strcmp(tokens[0], "box") == 0) {
-                    mesh = apex::Mesh::Box;
-                } else if (std::strcmp(tokens[0], "sphere") == 0) {
-                    mesh = apex::Mesh::Sphere;
-                } else if (std::strcmp(tokens[0], "cylinder") == 0) {
-                    mesh = apex::Mesh::Cylinder;
-                } else if (std::strcmp(tokens[0], "quad") == 0) {
-                    mesh = apex::Mesh::Quad;
-                } else {
-                    knownMesh = false;
-                }
-
-                if (knownMesh) {
-                    const apex::Vec3 position(std::strtof(tokens[1], nullptr),
-                                              std::strtof(tokens[2], nullptr),
-                                              std::strtof(tokens[3], nullptr));
-                    const apex::Vec3 size(std::strtof(tokens[4], nullptr),
-                                          std::strtof(tokens[5], nullptr),
-                                          std::strtof(tokens[6], nullptr));
-
-                    apex::Texture texture = apex::Texture::White;
-                    if (std::strcmp(tokens[7], "checker") == 0) {
-                        texture = apex::Texture::Checker;
-                    } else if (std::strcmp(tokens[7], "brick") == 0) {
-                        texture = apex::Texture::Brick;
-                    } else if (std::strcmp(tokens[7], "grass") == 0) {
-                        texture = apex::Texture::Grass;
-                    } else if (std::strcmp(tokens[7], "asphalt") == 0) {
-                        texture = apex::Texture::Asphalt;
-                    } else if (std::strcmp(tokens[7], "metal") == 0) {
-                        texture = apex::Texture::Metal;
-                    } else if (std::strcmp(tokens[7], "target") == 0) {
-                        texture = apex::Texture::Target;
-                    } else if (std::strcmp(tokens[7], "wood") == 0) {
-                        texture = apex::Texture::Wood;
-                    }
-
-                    apex::Vec3 color(1.0f, 1.0f, 1.0f);
-                    if (tokenCount >= 11) {
-                        color = apex::Vec3(std::strtof(tokens[8], nullptr),
-                                           std::strtof(tokens[9], nullptr),
-                                           std::strtof(tokens[10], nullptr));
-                    }
-
-                    const apex::u32 entity = world.spawn(mesh, position, size);
-                    if (entity != apex::World::kInvalidEntity) {
-                        world.setTexture(entity, texture);
-                        world.setColor(entity, color);
-                        ++entityCount_;
-                    }
-                }
-            }
-
-            lineLength = 0;
-        } else if (lineLength + 1u < sizeof(line)) {
-            line[lineLength++] = c;
-        }
-        ++cursor;
-    }
+    const apex::editor::SceneStats stats =
+        apex::editor::parseScene(buffer_, length_, engine.world());
+    entityCount_ = stats.entities;
+    malformed_ = stats.malformed;
 
     // The world interpolates between two steps: copy the new state so nothing
     // starts at the origin for one frame.
-    world.beginStep();
+    engine.world().beginStep();
 
-    std::snprintf(status_, sizeof(status_),
-                  "%u entites  |  %s  |  F5 relance la scene",
+    std::snprintf(status_, sizeof(status_), "%u entites  |  %s  |  F5 relance la scene",
                   static_cast<unsigned>(entityCount_), dirty_ ? "scene modifiee" : "scene.apex");
     engine.setStatus(status_);
     dirty_ = false;
@@ -349,107 +365,100 @@ void Editor::drawCode(apex::Engine &engine) noexcept
     engine.drawText(kCodeX + 300, panelTop + 9, toColor(kAccent), "F5", 13, true);
 
     // Gutter.
-    constexpr apex::i32 gutterWidth = 34;
-    engine.fillRect(kCodeX, panelTop + 34, gutterWidth, panelBottom - panelTop - 34,
+    engine.fillRect(kCodeX, panelTop + 34, kGutterWidth, panelBottom - panelTop - 34,
                     toColor(kGutterColor));
 
-    apex::i32 y = kCodeTop;
-    apex::u32 lineIndex = 0;
-    apex::u32 index = 0;
-    apex::i32 codeX = kCodeX + gutterWidth + 8;
-    apex::i32 verticalOffset = 0;
-
-    // Caret line, for the highlight and the caret itself.
     apex::u32 caretLine = 0;
     apex::u32 caretColumn = 0;
     caretLineColumn(caretLine, caretColumn);
 
-    // Keep the caret visible: shift the text when it goes below the panel.
-    const apex::i32 visibleLines = (panelBottom - kCodeTop) / static_cast<apex::i32>(kLineHeight);
-    if (static_cast<apex::i32>(caretLine) > visibleLines) {
-        verticalOffset = -static_cast<apex::i32>(caretLine - visibleLines) *
-                         static_cast<apex::i32>(kLineHeight);
+    const apex::i32 visibleLines = (panelBottom - kCodeTop) / kLineHeight;
+
+    // Keep the caret visible by scrolling whole lines.
+    if (caretLine <= scroll_ + 1u) {
+        scroll_ = caretLine > 1u ? caretLine - 1u : 0u;
+    } else if (static_cast<apex::i32>(caretLine) > static_cast<apex::i32>(scroll_) + visibleLines) {
+        scroll_ = caretLine - static_cast<apex::u32>(visibleLines);
     }
 
+    // Line start offsets, so hit testing and drawing agree.
+    apex::u32 starts[kMaxSceneLines]{};
+    apex::u32 totalLines = 1;
+    starts[0] = 0;
+    for (apex::u32 i = 0; i < length_ && totalLines < kMaxSceneLines; ++i) {
+        if (buffer_[i] == '\n') {
+            starts[totalLines++] = i + 1u;
+        }
+    }
+
+    if (scroll_ > totalLines - 1u) {
+        scroll_ = totalLines - 1u;
+    }
+
+    const apex::u32 firstLine = scroll_;
+    const apex::u32 lastLine = static_cast<apex::u32>(
+        std::min<int>(static_cast<int>(totalLines),
+                      static_cast<int>(scroll_) + visibleLines + 1));
+
     char lineNumber[8];
+    for (apex::u32 lineIndex = firstLine; lineIndex < lastLine; ++lineIndex) {
+        const apex::u32 start = starts[lineIndex];
+        const apex::u32 end = lineIndex + 1u < totalLines ? starts[lineIndex + 1u] - 1u : length_;
+        const apex::u32 lineLength = end > start ? end - start : 0u;
+        const apex::i32 lineY = kCodeTop + (static_cast<apex::i32>(lineIndex) -
+                                            static_cast<apex::i32>(firstLine)) *
+                                               kLineHeight;
 
-    while (index <= length_) {
-        const apex::u32 start = index;
-        while (index < length_ && buffer_[index] != '\n') {
-            ++index;
+        if (lineIndex + 1u == caretLine) {
+            engine.fillRect(kCodeX, lineY - 3, kCodeWidth, kLineHeight, toColor(kLineColor));
         }
-        const apex::u32 lineEnd = index;
-        const apex::u32 lineLength = lineEnd - start;
 
-        const apex::i32 lineY = y + verticalOffset;
-        const bool lineVisible = lineY >= kCodeTop - kLineHeight && lineY < panelBottom;
-        if (lineVisible) {
-            if (lineIndex + 1u == caretLine) {
-                engine.fillRect(kCodeX, lineY - 3, kCodeWidth, kLineHeight,
-                                toColor(kLineColor));
+        std::snprintf(lineNumber, sizeof(lineNumber), "%u",
+                      static_cast<unsigned>(lineIndex + 1u));
+        engine.drawText(kCodeX + 12, lineY, toColor(kDimColor), lineNumber, 12, false);
+
+        // Colour runs: comments, numbers, keywords, then the rest.
+        apex::i32 codeX = kCodeTextX;
+        apex::u32 runStart = start;
+        apex::u32 kind = 0; // 0 default, 1 comment, 2 number, 3 keyword
+        auto classify = [&](apex::u32 at) -> apex::u32 {
+            const char ch = buffer_[at];
+            if (ch == '#') {
+                return 1;
             }
-
-            std::snprintf(lineNumber, sizeof(lineNumber), "%u",
-                          static_cast<unsigned>(lineIndex + 1u));
-            engine.drawText(kCodeX + 12, lineY, toColor(kDimColor), lineNumber, 12, false);
-
-            // Colour runs: comments, numbers, keywords, then the rest.
-            apex::u32 runStart = start;
-            apex::u32 kind = 0; // 0 default, 1 comment, 2 number, 3 keyword
-            auto classify = [&](apex::u32 at) -> apex::u32 {
-                const char ch = buffer_[at];
-                if (ch == '#') {
-                    return 1;
-                }
-                if ((ch >= '0' && ch <= '9') || ch == '.') {
-                    return 2;
-                }
-                const bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-                return alpha ? 3u : 0u;
-            };
-            if (lineLength > 0) {
-                kind = classify(start);
-                for (apex::u32 i = start + 1u; i <= lineEnd; ++i) {
-                    const apex::u32 next = i < lineEnd ? classify(i) : 99u;
-                    const apex::u32 currentKind = kind;
-                    if (next != currentKind || i == lineEnd) {
-                        apex::u32 color = kTextColor;
-                        if (currentKind == 1) {
-                            color = kCommentColor;
-                        } else if (currentKind == 2) {
-                            color = kNumberColor;
-                        } else if (currentKind == 3) {
-                            color = kKeywordColor;
-                        }
-                        drawCharRun(engine, buffer_ + runStart, i - runStart, codeX, lineY,
-                                    color);
-                        codeX += advance_ * static_cast<apex::i32>(i - runStart);
-                        runStart = i;
-                        kind = next;
+            if ((ch >= '0' && ch <= '9') || ch == '.') {
+                return 2;
+            }
+            const bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+            return alpha ? 3u : 0u;
+        };
+        if (lineLength > 0) {
+            kind = classify(start);
+            for (apex::u32 i = start + 1u; i <= end; ++i) {
+                const apex::u32 next = i < end ? classify(i) : 99u;
+                const apex::u32 currentKind = kind;
+                if (next != currentKind || i == end) {
+                    apex::u32 color = kTextColor;
+                    if (currentKind == 1) {
+                        color = kCommentColor;
+                    } else if (currentKind == 2) {
+                        color = kNumberColor;
+                    } else if (currentKind == 3) {
+                        color = kKeywordColor;
                     }
+                    drawCharRun(engine, buffer_ + runStart, i - runStart, codeX, lineY, color);
+                    codeX += advance_ * static_cast<apex::i32>(i - runStart);
+                    runStart = i;
+                    kind = next;
                 }
-                codeX = kCodeX + gutterWidth + 8;
-            }
-
-            // Caret: one character advance per column, monospace font.
-            if (lineIndex + 1u == caretLine) {
-                const apex::u32 column = caretColumn > 0 ? caretColumn - 1u : 0u;
-                const apex::i32 caretX = codeX + advance_ * static_cast<apex::i32>(column);
-                engine.fillRect(caretX, lineY - 2, 2, kLineHeight - 2, toColor(kCaretColor));
             }
         }
 
-        ++lineIndex;
-        y += static_cast<apex::i32>(kLineHeight);
-        if (index >= length_) {
-            break;
-        }
-        ++index;
-        if (lineY > panelBottom + static_cast<apex::i32>(kLineHeight)) {
-            break;
-        }
-        if (y + verticalOffset > panelBottom + static_cast<apex::i32>(kLineHeight)) {
-            break;
+        // Caret: one character advance per column, monospace font.
+        if (lineIndex + 1u == caretLine) {
+            const apex::u32 column = caretColumn > 0 ? caretColumn - 1u : 0u;
+            const apex::i32 caretX = kCodeTextX + advance_ * static_cast<apex::i32>(column);
+            engine.fillRect(caretX, lineY - 2, 2, kLineHeight - 2, toColor(kCaretColor));
         }
     }
 }
@@ -484,7 +493,8 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
     char line[64];
     for (apex::u32 i = 0; i < count && y < panelBottom - 20; ++i) {
         const apex::Vec3 position = world.positionAt(i);
-        std::snprintf(line, sizeof(line), "%s  %.1f %.1f %.1f", meshName(world.meshAt(i)),
+        std::snprintf(line, sizeof(line), "%s  %.1f %.1f %.1f",
+                      apex::editor::meshName(world.meshAt(i)),
                       static_cast<double>(position.x), static_cast<double>(position.y),
                       static_cast<double>(position.z));
         if (y < kTopBarHeight + 34 + 20) {
@@ -512,28 +522,32 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
 
     char statusLine[160];
     std::snprintf(statusLine, sizeof(statusLine),
-                  "Ligne %u, Col %u     |     %u entites     |     %s",
+                  "Ligne %u, Col %u     |     %u entites     |     %s%s",
                   static_cast<unsigned>(caretLine), static_cast<unsigned>(caretColumn),
-                  static_cast<unsigned>(count), dirty_ ? "modifie" : "scene.apex");
+                  static_cast<unsigned>(count), dirty_ ? "modifie" : "scene.apex",
+                  malformed_ > 0 ? "  (lignes invalides)" : "");
     engine.drawText(14, panelBottom + 8, toColor(kTextColor), statusLine, 12, false);
-    engine.drawText(width - 320, panelBottom + 8, toColor(kDimColor),
-                    "clic : placer le curseur   F5 : relancer", 12, false);
+    engine.drawText(width - 368, panelBottom + 8, toColor(kDimColor),
+                    "clic : curseur   fleches : ligne   F5 : relancer", 12, false);
 }
 
 void Editor::onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept
 {
+    (void)engine;
     (void)fixedDelta;
-    handleInput(engine);
 }
 
 void Editor::onOverlay(apex::Engine &engine) noexcept
 {
+    // Input runs here, once per frame: a click lasts one frame, a fixed step
+    // does not always run, and the caret must follow the mouse at once.
+    handleInput(engine);
     drawPanels(engine);
 }
 
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
     apex::Config config;
     config.title = "ApexCore Editor";
@@ -546,12 +560,15 @@ int main()
     config.entityCapacity = 512;
     config.arenaBytes = 24u * 1024u * 1024u;
 
+    const char *scenePath = argc > 1 ? argv[1] : std::getenv("APEX_SCENE");
+
     apex::Engine engine;
     if (!engine.init(config)) {
         return 1;
     }
 
     Editor editor;
+    editor.setScenePath(scenePath);
     const bool ran = engine.run(editor);
     engine.shutdown();
     return ran ? 0 : 1;
