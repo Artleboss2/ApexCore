@@ -276,6 +276,7 @@ cmake --build build
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
+./build/ApexGameCheck.exe   # game rules, scripted input, without a window
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
@@ -287,7 +288,8 @@ before nor after the game. Nothing to keep open, nothing to close. Started from
 a terminal, the log output stays visible in that terminal: the subsystem does
 not cut inherited output.
 
-Only `ApexSceneCheck` stays a console tool: it prints the entities and exits.
+Only `ApexSceneCheck` and `ApexGameCheck` stay console tools: one prints the
+entities of a scene, the other the rules of the three games.
 
 Every program carries the `src/platform/apex.ico` icon (cyan and white triangles
 on a dark blue background), compiled by `src/platform/apex_icon.rc`. Explorer,
@@ -532,6 +534,10 @@ target_link_libraries(MyGame PRIVATE apexcore)
   registry key and three shortcuts; the installed editor captures an image;
   `Uninstall.exe --uninstall --silent` removes the folder, the key and the
   shortcuts. The animated window was captured during installation.
+- Game rules checked headless: `ApexGameCheck` prints `ok` on 21 rules (jump
+  buffer, coyote time, held Space, aim streak and reaction, lap counting) and
+  exits 0. Emptying the jump buffer makes three rules fail with exit code 1, so
+  a broken rule is not silent.
 - Scene parser checked on `scenes/courtyard.apex`: 20 entities, 33 lines, 0
   malformed line, printed by `ApexSceneCheck` without a window and opened in the
   editor by `APEX_SCENE`, without a keystroke.
