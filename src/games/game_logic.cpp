@@ -33,6 +33,18 @@ bool JumpAids::update(bool spaceDown, bool onGround, apex::f32 dt) noexcept
     return false;
 }
 
+void Look::reset() noexcept
+{
+    yaw = 0.0f;
+    pitch = 0.0f;
+}
+
+void Look::move(apex::f32 deltaX, apex::f32 deltaY, apex::f32 sensitivity) noexcept
+{
+    yaw += deltaX * sensitivity;
+    pitch = apex::clampf(pitch - deltaY * sensitivity, -pitchLimit, pitchLimit);
+}
+
 apex::f32 reactionSeconds(apex::f32 now, apex::f32 appeared) noexcept
 {
     const apex::f32 reaction = now - appeared;
