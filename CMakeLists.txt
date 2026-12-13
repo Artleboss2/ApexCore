@@ -83,9 +83,23 @@ target_compile_options(ApexCore PRIVATE
 )
 
 # Editor: scene text on the right, live 3D viewport on the left, F5 to reload.
-add_executable(ApexEditor src/editor/Editor.cpp)
+add_executable(ApexEditor
+  src/editor/Editor.cpp
+  src/editor/SceneParser.cpp
+)
 target_link_libraries(ApexEditor PRIVATE apexcore)
 target_compile_options(ApexEditor PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless check of the scene language: parses scene files, prints the entities.
+# It needs no window, so it proves the parser without typing anything.
+add_executable(ApexSceneCheck
+  src/editor/SceneCheck.cpp
+  src/editor/SceneParser.cpp
+)
+target_link_libraries(ApexSceneCheck PRIVATE apexcore)
+target_compile_options(ApexSceneCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
