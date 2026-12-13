@@ -306,7 +306,8 @@ bool Engine::run(Game &game) noexcept
         engine.renderer.end();
 
         engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
-                              engine.target, engine.geometry, engine.atlas, engine.clearColor);
+                              engine.target, engine.geometry, engine.atlas, engine.clearColor,
+                              engine.camera.position());
         game.onOverlay(*this);
         engine.window.present();
 
@@ -343,17 +344,37 @@ bool Engine::isKeyDown(Key key) const noexcept
 
 void Engine::setMouseCaptured(bool captured) noexcept
 {
-    if (impl_ != nullptr) {
+    // A documentation capture must not take the pointer away from the person
+    // using the machine: in shot mode the game keeps its starting camera.
+    if (impl_ != nullptr && impl_->shotPath == nullptr) {
         impl_->window.captureMouse(captured);
     }
 }
 
 Vec2 Engine::mouseDelta() const noexcept
 {
-    if (impl_ == nullptr) {
+    if (impl_ == nullptr || impl_->shotPath != nullptr) {
         return Vec2(0.0f, 0.0f);
     }
     return Vec2(impl_->window.mouseDeltaX(), impl_->window.mouseDeltaY());
+}
+
+Vec2 Engine::mousePosition() const noexcept
+{
+    if (impl_ == nullptr) {
+        return Vec2(0.0f, 0.0f);
+    }
+    return Vec2(static_cast<f32>(impl_->window.mouseX()),
+                static_cast<f32>(impl_->window.mouseY()));
+}
+
+Vec2 Engine::mouseClickPosition() const noexcept
+{
+    if (impl_ == nullptr) {
+        return Vec2(0.0f, 0.0f);
+    }
+    return Vec2(static_cast<f32>(impl_->window.clickX()),
+                static_cast<f32>(impl_->window.clickY()));
 }
 
 bool Engine::isMouseDown(MouseButton button) const noexcept
