@@ -13,6 +13,7 @@
 #include <cstdio>
 
 #include "apex/ApexCore.h"
+#include "games/game_logic.h"
 
 namespace {
 
@@ -68,11 +69,8 @@ private:
     apex::f32 speed_ = 0.0f;
     apex::f32 distance_ = 0.0f;
     apex::f32 wheelSpin_ = 0.0f;
-    apex::f32 lapTime_ = 0.0f;
-    apex::f32 lastLap_ = 0.0f;
-    apex::f32 bestLap_ = 0.0f;
-    apex::f32 lapDistance_ = 0.0f;
-    apex::u32 lap_ = 0;
+    // A lap counts at the start line, going up, after 100 m of track.
+    gamelogic::LapTracker laps_{kRadiusX, 0.0f, 3.0f, 100.0f};
     apex::f32 cameraX_ = 0.0f;
     apex::f32 cameraY_ = 5.0f;
     apex::f32 cameraZ_ = 0.0f;
@@ -97,10 +95,7 @@ void Drive::restart() noexcept
     distance_ = 0.0f;
     wheelSpin_ = 0.0f;
     offRoad_ = false;
-    lapTime_ = 0.0f;
-    lastLap_ = 0.0f;
-    lap_ = 0;
-    lapDistance_ = 0.0f;
+    laps_.reset();
     cameraX_ = x_ - std::sin(heading_) * 9.0f;
     cameraY_ = 3.8f;
     cameraZ_ = z_ - std::cos(heading_) * 9.0f;
@@ -274,8 +269,8 @@ void Drive::updateStatus(apex::Engine &engine) noexcept
     const apex::u32 kmh = static_cast<apex::u32>(std::fabs(speed_) * 3.6f + 0.5f);
     std::snprintf(status_, sizeof(status_),
                   "Vitesse: %u km/h | Tour: %u | %.1f s | Meilleur: %.1f s | %s",
-                  static_cast<unsigned>(kmh), static_cast<unsigned>(lap_),
-                  static_cast<double>(lastLap_), static_cast<double>(bestLap_),
+                  static_cast<unsigned>(kmh), static_cast<unsigned>(laps_.lap),
+                  static_cast<double>(laps_.lastLap), static_cast<double>(laps_.bestLap),
                   offRoad_ ? "HORS PISTE" : "PISTE");
     engine.setStatus(status_);
 }
@@ -333,21 +328,7 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     x_ = apex::clampf(x_, -60.0f, 60.0f);
     z_ = apex::clampf(z_, -60.0f, 60.0f);
 
-    // Lap: back at the start line after a whole tour. The distance guard keeps
-    // the line from counting twice while the car sits on it.
-    lapTime_ += dt;
-    const apex::f32 toStartX = x_ - kRadiusX;
-    const apex::f32 toStartZ = z_;
-    if (toStartX * toStartX + toStartZ * toStartZ < 9.0f &&
-        distance_ - lapDistance_ > 100.0f) {
-        ++lap_;
-        lastLap_ = lapTime_;
-        if (bestLap_ <= 0.0f || lastLap_ < bestLap_) {
-            bestLap_ = lastLap_;
-        }
-        lapDistance_ = distance_;
-        lapTime_ = 0.0f;
-    }
+    (void)laps_.update(x_, z_, distance_, dt);
 
     updateCarVisuals(engine, steerAngle);
 
