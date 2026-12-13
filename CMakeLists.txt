@@ -87,7 +87,8 @@ add_executable(ApexEditor
   src/editor/Editor.cpp
   src/editor/SceneParser.cpp
 )
-target_link_libraries(ApexEditor PRIVATE apexcore)
+# comdlg32: Ctrl+O opens any file of the project (scene or C++ source).
+target_link_libraries(ApexEditor PRIVATE apexcore comdlg32)
 target_compile_options(ApexEditor PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
