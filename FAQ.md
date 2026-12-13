@@ -100,7 +100,9 @@ simulator and a scene checker.
 **Why:** five of them open a window (`ApexCore`, `ApexEditor`, `ApexPlatformer`,
 `ApexAimTrainer`, `ApexDrive`) and prove the engine on different cameras and
 different loads. The sixth, `ApexSceneCheck`, runs without a window and prints the
-entities of a scene, so the scene parser can be tested without a screen.
+entities of a scene, so the scene parser can be tested without a screen. The
+build also makes `ApexGameCheck`, which is not shipped: it runs the game rules
+with scripted input and exits non-zero when a rule breaks.
 
 ### 9. Does ApexCore have an editor?
 
@@ -801,7 +803,9 @@ with a non-zero exit code on a malformed line.
 
 **Why:** it tests the same parser the editor uses, without a window and without a
 keystroke, so a scene can be checked in a build or in CI. On
-`scenes/courtyard.apex` it prints 20 entities, 33 lines and 0 malformed.
+`scenes/courtyard.apex` it prints 20 entities, 33 lines and 0 malformed. Its
+sibling `ApexGameCheck` does the same for the game rules: jump buffer, coyote
+time, aim streak and reaction, lap counting, 21 rules, no window.
 
 ### 86. Can I open a scene when the editor starts?
 
