@@ -40,6 +40,10 @@ enum class MeshId : u32 {
     // shell reads as a car, where a pile of boxes reads as a crate.
     CarBody,
     CarCanopy,
+    // A prop baked from models/: an STL exported from Forgent3D, turned into
+    // vertices by packaging/models/bake.cpp. Without a baked model the range is
+    // empty and the rasterizer skips it, so the engine builds either way.
+    Prop,
     Count,
 };
 
