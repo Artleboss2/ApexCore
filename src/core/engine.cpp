@@ -102,6 +102,8 @@ struct Engine::Impl {
     platform::Window window;
     renderer::Geometry geometry;
     renderer::Renderer renderer;
+    // Tessellated Bezier patches, cached across frames.
+    renderer::PatchScene patches;
     backend::CpuRaster raster;
     u32 *atlas = nullptr;
     u32 *target = nullptr; // window-owned back buffer, zero copy
@@ -197,9 +199,20 @@ bool Engine::init(const Config &config) noexcept
         return false;
     }
 
-    // Two frame markers plus one command per entity, with a little headroom.
-    if (!impl->renderer.init(impl->arena, cfg.entityCapacity + 8u)) {
+    // Two frame markers, one command per entity and one per patch, plus a
+    // little headroom.
+    if (!impl->renderer.init(impl->arena,
+                             cfg.entityCapacity + renderer::kPatchMaxInstances + 8u)) {
         std::fprintf(stderr, "[ApexCore] command buffer allocation failed\n");
+        impl->window.destroy();
+        delete impl;
+        return false;
+    }
+
+    // The patch cache writes into the spare room of the shared arrays, so it
+    // reserves nothing of its own.
+    if (!impl->patches.init(impl->arena, impl->geometry)) {
+        std::fprintf(stderr, "[ApexCore] patch cache init failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -305,6 +318,9 @@ bool Engine::run(Game &game) noexcept
                                  engine.world.textureAt(i), engine.world.colorAt(i), model,
                                  viewProjection, Vec2(repeat, repeat));
         }
+        // Bezier patches: cull, sync the cache, submit one draw per patch.
+        engine.patches.submit(engine.renderer, viewProjection, engine.camera.position());
+
         engine.renderer.end();
         const auto profileRasterStart = std::chrono::steady_clock::now();
 
@@ -325,8 +341,13 @@ bool Engine::run(Game &game) noexcept
             buildMs += ms(profileRasterStart - profileStart).count();
             restMs += ms(profileEnd - profileRasterEnd).count();
             if (++frames == 120u) {
-                std::fprintf(stderr, "[profile] build %.2f ms | raster %.2f ms | overlay+blit %.2f ms\n",
-                             buildMs / 120.0, rasterMs / 120.0, restMs / 120.0);
+                std::fprintf(stderr,
+                             "[profile] build %.2f ms | raster %.2f ms | overlay+blit %.2f ms"
+                             " | patches %u tesselles, %u en cache, %u hors champ\n",
+                             buildMs / 120.0, rasterMs / 120.0, restMs / 120.0,
+                             static_cast<unsigned>(engine.patches.stats().tessellated),
+                             static_cast<unsigned>(engine.patches.stats().cached),
+                             static_cast<unsigned>(engine.patches.stats().culled));
                 buildMs = rasterMs = restMs = 0.0;
                 frames = 0;
             }
@@ -416,6 +437,11 @@ World &Engine::world() noexcept
 Camera &Engine::camera() noexcept
 {
     return impl_->camera;
+}
+
+renderer::PatchScene &Engine::patches() noexcept
+{
+    return impl_->patches;
 }
 
 void Engine::setClearColor(Vec3 rgb) noexcept
