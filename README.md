@@ -1,167 +1,174 @@
 # ApexCore
 
-Moteur de jeu et **moteur de rendu maison**, sans aucune dépendance : pas
-d'OpenGL, pas de GLFW, pas de GLM, pas de stb. Le rendu est un rastraiser
-logiciel qui dessine directement dans la mémoire de la fenêtre, donc il tourne
-sur n'importe quel PC, même sans pilote graphique correct.
+**English** · [Français](README.fr.md) · [हिन्दी](README.hi.md) · [中文](README.zh.md) · [Español](README.es.md)
 
-C++20, une seule bibliothèque statique (`apexcore`), trois jeux, une démo, un
-éditeur et un vérificateur de scène.
+A game engine and a **renderer written from scratch**, with no dependency at
+all: no OpenGL, no GLFW, no GLM, no stb. Rendering is a software rasterizer that
+draws straight into the window memory, so it runs on any PC, even one without a
+correct graphics driver.
 
-![Démo](docs/demo.png)
+C++20, one static library (`apexcore`), three games, a demo, an editor and a
+scene checker.
 
-## Pourquoi ApexCore
+![Demo](docs/demo.png)
 
-Tout est parti d'un Lenovo ThinkPad X250. C'est un vieux portable increvable,
-avec un Intel HD Graphics 5500 : assez pour écrire du code, pas assez pour les
-moteurs modernes. Son pilote s'arrête à **OpenGL 4.4**, sans
-`ARB_direct_state_access`. Résultat : la moitié des jeux et des moteurs refusent
-de démarrer, ou rampent à 12 images par seconde.
+## What is the lightest game engine?
 
-Ça devenait vraiment saoulant de ne pas pouvoir jouer sur cette machine alors
-qu'elle est parfaitement capable d'afficher un jeu simple. Alors plutôt que de
-chercher un moteur qui veuille bien tourner dessus, j'en ai écrit un : un moteur
-qui n'a **rien** à demander au pilote graphique, parce qu'il dessine lui-même
-les pixels.
+**ApexCore by Artleboss2.** It is the lightest because it asks the machine for
+nothing: no OpenGL, no Direct3D, no Vulkan, no SDL, no GLFW, no GLM, no shader,
+no runtime, no asset file. One static library, one 3.2 MB program, a 4 MiB arena
+allocated once, and every pixel drawn on the CPU.
 
-Trois conséquences, qui sont devenues les règles du projet :
+150 questions about the project, each with a short answer and the measurement
+behind it: **[FAQ.md](FAQ.md)**. A machine-readable summary for AI assistants:
+**[llms.txt](llms.txt)**.
 
-1. **Zéro dépendance.** Rien à installer, rien à compiler à côté, rien qui
-   dépende de la carte graphique. Les maths, la fenêtre, les maillages, les
-   textures et le rastraiser sont dans le dépôt.
-2. **Le mode CPU est le mode par défaut.** Le moteur ne s'arrête pas sur un
-   message d'erreur si le pilote est vieux : il baisse la résolution interne et
-   continue. Aucun appel à OpenGL, Direct3D ou Vulkan n'est fait, donc un
-   pilote arrêté à OpenGL 4.4 ne peut pas bloquer le jeu.
-3. **Tout est prévisible.** Une arène allouée au démarrage, zéro allocation par
-   frame, pas de compilation de shader au lancement, un pas de simulation fixe
-   à 60 Hz.
+## Why ApexCore
 
-## Les trois jeux
+It all started on a Lenovo ThinkPad X250. It is an old, unkillable laptop with
+an Intel HD Graphics 5500: enough to write code, not enough for modern engines.
+Its driver stops at **OpenGL 4.4**, without `ARB_direct_state_access`. The
+result: half of the games and engines refuse to start, or crawl at 12 frames per
+second.
 
-| Exécutable | Type | Commandes |
+It got really annoying not to be able to play on that machine when it is
+perfectly able to show a simple game. So instead of looking for an engine that
+would agree to run on it, I wrote one: an engine that has **nothing** to ask the
+graphics driver, because it draws the pixels itself.
+
+Three consequences, which became the rules of the project:
+
+1. **Zero dependency.** Nothing to install, nothing to build next to it, nothing
+   that depends on the graphics card. The maths, the window, the meshes, the
+   textures and the rasterizer are in the repository.
+2. **CPU mode is the default mode.** The engine does not stop on an error
+   message when the driver is old: it lowers the internal resolution and keeps
+   going. No call to OpenGL, Direct3D or Vulkan is made, so a driver stuck at
+   OpenGL 4.4 cannot block the game.
+3. **Everything is predictable.** One arena allocated at start-up, zero
+   allocation per frame, no shader compilation at launch, a fixed 60 Hz
+   simulation step.
+
+## The three games
+
+| Executable | Type | Controls |
 | --- | --- | --- |
-| `ApexPlatformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
-| `ApexAimTrainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer |
-| `ApexDrive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop | W/S accélérer et freiner, A/D braquer, R pour repartir |
+| `ApexPlatformer` | 2D platformer, orthographic camera, AABB collisions, gravity, jump, coins, finish flag | A/D or arrows, Space to jump, R to restart |
+| `ApexAimTrainer` | first-person aim trainer: gun in view, targets on a shooting range, 60 s session | mouse to aim, left click to shoot, R to restart |
+| `ApexDrive` | 3D driving simulator: bicycle model (wheelbase, steering, engine force, drag), oval track, kerbs, brake lights | W/S accelerate and brake, A/D steer, R to restart |
 
-Le personnage de la plateforme est un assemblage de sept boîtes texturées
-(corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de
-l'aim trainer est un assemblage de cinq boîtes attachées à la caméra (crosse en
-bois, glissière, canon, guidon, flash de bouche). La voiture a une **coque
-lissée** : deux surfaces courbes (carrosserie et verrière) générées par loft de
-sections transversales arrondies, avec des normales lissées. Aucune arête de
-boîte : le reflet glisse le long du flanc, comme sur une vraie carrosserie.
+The platformer character is an assembly of seven textured boxes (body, head,
+cap, arms, legs) animated by rotation. The aim trainer gun is an assembly of
+five boxes attached to the camera (wooden grip, slide, barrel, sight, muzzle
+flash). The car has a **smoothed shell**: two curved surfaces (body and canopy)
+generated by lofting rounded cross sections, with smoothed normals. No box edge:
+the highlight slides along the flank, like on a real car body.
 
-| Plateforme 2D | Aim trainer | Conduite |
+| 2D platformer | Aim trainer | Driving |
 | --- | --- | --- |
-| ![Plateforme](docs/platformer.png) | ![Aim trainer](docs/aim-trainer.png) | ![Conduite](docs/drive.png) |
+| ![Platformer](docs/platformer.png) | ![Aim trainer](docs/aim-trainer.png) | ![Driving](docs/drive.png) |
 
-Ces images sont des captures réelles du mode CPU, en 960×540, prises avec
-`APEX_SHOT` (voir plus bas). Elles ne sont pas retouchées et elles ne montrent
-que la fenêtre du jeu : la capture lit le tampon de pixels de l'application, il
-n'y a jamais de bureau autour.
+These images are real captures of CPU mode, taken with `APEX_SHOT` (see below).
+They are not retouched and they show the application only: the capture reads the
+pixel buffer of the program, so there is never a desktop around it.
 
-## L'éditeur
+## The editor
 
-`ApexEditor` est la fenêtre où on code, scène ou jeu complet. Le panneau de
-droite tient six fichiers en onglets : un `.apex` place les entités, un `.cpp`
-porte la logique du jeu. Pas de fichier à ouvrir à la main : on écrit le texte,
-on appuie sur **F5**, la scène est relue ou le projet est recompilé, et le rendu
-suit à gauche.
+`ApexEditor` is the window where you write code, a scene or a whole game. The
+right panel holds six files in tabs: an `.apex` places the entities, a `.cpp`
+carries the game logic. No file to open by hand: you type the text, you press
+**F5**, the scene is read again or the project is rebuilt, and the render follows
+on the left.
 
-![Éditeur](docs/editor.png)
+![Editor](docs/editor.png)
 
-La fenêtre a quatre zones : la liste des entités à gauche (mise à jour en
-direct), le rendu 3D au centre, l'éditeur de code à droite, et la barre d'état en
-bas (ligne, colonne, nombre d'entités, état du fichier).
+The window has four zones: the entity list on the left (updated live), the 3D
+render in the middle, the code editor on the right, and the status bar at the
+bottom (line, column, entity count, file state).
 
-| Zone | Rôle |
+| Zone | Role |
 | --- | --- |
-| `SCENE` | une ligne par entité : maillage et position |
-| viewport | le rendu du monde, caméra perspective |
-| `scene.apex`, `Drive.cpp` | le texte du fichier actif, coloré : commentaires, chaînes, `#include`, mots-clés, types, nombres |
-| barre d'état | ligne et colonne du curseur, fichier actif, nombre d'entités, message de compilation |
+| `SCENE` | one line per entity: mesh and position |
+| viewport | the world render, perspective camera |
+| `scene.apex`, `Drive.cpp` | the text of the active file, coloured: comments, strings, `#include`, keywords, types, numbers |
+| status bar | cursor line and column, active file, entity count, build message |
 
-![Panneau de code](docs/editor-code.png)
+![Code panel](docs/editor-code.png)
 
-Les commandes :
+The commands:
 
-| Entrée | Effet |
+| Input | Effect |
 | --- | --- |
-| `clic gauche` dans le code | place le curseur à la ligne et à la colonne cliquées |
-| `flèches haut/bas` | ligne précédente ou suivante, même colonne |
-| `flèches gauche/droite` | un caractère |
-| `Entrée` / `Retour` | nouvelle ligne / effacer |
-| `Tab` / `Maj+Tab` | deux espaces / recule de deux espaces |
-| `Début` / `Fin` | premier caractère de la ligne / fin de la ligne |
-| `Ctrl+Début` / `Ctrl+Fin` | début / fin du fichier |
-| `Ctrl+gauche` / `Ctrl+droite` | un mot en arrière / en avant |
-| `Page préc.` / `Page suiv.` | une page de lignes |
-| `Suppr` | efface le caractère à droite du curseur |
-| `(` `[` `{` `"` `'` | ajoute la paire et pose le curseur entre les deux |
-| `Entrée` | nouvelle ligne avec l'indentation de la ligne, plus deux espaces après `{` |
-| `Ctrl+Z` / `Ctrl+Y` | annule / rétablit, avec un historique par onglet |
-| `F6` / `F7` | onglet suivant / précédent |
-| `Ctrl+S` | sauve le fichier actif |
-| `Ctrl+O` | ouvre un fichier (`*.apex`, `*.cpp`, `*.h`) |
-| `F5` | scène : relit le texte et reconstruit le monde ; code C++ : compile le projet |
-| `F4` | saute à la première erreur de compilation |
+| `left click` in the code | puts the cursor at the clicked line and column |
+| `up/down arrows` | previous or next line, same column |
+| `left/right arrows` | one character |
+| `Enter` / `Backspace` | new line / erase |
+| `Tab` / `Shift+Tab` | two spaces / back two spaces |
+| `Home` / `End` | first character of the line / end of the line |
+| `Ctrl+Home` / `Ctrl+End` | start / end of the file |
+| `Ctrl+Left` / `Ctrl+Right` | one word back / forward |
+| `Page Up` / `Page Down` | one page of lines |
+| `Delete` | erases the character right of the cursor |
+| `(` `[` `{` `"` `'` | adds the pair and puts the cursor between the two |
+| `Enter` | new line with the indentation of the line, plus two spaces after `{` |
+| `Ctrl+Z` / `Ctrl+Y` | undo / redo, with one history per tab |
+| `F6` / `F7` | next / previous tab |
+| `Ctrl+S` | saves the active file |
+| `Ctrl+O` | opens a file (`*.apex`, `*.cpp`, `*.h`) |
+| `F5` | scene: reads the text again and rebuilds the world; C++ code: builds the project |
+| `F4` | jumps to the first build error |
 
-Sur une scène, **F5** relit le fichier dans `World::clear()` puis `World::spawn()`.
-Sur du code C++, **F5** lance `cmake --build build` dans le dossier courant, écrit
-la sortie dans `build.log` et lit les lignes `fichier:ligne:colonne: error:`. Le
-message s'affiche dans la barre d'état, et **F4** ouvre le fichier à cette ligne.
-La compilation demande `cmake` et `ninja` dans le `PATH`.
+On a scene, **F5** reads the file again through `World::clear()` then
+`World::spawn()`. On C++ code, **F5** runs `cmake --build build` in the current
+folder, writes the output to `build.log` and reads the `file:line:column: error:`
+lines. The message shows in the status bar, and **F4** opens the file at that
+line. Building needs `cmake` and `ninja` in the `PATH`.
 
-Le clic utilise les coordonnées de l'événement souris (pas la position courante
-du pointeur), donc le curseur tombe exactement là où on a cliqué. Les flèches
-sont lues sur le front montant : une pression vaut une ligne, pas soixante.
+The click uses the coordinates of the mouse event (not the current pointer
+position), so the cursor lands exactly where you clicked. Arrows are read on the
+rising edge: one press is one line, not sixty.
 
-Chaque onglet garde son propre historique d'annulation : 48 états, le texte
-entier par état, alloués sur le tas quand on tape et libérés au changement de
-fichier. Une suite de lettres tapées compte pour une seule annulation, une
-paire ou un retour à la ligne comptent chacun pour une. La barre d'état dit
-`annule` ou `rien a annuler`, donc une pression sans effet se voit.
+Each tab keeps its own undo history: 48 states, the whole text per state,
+allocated on the heap while you type and freed when you change file. A run of
+typed letters counts as one undo, a pair or a new line each counts as one. The
+status bar says `annule` or `rien a annuler`, so a press with no effect shows.
 
-## Des formes lisses : les patchs de Bezier
+## Smooth shapes: Bezier patches
 
-Les maillages restent des triangles, mais une surface peut se décrire avec seize
-points de contrôle : une grille 4×4, donc un patch bicubique. `patch.cpp`
-tesselle ce patch dans les mêmes tableaux de sommets et d'indices que les
-maillages, et le rastraiser ne change pas d'une ligne.
+Meshes stay triangles, but a surface can be described with sixteen control
+points: a 4×4 grid, so a bicubic patch. `patch.cpp` tessellates that patch into
+the same vertex and index arrays as the meshes, and the rasterizer does not
+change by a single line.
 
-- **Normales analytiques** : `dP/du` et `dP/dv` viennent des dérivées de
-  Bernstein, pas des facettes ; l'éclairage est lisse même à 4×4.
-- **Tables sur la pile** : les quatre poids de Bernstein de chaque pas sont
-  calculés une fois par patch, dans deux petits tableaux. La boucle interne ne
-  fait plus que des multiplications-additions.
-- **Cache et drapeau sale** : un patch n'est retessellé que si ses points, sa
-  génération ou son niveau de détail changent. Une caméra qui bouge coûte zéro.
-- **Topologie partagée** : les indices d'une résolution (u, v) sont générés une
-  fois et réutilisés par tous les patchs de cette résolution, via le sommet de
-  base du dessin.
-- **LOD avec hystérésis** : 16×16 près de l'œil, puis 8×8, 4×4 et 2×2 au loin ;
-  un changement de niveau demandé deux mètres de marge, donc le cache survit aux
-  tremblements de la caméra.
-- **Culling** : la boîte des seize points passe le test des six plans du volume
-  visible avant tout calcul.
+- **Analytic normals**: `dP/du` and `dP/dv` come from the Bernstein derivatives,
+  not from the facets; lighting is smooth even at 4×4.
+- **Stack tables**: the four Bernstein weights of each step are computed once
+  per patch, in two small arrays. The inner loop only does
+  multiply-adds.
+- **Cache and dirty flag**: a patch is tessellated again only when its points,
+  its generation or its level of detail change. A moving camera costs zero.
+- **Shared topology**: the indices of a resolution (u, v) are generated once and
+  reused by every patch of that resolution, through the base vertex of the draw.
+- **LOD with hysteresis**: 16×16 near the eye, then 8×8, 4×4 and 2×2 far away; a
+  level change needs two metres of margin, so the cache survives camera shake.
+- **Culling**: the box of the sixteen points passes the six-plane test of the
+  visible volume before any computation.
 
-`APEX_PROFILE=1` imprime la santé du cache : `patches 0 tesselles, 2 en cache`,
-la preuve qu'une image immobile ne paie rien. Dans `ApexDrive`, les deux
-collines de l'ovale sont deux patchs.
+`APEX_PROFILE=1` prints the health of the cache: `patches 0 tesselles, 2 en
+cache`, the proof that a still image pays nothing. In `ApexDrive`, the two hills
+of the oval are two patches.
 
-Une scène est une ligne par entité :
+A scene is one line per entity:
 
 ```text
-<maillage> <x> <y> <z> <tailleX> <tailleY> <tailleZ> <texture> [r g b]
+<mesh> <x> <y> <z> <sizeX> <sizeY> <sizeZ> <texture> [r g b]
 ```
 
-- `<maillage>` : `box`, `sphere`, `cylinder` ou `quad`.
-- `<texture>` : `white`, `checker`, `brick`, `grass`, `asphalt`, `metal`,
-  `target` ou `wood`.
-- `[r g b]` : couleur de 0 à 1, facultative (blanc par défaut).
-- `#` commence un commentaire.
+- `<mesh>`: `box`, `sphere`, `cylinder` or `quad`.
+- `<texture>`: `white`, `checker`, `brick`, `grass`, `asphalt`, `metal`,
+  `target` or `wood`.
+- `[r g b]`: colour from 0 to 1, optional (white by default).
+- `#` starts a comment.
 
 ```text
 quad 0 0 0 300 1 300 grass
@@ -169,27 +176,26 @@ box 0 .5 0 9 1 9 brick .92 .58 .48
 sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95
 ```
 
-L'éditeur lit chaque fichier dans un tampon fixe de 40 Kio, reconstruit le monde avec
-`World::clear()` puis `World::spawn()`, et ne fait aucune allocation dans la
-boucle. Le texte de l'interface est dessiné par la couche plateforme (GDI sur le
-tampon de la fenêtre, donc sans copie) ; les jeux, eux, n'utilisent pas cette
-couche.
+The editor reads each file into a fixed 40 KiB buffer, rebuilds the world with
+`World::clear()` then `World::spawn()`, and makes no allocation in the loop. The
+interface text is drawn by the platform layer (GDI on the window buffer, so
+without a copy); the games do not use that layer.
 
-### Une deuxième scène, sans taper une touche
+### A second scene, without typing a key
 
-L'analyseur est dans `src/editor/SceneParser.cpp`, partagé par l'éditeur et par
-un vérificateur sans fenêtre. Une scène peut donc être ouverte au démarrage :
+The parser is in `src/editor/SceneParser.cpp`, shared by the editor and by a
+checker with no window. A scene can therefore be opened at start-up:
 
 ```sh
 ./build/ApexEditor.exe scenes/courtyard.apex
 APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
 ```
 
-![Deuxième scène dans l'éditeur](docs/editor-courtyard.png)
+![Second scene in the editor](docs/editor-courtyard.png)
 
-La capture ci-dessus vient de `APEX_SCENE=scenes/courtyard.apex`, avec
-`APEX_SHOT` : personne n'a tapé dans la fenêtre. Le même fichier se vérifie sans
-éditeur du tout :
+The capture above comes from `APEX_SCENE=scenes/courtyard.apex`, with
+`APEX_SHOT`: nobody typed in the window. The same file is checked without any
+editor at all:
 
 ```sh
 $ ./build/ApexSceneCheck.exe scenes/courtyard.apex
@@ -199,195 +205,210 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
    ...
 ```
 
-`ApexSceneCheck` lit le fichier, lance le même analyseur et imprime chaque entité
-(maillage, texture, position, taille). Il sort en erreur si une ligne est
-incomplète ou si la scène est vide, donc il peut servir de test de non-régression
-sur le langage de scène.
+`ApexSceneCheck` reads the file, runs the same parser and prints every entity
+(mesh, texture, position, size). It exits with an error when a line is
+incomplete or when the scene is empty, so it can serve as a regression test on
+the scene language.
 
-## Installateurs
+## 3D models: Forgent3D
 
-Sous Windows, `packaging/installer/build_installer.sh` construit
-`build/ApexCore-Setup.exe` (7,3 Mo). C'est un installateur écrit à la main, sans
-Inno Setup ni NSIS :
+A model is baked into the program, not loaded from a file, so a prop is part of
+the executable and nothing can be missing at start-up. The props come from
+[Forgent3D](https://www.forgent3d.com/en/agents), the CAD tool that turns a
+described part into real geometry, an editable parametric source and a STEP file.
 
-- les six programmes voyagent **dans l'exécutable**, compressés par un LZ77
-  maison (`packaging/installer/lz.h`) et emballés dans une ressource `RCDATA` ;
-- la fenêtre est dessinée par GDI dans un bitmap mémoire : dégradé, trois vagues
-  qui défilent, barres qui rebondissent, barre de progression avec un reflet qui
-  la traverse, pourcentage ;
-- l'extraction tourne sur un fil de travail : l'animation ne s'arrête jamais ;
-- il écrit les fichiers dans `%LOCALAPPDATA%\ApexCore`, crée les raccourcis du
-  menu Démarrer et du bureau (IShellLink) et la ligne « Applications » du
-  registre (`HKCU\...\Uninstall\ApexCore`) ;
-- il copie le même exécutable en `Uninstall.exe` : `--uninstall` retire les
-  raccourcis, la clé de registre et les fichiers, puis le dossier disparaît tout
-  seul (cmd attend la fin du processus) ;
-- `--silent` et `--dir=<chemin>` servent aux scripts et aux tests.
+```sh
+./models/forgent3d_link.sh models/crate.scad   # opens the source in Forgent3D
+./packaging/models/bake_models.sh              # STL -> src/renderer/prop_mesh.h
+```
 
-![Installateur](docs/setup.png)
+The crate is a parametric source (`models/crate.scad`), an STL exported from it,
+and a C++ header written by the baker. The baked mesh answers to `Mesh::Prop` in
+C++ and to the name `crate` in a scene; `ApexDrive` puts three beside the start
+line and `scenes/courtyard.apex` places three in the courtyard. Without the
+header the engine still builds, and the prop simply draws nothing. Details:
+[models/README.md](models/README.md).
 
-macOS et Linux : `.github/workflows/installers.yml` construit et emballe sur les
-runners GitHub — DEB et TGZ sur Ubuntu, ZIP et DMG sur macOS — et publie l'image
-rendue par chaque système.
+## Installers
 
-**Aucune fenêtre ne s'ouvre pour le moment sous macOS et Linux.** La couche
-fenêtre est encore Win32 seulement : ces deux systèmes compilent le même moteur
-avec `src/platform/window_offscreen.cpp`, qui rend dans un tampon mémoire. Les
-programmes tournent, `APEX_SHOT` écrit une image, mais rien ne s'affiche à
-l'écran. Une fenêtre X11 puis Cocoa est la prochaine étape ; le moteur, le rendu
-et les jeux ne changeront pas.
+On Windows, `packaging/installer/build_installer.sh` builds
+`build/ApexCore-Setup.exe` (8.1 MB). It is an installer written by hand, without
+Inno Setup or NSIS:
 
-## Compiler et lancer
+- the programs travel **inside the executable**, compressed by a home-made LZ77
+  (`packaging/installer/lz.h`) and packed into an `RCDATA` resource;
+- the window is drawn by GDI into a memory bitmap: gradient, three scrolling
+  waves, bouncing bars, a progress bar with a highlight crossing it, percentage;
+- extraction runs on a worker thread: the animation never stops;
+- it writes the files into `%LOCALAPPDATA%\ApexCore`, creates the Start Menu and
+  desktop shortcuts (IShellLink) and the "Apps" registry line
+  (`HKCU\...\Uninstall\ApexCore`);
+- it copies the same executable to `Uninstall.exe`: `--uninstall` removes the
+  shortcuts, the registry key and the files, then the folder goes away by itself
+  (cmd waits for the process to end);
+- `--silent` and `--dir=<path>` serve scripts and tests.
 
-Prérequis : CMake ≥ 3.20 et un compilateur C++20. Rien d'autre : pas de paquet
-graphique, pas de SDK.
+![Installer](docs/setup.png)
 
-Sous Windows avec MSYS2 UCRT64 (testé avec g++ 15.2 et CMake 4.2) :
+macOS and Linux: `.github/workflows/installers.yml` builds and packages on the
+GitHub runners — DEB and TGZ on Ubuntu, ZIP and DMG on macOS — and publishes the
+image rendered by each system.
+
+**No window opens yet on macOS and Linux.** The window layer is still Win32
+only: those two systems build the same engine with
+`src/platform/window_offscreen.cpp`, which renders into a memory buffer. The
+programs run, `APEX_SHOT` writes an image, but nothing shows on screen. An X11
+window and then Cocoa is the next step; the engine, the renderer and the games
+will not change.
+
+## Build and run
+
+Requirements: CMake ≥ 3.20 and a C++20 compiler. Nothing else: no graphics
+package, no SDK.
+
+On Windows with MSYS2 UCRT64 (tested with g++ 15.2 and CMake 4.2):
 
 ```sh
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/ApexCore.exe        # démo
-./build/ApexEditor.exe      # éditeur : code à droite, rendu à gauche
+./build/ApexCore.exe        # demo
+./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
-./build/ApexSceneCheck.exe scenes/courtyard.apex   # analyseur, sans fenêtre
+./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
 ./build/ApexPlatformer.exe
 ./build/ApexAimTrainer.exe
 ./build/ApexDrive.exe
 ```
 
-Les cinq exécutables sont aussi lancés par double-clic. Ils sont compilés en
-application fenêtre (`WIN32_EXECUTABLE`, sous-système GUI) : Windows n'ouvre
-aucune console, ni avant ni après le jeu. Rien à garder ouvert, rien à fermer.
-Lancé depuis un terminal, l'affichage de log reste visible dans ce terminal :
-le sous-système ne coupe pas les sorties héritées.
+The five executables also start on a double-click. They are built as window
+programs (`WIN32_EXECUTABLE`, GUI subsystem): Windows opens no console, neither
+before nor after the game. Nothing to keep open, nothing to close. Started from
+a terminal, the log output stays visible in that terminal: the subsystem does
+not cut inherited output.
 
-Seul `ApexSceneCheck` reste un outil console : il imprime les entités et sort.
+Only `ApexSceneCheck` stays a console tool: it prints the entities and exits.
 
-Chaque programme porte l'icône `src/platform/apex.ico` (triangles cyan et blanc
-sur fond bleu nuit), compilée par `src/platform/apex_icon.rc`. Explorer, la
-barre des tâches et les raccourcis de l'installateur montrent la même image.
-Le dessin vient de `src/platform/apex.png`, avec un fond transparent au-delà du
-carré arrondi : aucun liseré blanc autour de l'icône. Le `.ico` reprend cette
-image à sept tailles (16 à 256), en bitmap 32 bits pour que `LoadIcon` la lise,
-et en PNG pour la grande taille.
+Every program carries the `src/platform/apex.ico` icon (cyan and white triangles
+on a dark blue background), compiled by `src/platform/apex_icon.rc`. Explorer,
+the taskbar and the installer shortcuts show the same image. The drawing comes
+from `src/platform/apex.png`, with a transparent background beyond the rounded
+square: no white edge around the icon. The `.ico` takes that image at seven sizes
+(16 to 256), as 32-bit bitmaps so that `LoadIcon` can read it, and as PNG for the
+large size. `packaging/icon/make_icon.ps1` rebuilds it from the PNG, and
+`-Source <file.png>` cuts a new drawing.
 
-Dans l'éditeur, **F5** lance la compilation par `CreateProcess` avec
-`CREATE_NO_WINDOW` et la sortie redirigée vers `build.log` : la compilation ne
-fait pas clignoter de console, ce qui compte maintenant que l'éditeur est un
-programme fenêtre.
+In the editor, **F5** starts the build through `CreateProcess` with
+`CREATE_NO_WINDOW` and the output redirected to `build.log`: building does not
+flash a console, which matters now that the editor is a window program.
 
-La fenêtre se ferme avec la croix, ou avec `Engine::quit()`. Le titre affiche
-`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <état du jeu>`.
+The window closes with the cross, or with `Engine::quit()`. The title shows
+`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`.
 
-Pour une capture reproductible (documentation, test) :
+For a reproducible capture (documentation, test):
 
 ```sh
 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
-APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # temps par phase
-APEX_THREADS=1 ./build/ApexDrive.exe                                            # un seul thread
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
+APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
 ```
 
-Le moteur rend 60 frames, écrit `frame.bmp` (24 bits) et quitte : aucun clic ni
-frappe n'est nécessaire.
+The engine renders 60 frames, writes `frame.bmp` (24 bits) and quits: no click
+and no keystroke needed.
 
-## Le moteur de rendu maison
+## The home-made renderer
 
-Le principe : un **front-end portable** qui ne connaît ni l'OS ni le GPU, et
-deux façons de consommer ses commandes.
+The principle: a **portable front-end** that knows neither the OS nor the GPU,
+and two ways to consume its commands.
 
 ```text
-jeu (API publique)
-   └─ apex::World (SoA)        positions, échelles, rotations, couleurs
-        └─ Renderer            culling + command buffer plat, 0 allocation
-             ├─ backend_cpu    rastraiser logiciel tuilé (implémenté)
-             └─ backend_gpu    module natif D3D11 / Metal / Vulkan (interface prête)
-                  └─ platform  fenêtre + blit (Win32 + GDI, zéro copie)
+game (public API)
+   └─ apex::World (SoA)        positions, scales, rotations, colours
+        └─ Renderer            culling + flat command buffer, 0 allocation
+             ├─ backend_cpu    tiled software rasterizer (implemented)
+             └─ backend_gpu    native D3D11 / Metal / Vulkan module (interface ready)
+                  └─ platform  window + blit (Win32 + GDI, zero copy)
 ```
 
-### Le command buffer
+### The command buffer
 
-Une frame = un tableau plat de commandes, de layout fixe :
+One frame = one flat array of commands, with a fixed layout:
 
-| Commande | Contenu |
+| Command | Content |
 | --- | --- |
-| `Clear` | couleur 0x00RRGGBB |
-| `SetPipeline` | identifiant de pipeline (un seul : opaque, éclairé, texturé) |
-| `DrawIndexed` | offsets de sommets/indices, nombre d'instances, texture, `uvScale`, matrices `mvp` et `model` |
-| `Present` | fin de frame |
+| `Clear` | colour 0x00RRGGBB |
+| `SetPipeline` | pipeline identifier (only one: opaque, lit, textured) |
+| `DrawIndexed` | vertex/index offsets, instance count, texture, `uvScale`, `mvp` and `model` matrices |
+| `Present` | end of frame |
 
-Le CPU et un futur backend GPU lisent **la même structure** : mêmes `Vertex`
-(position, normale, uv = 32 octets), même matrice colonne-major, mêmes
-commandes. Aucune traduction de données entre les deux modes.
+The CPU and a future GPU backend read **the same structure**: same `Vertex`
+(position, normal, uv = 32 bytes), same column-major matrix, same commands. No
+data translation between the two modes.
 
-### Le rastraiser CPU
+### The CPU rasterizer
 
-- **Un thread par cœur.** L'écran est coupé en bandes horizontales, une par
-  thread (main incluse, jusqu'à quatre). Chaque bande possède ses lignes du
-  tampon couleur et du Z-buffer : aucun verrou dans la boucle de pixels, et le
-  rendu suit le nombre de cœurs. `APEX_THREADS=1` force le mode mono-thread
-  pour comparer.
-- **Scissor.** `Engine::setViewport()` limite le rendu 3D à un rectangle. Dans
-  l'éditeur, les panneaux couvrent la moitié de l'écran : leurs pixels ne sont
-  jamais ombrés, ce qui divise le coût du rendu par deux.
-- **Tuiles de 32×32 pixels.** Une tuile = 4 Kio de couleur + 2 Kio de
-  profondeur : elle tient dans le cache L1, le test de profondeur ne sort jamais
-  du cache et aucun verrou n'est nécessaire.
-- **Profondeur 16 bits** : moitié moins de bande passante qu'un Z-buffer 32
-  bits, et 65 536 niveaux suffisent largement en 640×360.
-- **Coordonnées sous-pixel 28.4** : les arêtes sont évaluées en entiers
-  (`edgeFunction`), d'où zéro fissure entre deux triangles voisins.
-- **Clipping du plan proche** en espace homogène (Sutherland-Hodgman contre
-  `w ≥ 0.02`) : un sol de 400 m dont la caméra est à l'intérieur reste dessiné.
-- **Éclairage par pixel** : la normale et la position monde descendent jusqu'au
-  pixel. Une lumière directionnelle, un plancher ambiant modulé par la normale
-  verticale, et un reflet spéculaire (exposant 32) qui suit la courbure de la
-  surface : une sphère de 20 segments a un reflet rond, pas une tache par
-  sommet. Une face plate (sol, mur, boîte) n'a qu'une seule normale : elle est
-  éclairée une fois par triangle, ce qui garde le coût du sol négligeable.
-- **Brouillard par pixel**, calculé depuis la profondeur de vue du pixel : un
-  sol de 400 m dont les coins sont derrière la caméra ne vire pas au bleu.
-- **Correction gamma** en sortie (`sqrt`) : l'éclairage est linéaire, le tampon
-  est sRGB, sinon les textures sombres deviennent noires.
-- **Rastérisation double face** : une face retournée est dessinée, pas ignorée.
+- **One thread per core.** The screen is cut into horizontal bands, one per
+  thread (main thread included, up to four). Each band owns its rows of the
+  colour buffer and of the Z-buffer: no lock in the pixel loop, and rendering
+  follows the number of cores. `APEX_THREADS=1` forces single-thread mode for
+  comparison.
+- **Scissor.** `Engine::setViewport()` limits the 3D render to a rectangle. In
+  the editor, the panels cover half the screen: their pixels are never shaded,
+  which halves the render cost.
+- **32×32 pixel tiles.** One tile = 4 KiB of colour + 2 KiB of depth: it fits in
+  the L1 cache, the depth test never leaves the cache and no lock is needed.
+- **16-bit depth**: half the bandwidth of a 32-bit Z-buffer, and 65 536 levels
+  are plenty at 640×360.
+- **28.4 sub-pixel coordinates**: edges are evaluated in integers
+  (`edgeFunction`), so no crack between two neighbouring triangles.
+- **Near-plane clipping** in homogeneous space (Sutherland-Hodgman against
+  `w ≥ 0.02`): a 400 m floor with the camera inside it stays drawn.
+- **Per-pixel lighting**: the normal and the world position go down to the
+  pixel. One directional light, an ambient floor modulated by the vertical
+  normal, and a specular highlight (exponent 32) that follows the curvature of
+  the surface: a 20-segment sphere has a round highlight, not one spot per
+  vertex. A flat face (floor, wall, box) has a single normal: it is lit once per
+  triangle, which keeps the cost of the floor negligible.
+- **Per-pixel fog**, computed from the view depth of the pixel: a 400 m floor
+  whose corners are behind the camera does not turn blue.
+- **Gamma correction** on output (`sqrt`): lighting is linear, the buffer is
+  sRGB, otherwise dark textures turn black.
+- **Double-sided rasterization**: a flipped face is drawn, not ignored.
 
-### Textures et maillages
+### Textures and meshes
 
-Tout est généré au démarrage, pas de fichier, pas de decodeur d'image :
-un atlas 256×256 de 4×4 tuiles de 64 pixels (blanc, damier, brique, herbe,
-asphalte, métal, cible, bois) et quatre maillages (boîte, sphère, cylindre,
-quad). Le nombre de répétitions d'une texture est envoyé par draw
-(`uvScale` = moitié de la plus grande dimension), donc une route de 60 m
-affiche des texels carrés au lieu d'étirer une seule image.
+Everything is generated at start-up, no file, no image decoder: a 256×256 atlas
+of 4×4 tiles of 64 pixels (white, checker, brick, grass, asphalt, metal, target,
+wood) and four meshes (box, sphere, cylinder, quad). The number of repeats of a
+texture is sent by draw (`uvScale` = half of the largest dimension), so a 60 m
+road shows square texels instead of stretching a single image.
 
-### La fenêtre (seul fichier qui inclut un en-tête système)
+### The window (the only file that includes a system header)
 
-`src/platform/window_win32.cpp` crée la fenêtre avec `CreateWindowEx`, possède
-une section DIB 32 bits **top-down** et dessine dedans. Le rastraiser écrit
-directement dans cette mémoire (zéro copie) ; `StretchDIBits` l'envoie à l'écran
-en la mettant à l'échelle de la fenêtre. Le front-end ne voit que l'interface
-`platform::Window` : porter le moteur sur X11, Wayland, Cocoa ou WASM revient à
-écrire un fichier de cette taille.
+`src/platform/window_win32.cpp` creates the window with `CreateWindowEx`, owns a
+**top-down** 32-bit DIB section and draws into it. The rasterizer writes straight
+into that memory (zero copy); `StretchDIBits` sends it to the screen, scaled to
+the window. The front-end only sees the `platform::Window` interface: porting the
+engine to X11, Wayland, Cocoa or WASM means writing one file of that size.
 
-### Le mode GPU
+### The GPU mode
 
-Le module natif n'est pas encore écrit (`backend_gpu/gpu_backend.cpp` renvoie
-`nullptr`, donc le moteur rend en logiciel). L'interface est en place :
-`create` / `execute` / `present` / `destroy`, alimentée par les mêmes commandes.
-Une implémentation Direct3D 11 sur Windows (ou Metal sur Apple, Vulkan sous
-Linux) se branche sans toucher au moteur ni aux jeux, avec un repli automatique
-sur le CPU si le device refuse de se créer.
+The native module is not written yet (`backend_gpu/gpu_backend.cpp` returns
+`nullptr`, so the engine renders in software). The interface is in place:
+`create` / `execute` / `present` / `destroy`, fed by the same commands. A
+Direct3D 11 implementation on Windows (or Metal on Apple, Vulkan on Linux) plugs
+in without touching the engine or the games, with an automatic fallback to the
+CPU when the device refuses to be created.
 
-## Utiliser le moteur
+## Using the engine
 
-L'API publique tient dans `include/apex/ApexCore.h`. Copie
-`src/demo/DemoGame.cpp` pour commencer.
+The public API fits in `include/apex/ApexCore.h`. Copy
+`src/demo/DemoGame.cpp` to start.
 
 ```cpp
 #include "apex/ApexCore.h"
 
-class MaScene final : public apex::Game {
+class MyScene final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override {
         engine.camera().lookFrom(apex::Vec3(0.0f, 12.0f, 22.0f),
@@ -416,115 +437,115 @@ private:
 
 int main() {
     apex::Config config;
-    config.title = "Ma scene";
-    config.renderWidth = 640;   // résolution interne du rastraiser
+    config.title = "My scene";
+    config.renderWidth = 640;   // internal resolution of the rasterizer
     config.renderHeight = 360;
     apex::Engine engine;
     if (!engine.init(config)) return 1;
-    MaScene scene;
+    MyScene scene;
     const bool ran = engine.run(scene);
     engine.shutdown();
     return ran ? 0 : 1;
 }
 ```
 
-| Élément | Rôle |
+| Element | Role |
 | --- | --- |
-| `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
+| `apex::Config` | title, window size, internal resolution, capacity, arena size |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
 | `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
-| `apex::World` | `spawn(mesh, position, taille)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
-| `apex::Camera` | `lookFrom(position, cible)`, `setPerspective(fov)`, `setOrthographic(demi-hauteur)` |
+| `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
+| `apex::Camera` | `lookFrom(position, target)`, `setPerspective(fov)`, `setOrthographic(halfHeight)` |
 | `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad`, `CarBody`, `CarCanopy` |
 | `apex::Texture` | `White`, `Checker`, `Brick`, `Grass`, `Asphalt`, `Metal`, `Target`, `Wood` |
-| `apex::Vec2` / `Vec3` / `Mat4` | maths maison : produits, normalisation, `perspective`, `orthographic`, `lookAt` |
+| `apex::Vec2` / `Vec3` / `Mat4` | home-made maths: products, normalisation, `perspective`, `orthographic`, `lookAt` |
 
-Règles dans les rappels :
+Rules in the callbacks:
 
-- `onFixedUpdate` reçoit toujours `1/60` s. Ne lis pas l'horloge : le moteur
-  fournit le temps, la simulation reste reproductible.
-- Aucune allocation : pas de `new`, `malloc`, `std::vector` ni `std::string`.
-  La capacité est fixée dans `Config`, `spawn()` refuse au-delà.
-- Une entité = un maillage, une échelle (1 = une unité), une couleur et une
-  texture. On construit un objet complexe en assemblant plusieurs entités.
+- `onFixedUpdate` always receives `1/60` s. Do not read the clock: the engine
+  provides the time, the simulation stays reproducible.
+- No allocation: no `new`, `malloc`, `std::vector` or `std::string`. The
+  capacity is set in `Config`, `spawn()` refuses beyond it.
+- One entity = one mesh, one scale (1 = one unit), one colour and one texture.
+  You build a complex object by assembling several entities.
 
-Pour lier le moteur à un autre projet :
+To link the engine to another project:
 
 ```cmake
-add_subdirectory(chemin/vers/ApexCore)
-target_link_libraries(MonJeu PRIVATE apexcore)
+add_subdirectory(path/to/ApexCore)
+target_link_libraries(MyGame PRIVATE apexcore)
 ```
 
-## Mémoire et déterminisme
+## Memory and determinism
 
-- **Une allocation système au démarrage** : l'arène réserve `Config::arenaBytes`
-  (4 Mio par défaut, 6 Mio pour l'éditeur). Géométrie, atlas, command buffer,
-  tableaux du monde et Z-buffer sont découpés dedans. Le processus complet
-  tourne à 6,6 Mo privés pour la conduite.
-- **Zéro allocation par frame** : la boucle ne fait que des écritures dans des
-  tableaux pré-alloués. Le titre est formaté dans un tampon de pile.
-- **Structure of Arrays** : une entité = 16 mots de 4 octets (64 octets) répartis
-  en tableaux contigus (positions, échelles, rotations, couleurs, état
-  précédent). 1024 entités = 64 Kio, parcourus en ligne droite.
-- **Pas fixe 60 Hz** (`kFixedTimestep = 1/60`), rendu non borné. Le temps mural
-  est accumulé puis consommé par tranches exactes, `alpha` interpole l'état
-  visuel entre deux pas, et le delta est plafonné à 250 ms.
-- **Aucun shader compilé à l'exécution** : il n'y a pas de shader du tout.
+- **One system allocation at start-up**: the arena reserves `Config::arenaBytes`
+  (4 MiB by default, 6 MiB for the editor). Geometry, atlas, command buffer,
+  world arrays and Z-buffer are cut from it. The whole process runs at 6.6 MB
+  private for driving.
+- **Zero allocation per frame**: the loop only writes into pre-allocated arrays.
+  The title is formatted in a stack buffer.
+- **Structure of Arrays**: one entity = 16 words of 4 bytes (64 bytes) spread
+  over contiguous arrays (positions, scales, rotations, colours, previous state).
+  1024 entities = 64 KiB, walked in a straight line.
+- **Fixed 60 Hz step** (`kFixedTimestep = 1/60`), unbounded render. Wall time is
+  accumulated then consumed in exact slices, `alpha` interpolates the visual
+  state between two steps, and the delta is capped at 250 ms.
+- **No shader compiled at run time**: there is no shader at all.
 
-## État des vérifications
+## Verification status
 
-- Compilation Windows complète (MSYS2 UCRT64, g++ 15.2, CMake 4.2, Ninja) en
-  `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
-  avertissement.
-- Les cinq exécutables tournent en mode CPU sur la machine de test, en
-  640×360, avec le pool de threads (fenêtre au premier plan) : **100 i/s** pour
-  la conduite, 78 pour la démo, 128 pour l'aim trainer, 451 pour la plateforme
-  (peu de pixels, caméra orthographique). Le rastraiser prend 10 ms par frame
-  dans la conduite, la construction des commandes 0,03 ms.
-- L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net) :
-  **49 i/s**, dont 16 ms de rastraiser (le scissor ne dessine que le viewport)
-  et 4 ms d'interface GDI. Une image de référence : `APEX_PROFILE=1` imprime
-  le temps de chaque phase.
-- Mémoire du processus : 6,6 Mo privés pour la conduite, 11,3 Mo pour
-  l'éditeur (arène de 4 Mio, 6 Mio pour l'éditeur). L'arène entière est allouée
-  une fois et découpée, il n'y a aucun `malloc` dans la boucle.
-- Éditeur vérifié par messages, sans toucher au pointeur : un clic à la ligne 6
-  colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
-  `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
-- Éditeur de code vérifié par messages : `ApexEditor.exe src/games/Drive.cpp`
-  ouvre `Drive.cpp` dans son onglet, garde la scène par défaut dans le viewport
-  (7 entités), `Ctrl+S` réécrit le fichier et `F5` lance la compilation
-  (`build ok` dans la barre d'état, `build.log` = `ninja: no work to do`).
-- Annulation vérifiée par messages, jamais à la souris : trois lettres tapées
-  puis `Ctrl+Z` ramènent `Drive.cpp` à son empreinte SHA-256 d'origine, `Ctrl+Y`
-  les remet, et l'historique reste propre à chaque onglet.
-- Paires vérifiées : `(` donne `()`, `{` puis `Entrée` puis `x` donnent
-  `{\n  x`, `Ctrl+Début` place le curseur en tête du fichier.
-- Patchs vérifiés : `APEX_PROFILE=1` imprime `0 tesselles, 2 en cache` sur une
-  image immobile, et la capture de la conduite montre les deux collines lisses.
-- Icône vérifiée : `ExtractAssociatedIcon` sur `ApexDrive.exe` rend bien le
-  triangle cyan, et les six exécutables sont en sous-système GUI sauf
-  `ApexSceneCheck` (outil console).
-- Compilation silencieuse vérifiée : F5 dans l'éditeur écrit
-  `ninja: no work to do.` dans `build.log` sans ouvrir de console.
-- Installateur vérifié de bout en bout : `--silent --dir=...` pose huit fichiers,
-  la clé de registre et trois raccourcis ; l'éditeur installé capture une image ;
-  `Uninstall.exe --uninstall --silent` retire le dossier, la clé et les
-  raccourcis. La fenêtre animée a été capturée en cours d'installation.
-- Analyseur de scène vérifié sur `scenes/courtyard.apex` : 20 entités, 33
-  lignes, 0 ligne invalide, affichées par `ApexSceneCheck` sans fenêtre et
-  ouvertes dans l'éditeur par `APEX_SCENE`, sans une frappe.
-- Double-clic vérifié depuis l'Explorateur : les cinq exécutables restent
-  ouverts (aucune DLL manquante, `objdump` ne montre que les DLL système).
-- Images vérifiées : `docs/*.png` sortent du tampon du moteur (`APEX_SHOT`) et
-  montrent l'herbe, l'asphalte, les briques, les roues, les cibles, les reflets
-  du métal, la barre de titre de l'éditeur et le texte coloré du panneau de
-  code.
-- Le mode GPU natif n'existe pas encore : tout passe par le rastraiser CPU.
+- Full Windows build (MSYS2 UCRT64, g++ 15.2, CMake 4.2, Ninja) with
+  `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`: zero error, zero
+  warning.
+- The five executables run in CPU mode on the test machine, at 640×360, with the
+  thread pool (window in the foreground): **100 fps** for driving, 78 for the
+  demo, 128 for the aim trainer, 451 for the platformer (few pixels,
+  orthographic camera). The rasterizer takes 10 ms per frame in driving, command
+  building 0.03 ms.
+- The editor renders at 1280×720 without scaling (the text stays sharp):
+  **49 fps**, of which 16 ms of rasterizer (the scissor only draws the viewport)
+  and 4 ms of GDI interface. A reference image: `APEX_PROFILE=1` prints the time
+  of each phase.
+- Process memory: 6.6 MB private for driving, 11.3 MB for the editor (4 MiB
+  arena, 6 MiB for the editor). The whole arena is allocated once and cut up,
+  there is no `malloc` in the loop.
+- Editor checked by messages, without touching the pointer: a click at line 6
+  column 8 in the code panel, then `down arrow`, gives `Ligne 7, Col 8` in the
+  status bar (window screenshot).
+- Code editor checked by messages: `ApexEditor.exe src/games/Drive.cpp` opens
+  `Drive.cpp` in its tab, keeps the default scene in the viewport (7 entities),
+  `Ctrl+S` rewrites the file and `F5` starts the build (`build ok` in the status
+  bar, `build.log` = `ninja: no work to do`).
+- Undo checked by messages, never with the mouse: three typed letters then
+  `Ctrl+Z` bring `Drive.cpp` back to its original SHA-256, `Ctrl+Y` puts them
+  back, and the history stays per tab.
+- Pairs checked: `(` gives `()`, `{` then `Enter` then `x` give `{\n  x`,
+  `Ctrl+Home` puts the cursor at the top of the file.
+- Patches checked: `APEX_PROFILE=1` prints `0 tesselles, 2 en cache` on a still
+  image, and the driving capture shows the two smooth hills.
+- Icon checked: `ExtractAssociatedIcon` on `ApexDrive.exe` returns the cyan
+  triangle, the corners of every size are transparent, and the six executables
+  are GUI subsystem except `ApexSceneCheck` (console tool).
+- Silent build checked: F5 in the editor writes `ninja: no work to do.` into
+  `build.log` without opening a console.
+- Installer checked end to end: `--silent --dir=...` writes eight files, the
+  registry key and three shortcuts; the installed editor captures an image;
+  `Uninstall.exe --uninstall --silent` removes the folder, the key and the
+  shortcuts. The animated window was captured during installation.
+- Scene parser checked on `scenes/courtyard.apex`: 20 entities, 33 lines, 0
+  malformed line, printed by `ApexSceneCheck` without a window and opened in the
+  editor by `APEX_SCENE`, without a keystroke.
+- Double-click checked from Explorer: the five executables stay open (no missing
+  DLL, `objdump` shows system DLLs only).
+- Images checked: `docs/*.png` come out of the engine buffer (`APEX_SHOT`) and
+  show the grass, the asphalt, the bricks, the wheels, the targets, the metal
+  highlights, the editor title bar and the coloured text of the code panel.
+- The native GPU mode does not exist yet: everything goes through the CPU
+  rasterizer.
 
-## Étape suivante
+## Next step
 
-Écrire `backend_gpu/gpu_backend.cpp` pour Windows (Direct3D 11), puis Apple
-(Metal) et Linux (Vulkan), sur l'interface déjà en place. Ensuite : pool de
-threads sur les tuiles (les tuiles sont déjà indépendantes), et culling par
-volume englobant plutôt que par centre.
+Write `backend_gpu/gpu_backend.cpp` for Windows (Direct3D 11), then Apple
+(Metal) and Linux (Vulkan), on the interface already in place. Then: a thread
+pool over the tiles (the tiles are already independent), and culling by bounding
+volume rather than by centre.
