@@ -80,6 +80,30 @@ void checkHeldSpace()
     expect(jumps == 1u, "jump: holding Space jumps once, not again on landing");
 }
 
+void checkLook()
+{
+    gamelogic::Look look;
+    look.move(100.0f, 0.0f, 0.0022f);
+    expect(near(look.yaw, 0.22f), "look: 100 px to the right turns the view by 0.22 rad");
+
+    look.move(0.0f, -100.0f, 0.0022f);
+    expect(near(look.pitch, 0.22f), "look: moving the mouse up raises the pitch");
+
+    // A long flick up then down stops at the limits instead of flipping over.
+    for (int i = 0; i < 100; ++i) {
+        look.move(0.0f, -200.0f, 0.0022f);
+    }
+    expect(near(look.pitch, look.pitchLimit), "look: the pitch stops at the top limit");
+
+    for (int i = 0; i < 100; ++i) {
+        look.move(0.0f, 200.0f, 0.0022f);
+    }
+    expect(near(look.pitch, -look.pitchLimit), "look: the pitch stops at the bottom limit");
+
+    look.reset();
+    expect(near(look.yaw, 0.0f) && near(look.pitch, 0.0f), "look: a restart puts the view back");
+}
+
 void checkAim()
 {
     gamelogic::AimStats stats;
@@ -178,6 +202,7 @@ int main()
     checkJumpBuffer();
     checkCoyote();
     checkHeldSpace();
+    checkLook();
     checkAim();
     checkLaps();
 
