@@ -20,6 +20,7 @@
 #include "core/types.h"
 #include "core/world.h"
 #include "renderer/mesh.h"
+#include "renderer/patch.h"
 
 namespace apex {
 
@@ -29,13 +30,21 @@ using Texture = renderer::TextureId;
 
 // Virtual key codes, the same values the Win32 window reports.
 enum class Key : int {
-    Escape = 0x1B,
+    Tab = 0x09,
+    Enter = 0x0D,
+    Shift = 0x10,
     Control = 0x11,
+    Escape = 0x1B,
     Space = 0x20,
+    PageUp = 0x21,
+    PageDown = 0x22,
+    End = 0x23,
+    Home = 0x24,
     Left = 0x25,
     Up = 0x26,
     Right = 0x27,
     Down = 0x28,
+    Delete = 0x2E,
     A = 0x41,
     B = 0x42,
     D = 0x44,
@@ -44,6 +53,8 @@ enum class Key : int {
     R = 0x52,
     S = 0x53,
     W = 0x57,
+    Y = 0x59,
+    Z = 0x5A,
     F4 = 0x73,
     F5 = 0x74,
     F6 = 0x75,
@@ -115,6 +126,9 @@ public:
 
     [[nodiscard]] World &world() noexcept;
     [[nodiscard]] Camera &camera() noexcept;
+    // Smooth surfaces: Bezier patches are tessellated once, cached, and drawn
+    // with the same triangle path as the meshes. Add patches in onStart().
+    [[nodiscard]] renderer::PatchScene &patches() noexcept;
 
     void setClearColor(Vec3 rgb) noexcept;
     void setStatus(const char *text) noexcept;
