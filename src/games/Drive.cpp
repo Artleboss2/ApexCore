@@ -49,7 +49,10 @@ private:
     apex::u32 chassis_ = apex::World::kInvalidEntity;
     apex::u32 cabin_ = apex::World::kInvalidEntity;
     apex::u32 hood_ = apex::World::kInvalidEntity;
-    apex::u32 trunk_ = apex::World::kInvalidEntity;
+    apex::    u32 trunk_ = apex::World::kInvalidEntity;
+    apex::u32 roof_ = apex::World::kInvalidEntity;
+    apex::u32 windshield_ = apex::World::kInvalidEntity;
+    apex::u32 rearWindow_ = apex::World::kInvalidEntity;
     apex::u32 headlight_[2]{};
     apex::u32 taillight_[2]{};
     apex::u32 wheel_[4]{};
@@ -147,6 +150,18 @@ void Drive::onStart(apex::Engine &engine) noexcept
     trunk_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.88f, z_ - 1.62f), apex::Vec3(0.95f, 0.24f, 1.78f),
                   apex::Vec3(0.78f, 0.10f, 0.08f), apex::Texture::Metal);
 
+    // Glass and roof break the box silhouette: a raked windshield, a sloped
+    // rear window and a thin painted roof read as a car, not as a crate.
+    roof_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.47f, z_ - 0.16f),
+                 apex::Vec3(1.62f, 0.10f, 1.28f), apex::Vec3(0.78f, 0.10f, 0.08f),
+                 apex::Texture::Metal);
+    windshield_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.24f, z_ + 0.62f),
+                       apex::Vec3(1.58f, 0.62f, 0.06f), apex::Vec3(0.10f, 0.13f, 0.16f),
+                       apex::Texture::Metal);
+    rearWindow_ = part(apex::Mesh::Box, apex::Vec3(x_, 1.26f, z_ - 0.92f),
+                       apex::Vec3(1.52f, 0.56f, 0.06f), apex::Vec3(0.10f, 0.13f, 0.16f),
+                       apex::Texture::Metal);
+
     for (int i = 0; i < 2; ++i) {
         const apex::f32 side = i == 0 ? -0.58f : 0.58f;
         headlight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.74f, z_ + 2.08f),
@@ -190,6 +205,12 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
     place(cabin_, 0.0f, -0.10f, 1.16f);
     place(hood_, 0.0f, 1.45f, 0.84f);
     place(trunk_, 0.0f, -1.62f, 0.88f);
+    place(roof_, 0.0f, -0.16f, 1.47f);
+    place(windshield_, 0.0f, 0.62f, 1.24f);
+    place(rearWindow_, 0.0f, -0.92f, 1.26f);
+    // Rake: the top of each window leans back over the cabin.
+    world.setRotationX(windshield_, -0.38f);
+    world.setRotationX(rearWindow_, 0.34f);
     place(headlight_[0], -0.58f, 2.08f, 0.74f);
     place(headlight_[1], 0.58f, 2.08f, 0.74f);
     place(taillight_[0], -0.58f, -2.08f, 0.78f);
