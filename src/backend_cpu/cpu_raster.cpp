@@ -382,12 +382,14 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
     const Vec3 light = normalize(Vec3(kLightX, kLightY, kLightZ));
 
     for (u32 i = 0; i + 2 < command.indexCount; i += 3) {
-        const u32 i0 = job.geometry->indices[command.firstIndex + i + 0];
-        const u32 i1 = job.geometry->indices[command.firstIndex + i + 1];
-        const u32 i2 = job.geometry->indices[command.firstIndex + i + 2];
+        // Base vertex: baked meshes store absolute indices (base 0), a cached
+        // Bezier patch stores its topology once per resolution and points at its
+        // own vertex slice with firstVertex, like a base-vertex draw.
+        const u32 base = command.firstVertex;
+        const u32 i0 = job.geometry->indices[command.firstIndex + i + 0] + base;
+        const u32 i1 = job.geometry->indices[command.firstIndex + i + 1] + base;
+        const u32 i2 = job.geometry->indices[command.firstIndex + i + 2] + base;
 
-        // Indices are absolute into the global vertex array, so firstVertex is
-        // only metadata for a GPU backend's base-vertex call.
         const renderer::Vertex *v[3] = {&job.geometry->vertices[i0],
                                         &job.geometry->vertices[i1],
                                         &job.geometry->vertices[i2]};
