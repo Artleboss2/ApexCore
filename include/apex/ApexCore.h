@@ -95,6 +95,12 @@ public:
 
     void setMouseCaptured(bool captured) noexcept;
     [[nodiscard]] Vec2 mouseDelta() const noexcept;
+    // Cursor position in back-buffer pixels: compare it with the coordinates
+    // given to fillRect and drawText (editor, clickable HUD).
+    [[nodiscard]] Vec2 mousePosition() const noexcept;
+    // Where the last press happened, in the same pixels. Use it with
+    // mouseClicked(): the click keeps the coordinates it was born with.
+    [[nodiscard]] Vec2 mouseClickPosition() const noexcept;
     [[nodiscard]] bool isMouseDown(MouseButton button) const noexcept;
     [[nodiscard]] bool mouseClicked(MouseButton button) const noexcept;
 
