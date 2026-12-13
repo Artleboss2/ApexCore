@@ -55,7 +55,7 @@ Tres consecuencias, que se convirtieron en las reglas del proyecto:
 | Ejecutable | Tipo | Controles |
 | --- | --- | --- |
 | `ApexPlatformer` | plataformas 2D, cámara ortográfica, colisiones AABB, gravedad, salto, monedas, bandera de meta | A/D o flechas, Espacio para saltar, R para reiniciar |
-| `ApexAimTrainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, R para reiniciar |
+| `ApexAimTrainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, R para reiniciar, Escape libera el puntero |
 | `ApexDrive` | simulador de conducción 3D: modelo de bicicleta (distancia entre ejes, dirección, fuerza del motor, resistencia), pista ovalada, bordillos, luces de freno, cronómetro de vuelta | W/S acelerar y frenar, A/D girar, R para reiniciar |
 
 El personaje del juego de plataformas es un conjunto de siete cajas texturizadas
