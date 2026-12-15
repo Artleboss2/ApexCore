@@ -350,32 +350,89 @@ data translation between the two modes.
 ### The CPU rasterizer
 
 - **One thread per core.** The screen is cut into horizontal bands, one per
-  thread (main thread included, up to four). Each band owns its rows of the
+  thread (main thread included, up to sixteen). Each band owns its rows of the
   colour buffer and of the Z-buffer: no lock in the pixel loop, and rendering
   follows the number of cores. `APEX_THREADS=1` forces single-thread mode for
   comparison.
 - **Scissor.** `Engine::setViewport()` limits the 3D render to a rectangle. In
   the editor, the panels cover half the screen: their pixels are never shaded,
   which halves the render cost.
-- **32×32 pixel tiles.** One tile = 4 KiB of colour + 2 KiB of depth: it fits in
-  the L1 cache, the depth test never leaves the cache and no lock is needed.
 - **16-bit depth**: half the bandwidth of a 32-bit Z-buffer, and 65 536 levels
   are plenty at 640×360.
 - **28.4 sub-pixel coordinates**: edges are evaluated in integers
   (`edgeFunction`), so no crack between two neighbouring triangles.
+- **Plane-equation interpolation.** Depth, 1/w, texture coordinates, normals and
+  world position are planes in screen space: the pixel loop only adds, it never
+  rebuilds a barycentric sum.
+- **Exact row spans.** A row walks the pixels the triangle really covers, not
+  its bounding box, so a sphere made of 480 small triangles does not scan ten
+  times its own area.
+- **Flat fast path.** A floor, a wall or a box has one normal per triangle: it is
+  lit once, and the light is folded into the sRGB curve (`sqrt`). The pixel then
+  costs one integer multiply per channel, one texture fetch and one depth test:
+  no division, no square root and no lookup table in the loop.
+- **Per-pixel lighting on curved faces.** Spheres, cylinders and car shells
+  interpolate the normal and the world position and run the highlight (exponent
+  32) per pixel, so a 20-segment sphere still reads as round metal.
+- **Back face culling of closed solids** (box, sphere, cylinder, baked prop):
+  half of a sphere's triangles never reach the pixel stage. Quads, car shells
+  and Bezier patches stay two-sided, because a player may look at them from
+  behind.
 - **Near-plane clipping** in homogeneous space (Sutherland-Hodgman against
   `w ≥ 0.02`): a 400 m floor with the camera inside it stays drawn.
-- **Per-pixel lighting**: the normal and the world position go down to the
-  pixel. One directional light, an ambient floor modulated by the vertical
-  normal, and a specular highlight (exponent 32) that follows the curvature of
-  the surface: a 20-segment sphere has a round highlight, not one spot per
-  vertex. A flat face (floor, wall, box) has a single normal: it is lit once per
-  triangle, which keeps the cost of the floor negligible.
 - **Per-pixel fog**, computed from the view depth of the pixel: a 400 m floor
-  whose corners are behind the camera does not turn blue.
+  whose corners are behind the camera does not turn blue. A face that stays
+  inside one fog band pays nothing for it.
+- **Texture repeats with a world size**, not a fraction of the object: a brick
+  is a brick on a 1 m crate and on a 40 m wall. A flat face takes its UV from
+  the world position, so no face is stretched, and past 2 repeats the detail
+  fades into the average colour of the tile, which stops a distant floor from
+  turning into diagonal bands.
+- **Perspective-correct texturing**, with a 2×2 average when a face draws its
+  texture smaller than a pixel: a distant tiled ground does not sparkle.
+- **Linear depth** in `u16` (3.8 mm steps over 250 m) instead of NDC z, whose
+  levels all sit near the eye: the road stays on the ground and the hills stay
+  on the grass.
 - **Gamma correction** on output (`sqrt`): lighting is linear, the buffer is
   sRGB, otherwise dark textures turn black.
-- **Double-sided rasterization**: a flipped face is drawn, not ignored.
+
+### Frame budget
+
+`APEX_BENCH` renders a fixed number of frames **without the window blit** and
+prints the time. Windows presents a window at the monitor rate, so a fast
+renderer still shows 60 fps on screen; the bench is the number to compare with a
+16.6 ms frame budget.
+
+```text
+APEX_BENCH=200 ./build/ApexDrive.exe
+[bench] 200 frames | build 0.02 ms | raster 5.60 ms | total 5.62 ms |
+        178 fps render | 2169 triangles, 273663 pixels |
+        render 640x360, 4 threads
+```
+
+Same machine (4 cores, 640×360, four render threads):
+
+| Scene | Triangles | Pixels | Frame | Render fps |
+| --- | --- | --- | --- | --- |
+| `ApexDrive` | 2 169 | 273 663 | 5.60 ms | 178 |
+| `ApexAimTrainer` | 2 595 | 173 423 | 4.22 ms | 237 |
+| `ApexPlatformer` | 108 | 18 573 | 0.46 ms | 2 140 |
+| `ApexCore` demo (96 objects) | 9 511 | 230 139 | 9.34 ms | 107 |
+
+A 60 fps frame has 16.6 ms. The driving scene spends 5.6 ms, so it has 3×
+headroom to add objects, effects or a larger render size. `APEX_PROFILE=1` prints
+the same counters, with the time of each phase. Best of three runs on a machine
+at 5 % load; the pixel counts are a little higher than the screen, because the
+grass under the road is still drawn.
+
+**What this does not do.** A triple-A frame is millions of triangles, several
+gigabytes of textures and thousands of shader programs; it needs a GPU and its
+memory. A CPU rasterizer with a 4 MiB arena, one light and no shaders cannot
+render that at 60 fps, whatever the resolution. ApexCore targets small, stylised
+scenes: a few thousand triangles, a handful of 64 px textures, one light.
+Inside that budget it is small (6.6 MB private), deterministic and starts in a
+few milliseconds. It holds 500 fps or more on scenes of a few hundred
+triangles, and 178–237 fps on the two 3D games.
 
 ### Textures and meshes
 
@@ -500,14 +557,16 @@ target_link_libraries(MyGame PRIVATE apexcore)
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`: zero error, zero
   warning.
 - The five executables run in CPU mode on the test machine, at 640×360, with the
-  thread pool (window in the foreground): **100 fps** for driving, 78 for the
-  demo, 128 for the aim trainer, 451 for the platformer (few pixels,
-  orthographic camera). The rasterizer takes 10 ms per frame in driving, command
-  building 0.03 ms.
+  thread pool: **178 fps of render for driving**, 107 for the demo, 237 for the
+  aim trainer, 2 140 for the platformer (108 triangles, orthographic camera).
+  Measured by `APEX_BENCH=200`, which skips the window blit: on screen the window
+  is presented at the monitor rate. The rasterizer takes 5.6 ms per frame in
+  driving, command building 0.02 ms. Scenes are captured without a window with
+  `APEX_OFFSCREEN=1 APEX_SHOT=out.bmp`.
 - The editor renders at 1280×720 without scaling (the text stays sharp):
-  **49 fps**, of which 16 ms of rasterizer (the scissor only draws the viewport)
-  and 4 ms of GDI interface. A reference image: `APEX_PROFILE=1` prints the time
-  of each phase.
+  **10.4 ms of rasterizer** (the scissor only draws the viewport) and 8.3 ms of
+  GDI interface, about 53 fps. A reference image: `APEX_PROFILE=1` prints the
+  time of each phase.
 - Process memory: 6.6 MB private for driving, 11.3 MB for the editor (4 MiB
   arena, 6 MiB for the editor). The whole arena is allocated once and cut up,
   there is no `malloc` in the loop.
