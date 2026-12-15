@@ -18,7 +18,8 @@
 namespace {
 
 constexpr apex::u32 kEntityCapacity = 256;
-constexpr apex::u32 kRoadTiles = 72;
+// Segments of the oval: used by the baked track mesh and by the kerbs.
+constexpr apex::u32 kRoadTiles = 96;
 constexpr apex::f32 kRadiusX = 46.0f;
 constexpr apex::f32 kRadiusZ = 31.0f;
 constexpr apex::f32 kRoadWidth = 8.0f;
@@ -39,9 +40,12 @@ void addMound(apex::Engine &engine, apex::Vec3 centre, apex::f32 width, apex::f3
             const apex::f32 across = static_cast<apex::f32>(b) / 3.0f - 0.5f;
             const apex::f32 along = static_cast<apex::f32>(a) / 3.0f - 0.5f;
             const apex::f32 wobble = 0.85f + apex::hash01(a * 4u + b, salt) * 0.30f;
+            // The border of the patch sits 3 cm above the ground: two surfaces
+            // at exactly the same height would fight for the same pixels and
+            // flicker as the camera moves.
             patch.control[a * 4u + b] =
                 apex::Vec3(centre.x + across * width,
-                           centre.y + height * shape[a] * shape[b] * wobble,
+                           centre.y + 0.03f + height * shape[a] * shape[b] * wobble,
                            centre.z + along * depth);
         }
     }
@@ -121,10 +125,18 @@ void Drive::onStart(apex::Engine &engine) noexcept
                                   apex::Vec3(400.0f, 1.0f, 400.0f),
                                   apex::Vec3(0.80f, 0.88f, 0.78f), apex::Texture::Grass);
 
-    // Oval asphalt track, each tile rotated to its tangent.
-    const apex::f32 tileLength = (2.0f * apex::kPi * 0.5f * (kRadiusX + kRadiusZ) /
-                                  static_cast<apex::f32>(kRoadTiles)) * 1.20f;
-    for (apex::u32 i = 0; i < kRoadTiles; ++i) {
+    // Oval asphalt track: one ribbon mesh, baked at these radii (see
+    // renderer/mesh.cpp). The surface is continuous, so there is no joint and no
+    // dark seam, and the road costs one layer of pixels instead of two.
+    part(apex::Mesh::Track, apex::Vec3(0.0f), apex::Vec3(1.0f),
+         apex::Vec3(0.95f, 0.95f, 0.95f), apex::Texture::Asphalt);
+
+    // Kerbs: red and white blocks on both edges, one every fourth segment. Each
+    // is shorter than the gap to the next, so no two of them fight in depth.
+    const apex::f32 segmentLength = (2.0f * apex::kPi * 0.5f * (kRadiusX + kRadiusZ)) /
+                                    static_cast<apex::f32>(kRoadTiles);
+    const apex::f32 kerbLength = segmentLength * 4.0f * 0.9f;
+    for (apex::u32 i = 0; i < kRoadTiles; i += 4u) {
         const apex::f32 t = (2.0f * apex::kPi * static_cast<apex::f32>(i)) /
                             static_cast<apex::f32>(kRoadTiles);
         const apex::f32 px = std::cos(t) * kRadiusX;
@@ -132,37 +144,29 @@ void Drive::onStart(apex::Engine &engine) noexcept
         const apex::f32 tx = -kRadiusX * std::sin(t);
         const apex::f32 tz = kRadiusZ * std::cos(t);
         const apex::f32 yaw = std::atan2(-tz, tx);
-
-        const apex::u32 tile = part(apex::Mesh::Box, apex::Vec3(px, 0.02f, pz),
-                                    apex::Vec3(tileLength, 0.08f, kRoadWidth),
-                                    apex::Vec3(0.95f, 0.95f, 0.95f), apex::Texture::Asphalt);
-        world.setRotationY(tile, yaw);
-
-        // Kerbs: red and white blocks on both edges, every fourth tile. They sit
-        // on the ellipse normal, so they follow the curve instead of scaling.
-        if ((i % 4u) == 0u) {
-            const apex::f32 nx = px / (kRadiusX * kRadiusX);
-            const apex::f32 nz = pz / (kRadiusZ * kRadiusZ);
-            const apex::f32 invNormal = 1.0f / std::sqrt(nx * nx + nz * nz);
-            const apex::f32 offset = kRoadWidth * 0.5f + 0.45f;
-            for (int edge = 0; edge < 2; ++edge) {
-                const apex::f32 sign = edge == 0 ? 1.0f : -1.0f;
-                const apex::f32 kx = px + nx * invNormal * offset * sign;
-                const apex::f32 kz = pz + nz * invNormal * offset * sign;
-                const apex::u32 kerb = part(
-                    apex::Mesh::Box, apex::Vec3(kx, 0.10f, kz),
-                    apex::Vec3(tileLength * 1.1f, 0.18f, 0.45f),
-                    edge == 0 ? apex::Vec3(0.90f, 0.25f, 0.22f) : apex::Vec3(0.95f, 0.95f, 0.95f),
-                    apex::Texture::White);
-                world.setRotationY(kerb, yaw);
-            }
+        const apex::f32 nx = px / (kRadiusX * kRadiusX);
+        const apex::f32 nz = pz / (kRadiusZ * kRadiusZ);
+        const apex::f32 invNormal = 1.0f / std::sqrt(nx * nx + nz * nz);
+        // Half the track plus half a kerb: the kerb sits on the asphalt edge.
+        const apex::f32 offset = 4.5f;
+        for (int edge = 0; edge < 2; ++edge) {
+            const apex::f32 sign = edge == 0 ? 1.0f : -1.0f;
+            const apex::f32 kx = px + nx * invNormal * offset * sign;
+            const apex::f32 kz = pz + nz * invNormal * offset * sign;
+            const apex::u32 kerb = part(
+                apex::Mesh::Box, apex::Vec3(kx, 0.10f, kz),
+                apex::Vec3(kerbLength, 0.18f, 0.45f),
+                edge == 0 ? apex::Vec3(0.90f, 0.25f, 0.22f) : apex::Vec3(0.95f, 0.95f, 0.95f),
+                apex::Texture::White);
+            world.setRotationY(kerb, yaw);
         }
     }
     (void)ground;
 
-    // Start line.
-    part(apex::Mesh::Box, apex::Vec3(kRadiusX, 0.09f, 0.0f),
-         apex::Vec3(1.1f, 0.10f, kRoadWidth), apex::Vec3(0.96f, 0.96f, 0.90f),
+    // Start line: across the track, not along it. At the right end of the oval
+    // the road runs on Z, so the stripe is 8 m on X and 1.1 m on Z.
+    part(apex::Mesh::Box, apex::Vec3(kRadiusX, 0.062f, 0.0f),
+         apex::Vec3(kRoadWidth, 0.02f, 1.1f), apex::Vec3(0.86f, 0.86f, 0.82f),
          apex::Texture::White);
 
     // Crates beside the start line, on the inside of the track: the model baked
@@ -183,7 +187,7 @@ void Drive::onStart(apex::Engine &engine) noexcept
     body_ = part(apex::Mesh::CarBody, apex::Vec3(x_, 0.0f, z_), apex::Vec3(1.0f),
                  apex::Vec3(0.82f, 0.10f, 0.07f), apex::Texture::Metal);
     canopy_ = part(apex::Mesh::CarCanopy, apex::Vec3(x_, 0.0f, z_), apex::Vec3(1.0f),
-                   apex::Vec3(0.07f, 0.08f, 0.10f), apex::Texture::Metal);
+                   apex::Vec3(0.20f, 0.24f, 0.30f), apex::Texture::White);
     spoiler_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.86f, z_ - 1.98f),
                     apex::Vec3(1.44f, 0.05f, 0.26f), apex::Vec3(0.14f, 0.14f, 0.16f),
                     apex::Texture::Metal);
@@ -211,8 +215,10 @@ void Drive::onStart(apex::Engine &engine) noexcept
 
     // Smooth forms: the dunes inside the oval are Bezier patches, tessellated
     // once and then drawn from the cache while the camera moves.
-    addMound(engine, apex::Vec3(30.0f, 0.0f, 14.0f), 18.0f, 14.0f, 5.6f, 7u);
-    addMound(engine, apex::Vec3(9.0f, 0.0f, 21.0f), 24.0f, 18.0f, 3.8f, 13u);
+    // Kept well inside the oval: a dune that reaches the rim puts its skirt on
+    // the road, and two nearly coplanar surfaces then fight pixel by pixel.
+    addMound(engine, apex::Vec3(26.0f, 0.0f, 11.0f), 12.0f, 10.0f, 4.2f, 7u);
+    addMound(engine, apex::Vec3(6.0f, 0.0f, 14.0f), 16.0f, 12.0f, 3.0f, 13u);
 
     restart();
 }
@@ -240,7 +246,8 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
     place(taillight_[0], -0.42f, -2.07f, 0.62f);
     place(taillight_[1], 0.42f, -2.07f, 0.62f);
 
-    const apex::f32 wheelSide[4] = {-0.84f, 0.84f, -0.84f, 0.84f};
+    // Just outside the shell: a wheel flush with the flank disappears into it.
+    const apex::f32 wheelSide[4] = {-0.94f, 0.94f, -0.94f, 0.94f};
     const apex::f32 wheelForward[4] = {1.36f, 1.36f, -1.36f, -1.36f};
     for (apex::u32 i = 0; i < 4; ++i) {
         const apex::f32 px = x_ + rx * wheelSide[i] + fx * wheelForward[i];
