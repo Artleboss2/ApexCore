@@ -180,7 +180,7 @@ install(DIRECTORY scenes DESTINATION share/ApexCore)
 
 set(CPACK_PACKAGE_NAME "ApexCore")
 set(CPACK_PACKAGE_VENDOR "ApexCore")
-set(CPACK_PACKAGE_VERSION "1.0.0")
+set(CPACK_PACKAGE_VERSION "1.1.0")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Game engine, renderer, three games and an editor, no third-party dependency")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "ApexCore")
 set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
