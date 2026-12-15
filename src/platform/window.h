@@ -108,6 +108,9 @@ private:
     i32 clickY_ = 0;
     bool hasLastCursor_ = false;
     bool closeRequested_ = false;
+    // APEX_OFFSCREEN=1: the buffer exists, no window does. Benchmarks and
+    // captures then never open, move or close anything on the desktop.
+    bool offscreen_ = false;
 };
 
 } // namespace apex::platform
