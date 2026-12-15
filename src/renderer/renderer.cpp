@@ -35,7 +35,8 @@ void Renderer::begin(Vec3 clearColor) noexcept
 }
 
 void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u32 color,
-                    const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale) noexcept
+                    const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale,
+                    f32 uvMeters) noexcept
 {
     // Two commands are reserved for the frame markers, one for the present.
     if (count_ + 2 >= maxCommands_) {
@@ -65,10 +66,16 @@ void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u3
                                   model.m[10] * model.m[10]);
     const f32 maxScale = std::fmax(columnX, std::fmax(columnY, columnZ));
 
-    if (maxScale <= 24.0f) {
+    // The mesh knows its own size: the entity scale alone says nothing about a
+    // baked mesh (the track is 50 m across and has a scale of 1).
+    const f32 meshRadius = geometry.meshRadius[meshIndex] > 0.0f
+                               ? geometry.meshRadius[meshIndex]
+                               : 1.0f;
+    const f32 extent = maxScale * meshRadius;
+    if (extent <= 24.0f) {
         const Vec4 centre = transform(mvp, Vec4(0.0f, 0.0f, 0.0f, 1.0f));
         // Margin in clip space, about the object's half extent.
-        const f32 radius = 0.9f * maxScale;
+        const f32 radius = 0.9f * extent;
         if (centre.w <= 0.001f || centre.x < -(centre.w + radius) ||
             centre.x > (centre.w + radius) || centre.y < -(centre.w + radius) ||
             centre.y > (centre.w + radius) || centre.z < -(centre.w + radius) ||
@@ -90,6 +97,7 @@ void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u3
     command.instanceCount = 1;
     command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
     command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
+    command.uvMeters = uvMeters > 0.01f ? uvMeters : 1.0f;
     for (u32 i = 0; i < 16; ++i) {
         command.mvp[i] = mvp.m[i];
         command.model[i] = model.m[i];
