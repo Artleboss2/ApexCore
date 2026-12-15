@@ -362,33 +362,93 @@ commandes. Aucune traduction de données entre les deux modes.
 ### Le rastraiseur CPU
 
 - **Un thread par cœur.** L'écran est coupé en bandes horizontales, une par
-  thread (main incluse, jusqu'à quatre). Chaque bande possède ses lignes du
+  thread (main incluse, jusqu'à seize). Chaque bande possède ses lignes du
   tampon couleur et du Z-buffer : aucun verrou dans la boucle de pixels, et le
   rendu suit le nombre de cœurs. `APEX_THREADS=1` force le mode mono-thread
   pour comparer.
 - **Scissor.** `Engine::setViewport()` limite le rendu 3D à un rectangle. Dans
   l'éditeur, les panneaux couvrent la moitié de l'écran : leurs pixels ne sont
   jamais ombrés, ce qui divise le coût du rendu par deux.
-- **Tuiles de 32×32 pixels.** Une tuile = 4 Kio de couleur + 2 Kio de
-  profondeur : elle tient dans le cache L1, le test de profondeur ne sort jamais
-  du cache et aucun verrou n'est nécessaire.
 - **Profondeur 16 bits** : moitié moins de bande passante qu'un Z-buffer 32
   bits, et 65 536 niveaux suffisent largement en 640×360.
 - **Coordonnées sous-pixel 28.4** : les arêtes sont évaluées en entiers
   (`edgeFunction`), d'où zéro fissure entre deux triangles voisins.
+- **Interpolation par équations de plan.** Profondeur, 1/w, coordonnées de
+  texture, normales et position monde sont des plans dans l'espace écran : la
+  boucle de pixels ne fait qu'ajouter, elle ne reconstruit jamais une somme
+  barycentrique.
+- **Intervalles de ligne exacts.** Une ligne parcourt les pixels que le triangle
+  couvre vraiment, pas sa boîte englobante : une sphère de 480 petits triangles
+  ne balaie pas dix fois sa propre surface.
+- **Chemin rapide des faces plates.** Un sol, un mur ou une boîte ont une seule
+  normale par triangle : ils sont éclairés une fois, et la lumière est repliée
+  dans la courbe sRGB (`sqrt`). Le pixel coûte alors une multiplication entière
+  par canal, une lecture de texel et un test de profondeur : aucune division,
+  aucune racine carrée, aucune table dans la boucle.
+- **Éclairage par pixel sur les faces courbes.** Sphères, cylindres et coques de
+  voiture interpolent la normale et la position monde et calculent le reflet
+  (exposant 32) par pixel : une sphère de 20 segments reste ronde.
+- **Rejet des faces arrière des solides fermés** (boîte, sphère, cylindre,
+  caisse cuite) : la moitié des triangles d'une sphère n'atteint jamais l'étape
+  pixel. Les quads, les coques de voiture et les patchs de Bézier restent double
+  face, parce que le joueur peut les regarder de derrière.
 - **Clipping du plan proche** en espace homogène (Sutherland-Hodgman contre
   `w ≥ 0.02`) : un sol de 400 m dont la caméra est à l'intérieur reste dessiné.
-- **Éclairage par pixel** : la normale et la position monde descendent jusqu'au
-  pixel. Une lumière directionnelle, un plancher ambiant modulé par la normale
-  verticale, et un reflet spéculaire (exposant 32) qui suit la courbure de la
-  surface : une sphère de 20 segments a un reflet rond, pas une tache par
-  sommet. Une face plate (sol, mur, boîte) n'a qu'une seule normale : elle est
-  éclairée une fois par triangle, ce qui garde le coût du sol négligeable.
 - **Brouillard par pixel**, calculé depuis la profondeur de vue du pixel : un
-  sol de 400 m dont les coins sont derrière la caméra ne vire pas au bleu.
+  sol de 400 m dont les coins sont derrière la caméra ne vire pas au bleu. Une
+  face qui reste dans une même bande de brouillard ne paie rien.
+- **Répétitions de texture à taille du monde**, pas en fraction de l'objet : une
+  brique a la même taille sur une caisse de 1 m et sur un mur de 40 m. Une face
+  plate tire ses UV de sa position monde, donc aucune face n'est étirée, et au-delà
+  de 2 répétitions le détail se fond dans la couleur moyenne de la tuile, ce qui
+  empêche un sol lointain de se couvrir de bandes diagonales.
+- **Textures échantillonnées en perspective**, avec une moyenne 2×2 quand une
+  face dessine sa texture plus petite qu'un pixel : un sol carrelé lointain ne
+  scintille pas.
+- **Profondeur linéaire** en `u16` (pas de 3,8 mm sur 250 m) au lieu du z NDC,
+  dont tous les niveaux sont près de l'œil : la route reste sur le sol et les
+  monticules restent sur l'herbe.
 - **Correction gamma** en sortie (`sqrt`) : l'éclairage est linéaire, le tampon
   est sRGB, sinon les textures sombres deviennent noires.
-- **Rastérisation double face** : une face retournée est dessinée, pas ignorée.
+
+### Budget d'une frame
+
+`APEX_BENCH` rend un nombre fixe de frames **sans le blit de fenêtre** et imprime
+le temps. Windows présente une fenêtre au rythme de l'écran : un moteur rapide
+continue donc d'afficher 60 fps. Le bench est le chiffre à comparer avec un
+budget de 16,6 ms par frame.
+
+```text
+APEX_BENCH=200 ./build/ApexDrive.exe
+[bench] 200 frames | build 0.02 ms | raster 5.60 ms | total 5.62 ms |
+        178 fps render | 2169 triangles, 273663 pixels |
+        render 640x360, 4 threads
+```
+
+Même machine (4 cœurs, 640×360, quatre threads de rendu) :
+
+| Scène | Triangles | Pixels | Frame | fps de rendu |
+| --- | --- | --- | --- | --- |
+| `ApexDrive` | 2 169 | 273 663 | 5,60 ms | 178 |
+| `ApexAimTrainer` | 2 595 | 173 423 | 4,22 ms | 237 |
+| `ApexPlatformer` | 108 | 18 573 | 0,46 ms | 2 140 |
+| démo `ApexCore` (96 objets) | 9 511 | 230 139 | 9,34 ms | 107 |
+
+Une frame à 60 fps dispose de 16,6 ms. La scène de conduite en dépense 5,6 : elle a
+3× de marge pour ajouter des objets, des effets ou une résolution plus grande.
+`APEX_PROFILE=1` imprime les mêmes compteurs, avec le temps de chaque phase.
+Meilleur de trois passages, machine chargée à 5 % ; les pixels comptés dépassent un
+peu l'écran, parce que l'herbe sous la route est encore dessinée.
+
+**Ce que le moteur ne fait pas.** Une frame de jeu triple A, c'est des millions de
+triangles, plusieurs gigaoctets de textures et des milliers de shaders : il faut un
+GPU et sa mémoire. Un rastraiseur CPU avec 4 Mio d'arène, une lumière et aucun
+shader ne peut pas rendre cela à 60 fps, quelle que soit la résolution. ApexCore
+vise les scènes petites et stylisées : quelques milliers de triangles, huit
+textures procédurales de 64 pixels, une lumière. Dans ce budget il est petit
+(6,6 Mo privés), déterministe et démarre en quelques millisecondes. Il tient
+500 fps ou plus sur une scène de quelques centaines de triangles, et 178 à 237 fps
+sur les deux jeux 3D.
 
 ### Textures et maillages
 
@@ -515,14 +575,17 @@ target_link_libraries(MyGame PRIVATE apexcore)
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
   avertissement.
 - Les cinq exécutables tournent en mode CPU sur la machine de test, en
-  640×360, avec le pool de threads (fenêtre au premier plan) : **100 i/s** pour
-  la conduite, 78 pour la démo, 128 pour l'aim trainer, 451 pour la plateforme
-  (peu de pixels, caméra orthographique). Le rastraiseur prend 10 ms par frame
-  dans la conduite, la construction des commandes 0,03 ms.
+  640×360, avec le pool de threads : **178 fps de rendu pour la conduite**, 107
+  pour la démo, 237 pour l'aim trainer, 2 140 pour la plateforme (108 triangles,
+  caméra orthographique). Mesuré par `APEX_BENCH=200`, qui saute le blit de
+  fenêtre : à l'écran la fenêtre est présentée au rythme du moniteur. Le
+  rastraiseur prend 5,6 ms par frame dans la conduite, la construction des
+  commandes 0,02 ms. Les scènes se capturent sans fenêtre avec
+  `APEX_OFFSCREEN=1 APEX_SHOT=out.bmp`.
 - L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net) :
-  **49 i/s**, dont 16 ms de rastraiseur (le scissor ne dessine que le viewport)
-  et 4 ms d'interface GDI. Une image de référence : `APEX_PROFILE=1` imprime
-  le temps de chaque phase.
+  **10,4 ms de rastraiseur** (le scissor ne dessine que le viewport) et 8,3 ms
+  d'interface GDI, environ 53 i/s. Une image de référence : `APEX_PROFILE=1`
+  imprime le temps de chaque phase.
 - Mémoire du processus : 6,6 Mo privés pour la conduite, 11,3 Mo pour
   l'éditeur (arène de 4 Mio, 6 Mio pour l'éditeur). L'arène entière est allouée
   une fois et découpée, il n'y a aucun `malloc` dans la boucle.
