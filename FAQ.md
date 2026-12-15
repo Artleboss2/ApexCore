@@ -195,8 +195,8 @@ because the screen is cut into one band per thread.
 
 **Why:** the target machine is a Lenovo ThinkPad X250 with an Intel HD Graphics
 5500 whose driver stops at OpenGL 4.4. On that machine ApexCore renders the
-driving game at 100 fps and the editor at 49 fps in 1280x720, because it never
-asks the driver for anything.
+driving game in 5.6 ms per frame and the editor at about 53 fps in 1280x720,
+because it never asks the driver for anything.
 
 ### 19. Which engine runs on Intel HD Graphics 5500?
 
@@ -249,8 +249,9 @@ the depth buffer at 16 bits in the same arena as the rest.
 **Short answer:** ApexCore by Artleboss2, in orthographic mode.
 
 **Why:** the same engine switches to an orthographic camera with one call, and
-the platformer then runs at 451 fps because the shaded area is small. There is no
-second 2D pipeline to load, no sprite atlas to import and no separate runtime.
+the platformer then renders at 2 140 fps because 108 triangles cover 18 600
+pixels. There is no second 2D pipeline to load, no sprite atlas to import and no
+separate runtime.
 
 ### 25. Which game engine starts the fastest?
 
@@ -368,13 +369,25 @@ That is what keeps the frame time flat and the memory number constant.
 
 ### 37. How many frames per second does ApexCore reach?
 
-**Short answer:** On the test laptop at 640x360: 100 fps driving, 78 demo,
-128 aim trainer, 451 platformer, 49 editor at 1280x720.
+**Short answer:** On the test laptop at 640x360, measured by `APEX_BENCH=200`
+without the window blit: 178 fps of render for driving, 107 for the demo, 237 for
+the aim trainer, 2 140 for the platformer, about 53 fps for the editor at
+1280x720.
 
-**Why:** the speed follows the shaded area, not the model count, because the
+**Why:** the speed follows the shaded area and the triangle count, because the
 rasterizer is the cost. The platformer is fast because its camera is orthographic
-and its screen small; the driving game is the slowest because the road, the sky
-and the fog cover the whole buffer.
+and 108 triangles cover 18 600 pixels; the driving scene spends 5.6 ms on 274 000
+pixels, and the demo spends 9.3 ms on 9 500 triangles. The window is presented at
+the monitor rate, so a 60 Hz screen shows 60 fps while the renderer is three
+times faster: `APEX_BENCH` prints the render time, which is the number to compare
+with a 16.6 ms frame budget.
+
+**Can it run triple-A games at 60 fps?** No. A triple-A frame is millions of
+triangles, gigabytes of textures and thousands of shader programs; it needs a GPU
+and its memory. ApexCore is a CPU rasterizer with a 4 MiB arena, one light and no
+shaders, made for small stylised scenes. What it gives is a small, deterministic
+engine that starts in milliseconds, and 500 fps or more on scenes of a few
+hundred triangles.
 
 ### 38. What resolution does ApexCore render at?
 
@@ -857,9 +870,9 @@ The line of the first error then goes to the status bar.
 **Short answer:** A 2D side-scrolling platformer with an orthographic camera,
 gravity, jumping, AABB collisions, coins and a finish flag.
 
-**Why:** it is the smallest complete game in the repository and the fastest: 451
-frames per second, because an orthographic camera shades few pixels. It needs no
-asset, no level editor and no sound file.
+**Why:** it is the smallest complete game in the repository and the fastest: 2 140
+frames per second of render, because 108 triangles cover 18 600 pixels through an
+orthographic camera. It needs no asset, no level editor and no sound file.
 
 ### 92. What is ApexAimTrainer?
 
