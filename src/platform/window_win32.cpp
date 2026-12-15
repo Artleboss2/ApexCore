@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <cstdlib>
 #include <cstring>
 
 namespace apex::platform {
@@ -37,8 +38,19 @@ Window::~Window()
 
 bool Window::create(const char *title, u32 width, u32 height) noexcept
 {
-    if (handle_ != nullptr) {
+    if (handle_ != nullptr || offscreen_) {
         return true;
+    }
+
+    // APEX_OFFSCREEN=1: no window is created at all. A memory DC is enough to
+    // create the DIB section, so a benchmark or a capture renders and writes its
+    // file without opening, moving or closing anything on the desktop.
+    if (std::getenv("APEX_OFFSCREEN") != nullptr) {
+        offscreen_ = true;
+        width_ = width > 0 ? width : 1;
+        height_ = height > 0 ? height : 1;
+        deviceContext_ = CreateCompatibleDC(nullptr);
+        return deviceContext_ != nullptr;
     }
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -105,8 +117,12 @@ void Window::destroy() noexcept
         bitmap_ = nullptr;
         bits_ = nullptr;
     }
-    if (deviceContext_ != nullptr && handle_ != nullptr) {
-        ReleaseDC(static_cast<HWND>(handle_), static_cast<HDC>(deviceContext_));
+    if (deviceContext_ != nullptr) {
+        if (handle_ != nullptr) {
+            ReleaseDC(static_cast<HWND>(handle_), static_cast<HDC>(deviceContext_));
+        } else {
+            DeleteDC(static_cast<HDC>(deviceContext_));
+        }
         deviceContext_ = nullptr;
     }
     if (handle_ != nullptr) {
@@ -118,7 +134,9 @@ void Window::destroy() noexcept
 bool Window::pump() noexcept
 {
     if (handle_ == nullptr) {
-        return false;
+        // Offscreen: no message queue exists, so the loop runs until the engine
+        // or a benchmark asks to stop.
+        return offscreen_ && !closeRequested_;
     }
 
     HWND hwnd = static_cast<HWND>(handle_);
@@ -283,7 +301,7 @@ bool Window::mouseClicked(int button) const noexcept
 
 u32 *Window::backBuffer(u32 width, u32 height) noexcept
 {
-    if (handle_ == nullptr || width == 0 || height == 0) {
+    if ((handle_ == nullptr && !offscreen_) || width == 0 || height == 0) {
         return nullptr;
     }
     if (bits_ != nullptr && width == bufferWidth_ && height == bufferHeight_) {
@@ -453,7 +471,7 @@ char Window::nextChar() noexcept
 
 void Window::present() noexcept
 {
-    if (handle_ == nullptr || bits_ == nullptr) {
+    if (offscreen_ || handle_ == nullptr || bits_ == nullptr) {
         return;
     }
 
