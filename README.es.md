@@ -363,33 +363,90 @@ Ninguna traducción de datos entre los dos modos.
 ### El rasterizador CPU
 
 - **Un hilo por núcleo.** La pantalla se corta en bandas horizontales, una por
-  hilo (el hilo principal incluido, hasta cuatro). Cada banda posee sus filas del
-  búfer de color y del Z-buffer: ningún bloqueo en el bucle de píxeles, y el
+  hilo (el hilo principal incluido, hasta dieciséis). Cada banda posee sus filas
+  del búfer de color y del Z-buffer: ningún bloqueo en el bucle de píxeles, y el
   renderizado sigue el número de núcleos. `APEX_THREADS=1` fuerza el modo
   mono-hilo para comparar.
 - **Scissor.** `Engine::setViewport()` limita el render 3D a un rectángulo. En el
   editor, los paneles cubren la mitad de la pantalla: sus píxeles nunca se
   sombrean, lo que divide por dos el coste del render.
-- **Teselas de 32×32 píxeles.** Una tesela = 4 KiB de color + 2 KiB de
-  profundidad: cabe en la caché L1, la prueba de profundidad nunca sale de la caché
-  y no hace falta ningún bloqueo.
 - **Profundidad de 16 bits**: la mitad de ancho de banda que un Z-buffer de 32
   bits, y 65 536 niveles bastan de sobra en 640×360.
 - **Coordenadas subpíxel 28.4**: las aristas se evalúan en enteros
   (`edgeFunction`), de ahí que no haya grietas entre dos triángulos vecinos.
+- **Interpolación por ecuaciones de plano.** Profundidad, 1/w, coordenadas de
+  textura, normales y posición de mundo son planos en el espacio de pantalla: el
+  bucle de píxeles solo suma, nunca reconstruye una suma baricéntrica.
+- **Intervalos de fila exactos.** Una fila recorre los píxeles que el triángulo
+  cubre de verdad, no su caja envolvente: una esfera de 480 triángulos pequeños
+  no barre diez veces su propia superficie.
+- **Camino rápido de caras planas.** Un suelo, una pared o una caja tienen una
+  sola normal por triángulo: se iluminan una vez y la luz se pliega en la curva
+  sRGB (`sqrt`). El píxel cuesta entonces una multiplicación entera por canal,
+  una lectura de téxel y una prueba de profundidad: sin división, sin raíz
+  cuadrada y sin tabla en el bucle.
+- **Iluminación por píxel en caras curvas.** Esferas, cilindros y carrocerías
+  interpolan la normal y la posición de mundo y calculan el reflejo (exponente
+  32) por píxel: una esfera de 20 segmentos sigue siendo redonda.
+- **Descarte de caras traseras de sólidos cerrados** (caja, esfera, cilindro,
+  caja de madera cocida): la mitad de los triángulos de una esfera nunca llega a
+  la etapa de píxel. Los quads, las carrocerías y los parches de Bézier siguen a
+  doble cara, porque el jugador puede mirarlos desde atrás.
 - **Clipping del plano cercano** en espacio homogéneo (Sutherland-Hodgman contra
   `w ≥ 0.02`): un suelo de 400 m con la cámara dentro sigue dibujándose.
-- **Iluminación por píxel**: la normal y la posición de mundo bajan hasta el
-  píxel. Una luz direccional, un mínimo de luz ambiente modulado por la normal
-  vertical y un reflejo especular (exponente 32) que sigue la curvatura de la superficie:
-  una esfera de 20 segmentos tiene un reflejo redondo, no una mancha por vértice.
-  Una cara plana (suelo, pared, caja) tiene una sola normal: se ilumina una vez
-  por triángulo, lo que mantiene el coste del suelo despreciable.
 - **Niebla por píxel**, calculada desde la profundidad de vista del píxel: un
-  suelo de 400 m cuyas esquinas están detrás de la cámara no se vuelve azul.
+  suelo de 400 m cuyas esquinas están detrás de la cámara no se vuelve azul. Una
+  cara que queda en una misma banda de niebla no paga nada.
+- **Repeticiones de textura con tamaño de mundo**, no en fracción del objeto: un
+  ladrillo mide lo mismo en una caja de 1 m y en una pared de 40 m. Una cara
+  plana toma sus UV de la posición del mundo, así que ninguna cara sale
+  estirada, y más allá de 2 repeticiones el detalle se funde en el color medio
+  de la tesela, lo que evita que un suelo lejano se cubra de bandas diagonales.
+- **Profundidad lineal** en `u16` (pasos de 3,8 mm sobre 250 m) en lugar de la z
+  NDC, cuyos niveles están todos cerca del ojo: la carretera se queda en el
+  suelo y los montículos en la hierba.
+- **Texturas muestreadas en perspectiva**, con una media 2×2 cuando una cara
+  dibuja su textura más pequeña que un píxel: un suelo embaldosado lejano no
+  centellea.
 - **Corrección gamma** en la salida (`sqrt`): la iluminación es lineal, el búfer
   es sRGB, si no las texturas oscuras se vuelven negras.
-- **Rasterización a doble cara**: una cara girada se dibuja, no se ignora.
+
+### Presupuesto de un fotograma
+
+`APEX_BENCH` dibuja un número fijo de fotogramas **sin el blit de ventana** e
+imprime el tiempo. Windows presenta una ventana al ritmo de la pantalla: un motor
+rápido sigue mostrando 60 fps. El bench es la cifra que se compara con un
+presupuesto de 16,6 ms por fotograma.
+
+```text
+APEX_BENCH=200 ./build/ApexDrive.exe
+[bench] 200 frames | build 0.02 ms | raster 5.60 ms | total 5.62 ms |
+        178 fps render | 2169 triangles, 273663 pixels |
+        render 640x360, 4 threads
+```
+
+Misma máquina (4 núcleos, 640×360, cuatro hilos de render):
+
+| Escena | Triángulos | Píxeles | Fotograma | fps de render |
+| --- | --- | --- | --- | --- |
+| `ApexDrive` | 2 169 | 273 663 | 5,60 ms | 178 |
+| `ApexAimTrainer` | 2 595 | 173 423 | 4,22 ms | 237 |
+| `ApexPlatformer` | 108 | 18 573 | 0,46 ms | 2 140 |
+| demo `ApexCore` (96 objetos) | 9 511 | 230 139 | 9,34 ms | 107 |
+
+Un fotograma a 60 fps dispone de 16,6 ms. La escena de conducción gasta 5,6: tiene
+3× de margen para añadir objetos, efectos o una resolución mayor.
+`APEX_PROFILE=1` imprime los mismos contadores, con el tiempo de cada fase. Mejor
+de tres pasadas, máquina al 5 % de carga.
+
+**Lo que el motor no hace.** Un fotograma de un juego triple A son millones de
+triángulos, varios gigabytes de texturas y miles de shaders: necesita una GPU y su
+memoria. Un rasterizador de CPU con 4 MiB de arena, una luz y ningún shader no
+puede dibujar eso a 60 fps, sea cual sea la resolución. ApexCore apunta a escenas
+pequeñas y estilizadas: unos miles de triángulos, ocho texturas procedurales de
+64 píxeles, una luz. Dentro de ese presupuesto es pequeño (6,6 MB privados),
+determinista y arranca en pocos milisegundos. Aguanta 500 fps o más en una escena
+de unos cientos de triángulos, y 178 a 237 fps en los dos juegos 3D.
 
 ### Texturas y mallas
 
@@ -516,13 +573,14 @@ target_link_libraries(MyGame PRIVATE apexcore)
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`: cero errores, cero
   avisos.
 - Los cinco ejecutables funcionan en modo CPU en la máquina de pruebas, a
-  640×360, con el pool de hilos (ventana en primer plano): **100 fps** en la
-  conducción, 78 en la demo, 128 en el entrenador de puntería, 451 en las
-  plataformas (pocos píxeles, cámara ortográfica). El rasterizador tarda 10 ms
-  por fotograma en la conducción, la construcción de comandos 0,03 ms.
-- El editor renderiza a 1280×720 sin escalado (el texto queda nítido): **49 fps**,
-  de los cuales 16 ms de rasterizador (el scissor solo dibuja el viewport) y 4 ms
-  de interfaz GDI. Una imagen de referencia: `APEX_PROFILE=1` imprime el tiempo
+  640×360, con el pool de hilos: **178 fps de render en la conducción**, 107 en la
+  demo, 237 en el entrenador de puntería, 2 140 en las plataformas (108 triángulos,
+  cámara ortográfica). Medido con `APEX_BENCH=200`, que salta el blit de ventana:
+  en pantalla la ventana se presenta al ritmo del monitor. El rasterizador tarda
+  5,6 ms por fotograma en la conducción, la construcción de comandos 0,02 ms.
+- El editor renderiza a 1280×720 sin escalado (el texto queda nítido): **10,4 ms
+  de rasterizador** (el scissor solo dibuja el viewport) y 8,3 ms de interfaz
+  GDI, unos 53 fps. Una imagen de referencia: `APEX_PROFILE=1` imprime el tiempo
   de cada fase.
 - Memoria del proceso: 6,6 MB privados en la conducción, 11,3 MB en el editor
   (arena de 4 MiB, 6 MiB para el editor). La arena entera se reserva una vez y se
