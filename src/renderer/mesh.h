@@ -40,6 +40,10 @@ enum class MeshId : u32 {
     // shell reads as a car, where a pile of boxes reads as a crate.
     CarBody,
     CarCanopy,
+    // The oval test track of ApexDrive: one continuous ribbon (46 m by 31 m,
+    // 8.6 m wide) instead of overlapping slabs, so no joint is visible and the
+    // road costs one layer of pixels.
+    Track,
     // A prop baked from models/: an STL exported from Forgent3D, turned into
     // vertices by packaging/models/bake.cpp. Without a baked model the range is
     // empty and the rasterizer skips it, so the engine builds either way.
@@ -75,6 +79,10 @@ struct Geometry {
     u32 vertexCapacity = 0;
     u32 indexCapacity = 0;
     MeshRange meshes[kMeshCount]{};
+    // Radius of the sphere around the origin that holds each mesh. The view
+    // cull cannot use the entity scale alone: a baked mesh has its own size, and
+    // the track is 55 m across with a scale of 1.
+    f32 meshRadius[kMeshCount]{};
 };
 
 // Builds the box, sphere, cylinder, ground quad, car shell and canopy, and
@@ -84,6 +92,11 @@ struct Geometry {
 // Builds the 4x4, 64-pixel-per-tile atlas (checker, brick, grass, asphalt,
 // metal, target rings, wood and a flat white tile).
 [[nodiscard]] u32 *buildTextureAtlas(memory::ArenaAllocator &arena) noexcept;
+
+// How many world units one repeat of the tile covers for that material. The
+// renderer uses it to turn a box size into a texture repeat count, so a brick
+// wall keeps brick-sized bricks whatever its size.
+f32 textureMeters(TextureId texture) noexcept;
 
 // Atlas lookup for the native GPU backends that bind one texture.
 [[nodiscard]] inline u32 atlasUv(u32 textureId, f32 u, f32 v) noexcept
