@@ -39,6 +39,10 @@ struct RenderCommand {
     // 64 px image across 60 m, it has to tile.
     f32 uvScaleX = 1.0f;
     f32 uvScaleY = 1.0f;
+    // World size of one texture repeat, for flat faces: the rasterizer builds the
+    // texture coordinates from the world position, so a brick stays 25 cm on a
+    // 40 m wall and on a 1 m crate.
+    f32 uvMeters = 1.0f;
     f32 mvp[16]{};      // view-projection * model
     f32 model[16]{};    // model matrix, for lighting
 };
@@ -56,7 +60,8 @@ public:
     // entity falls outside the view volume. The mesh indices are absolute into
     // the shared arrays, so the base vertex of that command is zero.
     void draw(const Geometry &geometry, MeshId mesh, TextureId texture, u32 color,
-              const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale) noexcept;
+              const Mat4 &model, const Mat4 &viewProjection, Vec2 uvScale,
+              f32 uvMeters = 1.0f) noexcept;
 
     // Same path as draw(), for geometry that already knows its ranges: a
     // tessellated Bezier patch submits its cached vertex and index slice. The
