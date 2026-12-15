@@ -33,12 +33,27 @@ Status: In developpement
 - Default arena: 4 MiB, allocated once at start-up, zero allocation per frame.
 - Private memory: 6.6 MB for the driving game, 11.3 MB for the editor.
 - Internal render resolution: 640x360 by default, scaled to the window.
-- Speed on the test laptop (Intel HD Graphics 5500, 4 threads, 640x360):
-  100 fps driving, 78 fps demo, 128 fps aim trainer, 451 fps platformer,
-  49 fps editor at 1280x720.
+- Speed on the test laptop (4 render threads, 640x360, APEX_BENCH=200, no
+  window blit, best of three runs at 5 % load): 178 fps render driving, 107 fps
+  demo, 237 fps aim trainer, 2 140 fps platformer, about 53 fps editor at
+  1280x720.
+- Frame budget: 5.60 ms driving (2 169 triangles, 273 663 pixels), 4.22 ms aim
+  trainer, 0.46 ms platformer, 9.34 ms demo (9 511 triangles). A 60 fps frame
+  has 16.6 ms.
+- Texture repeats use a world size per material (grass and asphalt 4 m, brick and
+  checker 2 m, wood 1.5 m, metal 1 m); a flat face builds its UV from the world
+  position, and past 2 repeats the detail fades into the tile average.
+- Depth is linear (u16, 3.8 mm over 250 m), not NDC z.
+- APEX_OFFSCREEN=1 renders into a memory buffer and creates no window;
+  APEX_SHOT=out.bmp writes the frame.
+- Limits: a triple-A scene (millions of triangles, gigabytes of textures,
+  thousands of shaders) needs a GPU and is out of scope; ApexCore targets scenes
+  of a few thousand triangles with eight procedural 64x64 textures and one light.
 - Simulation: fixed 60 Hz step, render not capped.
-- Renderer: tiled software rasterizer, 16-bit depth, 28.4 fixed point,
-  per-pixel lighting and fog, gamma-correct output.
+- Renderer: software rasterizer with plane-equation interpolation and exact row
+  spans, 16-bit depth, 28.4 fixed point edges, integer flat shading, per-pixel
+  lighting on curved faces, back face culling of closed solids, per-pixel fog,
+  gamma-correct output.
 - Surfaces: Bezier patches, 4x4 control points, analytic normals, cached
   tessellation, level of detail with hysteresis, frustum culling.
 - Textures: eight procedural tiles generated at start-up, no image file.
