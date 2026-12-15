@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "apex/ApexCore.h"
 #include "games/game_logic.h"
@@ -17,6 +18,10 @@ constexpr apex::u32 kTargetCount = 6;
 constexpr apex::f32 kSensitivity = 0.0022f;
 constexpr apex::f32 kSessionSeconds = 60.0f;
 constexpr apex::f32 kFlashSeconds = 0.05f;
+// One full slide cycle of a service pistol takes about 40 ms; 70 ms reads better
+// on screen and still looks fast.
+constexpr apex::f32 kSlideSeconds = 0.07f;
+constexpr apex::f32 kSlideTravel = 0.032f;
 constexpr apex::Vec3 kEye(0.0f, 1.7f, 0.0f);
 
 struct Basis {
@@ -74,6 +79,7 @@ private:
     bool clicked_ = false;
     apex::f32 time_ = 0.0f;
     apex::f32 flashTimer_ = 0.0f;
+    apex::f32 slideTimer_ = 0.0f;
     apex::u32 score_ = 0;
     apex::u32 hits_ = 0;
     apex::u32 shots_ = 0;
@@ -85,9 +91,13 @@ private:
 
     // Weapon parts.
     apex::u32 slide_ = apex::World::kInvalidEntity;
+    apex::u32 frame_ = apex::World::kInvalidEntity;
     apex::u32 barrel_ = apex::World::kInvalidEntity;
     apex::u32 grip_ = apex::World::kInvalidEntity;
+    apex::u32 guard_ = apex::World::kInvalidEntity;
+    apex::u32 magazine_ = apex::World::kInvalidEntity;
     apex::u32 sight_ = apex::World::kInvalidEntity;
+    apex::u32 rearSight_ = apex::World::kInvalidEntity;
     apex::u32 flash_ = apex::World::kInvalidEntity;
 
     char status_[96]{};
@@ -105,17 +115,29 @@ void AimTrainer::spawnWeapon(apex::Engine &engine) noexcept
         return index;
     };
 
-    // Dark gunmetal, light grey slide, wood grip.
-    slide_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.062f, 0.080f, 0.26f),
+    // Proportions of a service pistol, from photographs: the slide is the outer
+    // body and covers the barrel (the muzzle is flush, not 10 cm proud), the
+    // frame under it carries the trigger guard, the grip leans back 20 degrees
+    // and ends on a magazine floor plate.
+    slide_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.032f, 0.040f, 0.20f),
                   apex::Vec3(0.30f, 0.32f, 0.36f), apex::Texture::Metal);
-    barrel_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.036f, 0.036f, 0.30f),
-                   apex::Vec3(0.14f, 0.15f, 0.17f), apex::Texture::Metal);
-    grip_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.058f, 0.150f, 0.095f),
-                 apex::Vec3(0.48f, 0.32f, 0.20f), apex::Texture::Wood);
-    sight_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.012f, 0.018f, 0.018f),
+    frame_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.028f, 0.030f, 0.165f),
+                  apex::Vec3(0.16f, 0.17f, 0.19f), apex::Texture::Metal);
+    barrel_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.014f, 0.014f, 0.012f),
+                   apex::Vec3(0.05f, 0.05f, 0.06f), apex::Texture::Metal);
+    grip_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.030f, 0.105f, 0.050f),
+                 apex::Vec3(0.26f, 0.17f, 0.11f), apex::Texture::Wood);
+    guard_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.024f, 0.008f, 0.050f),
+                  apex::Vec3(0.14f, 0.15f, 0.17f), apex::Texture::Metal);
+    magazine_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.032f, 0.010f, 0.052f),
+                     apex::Vec3(0.12f, 0.13f, 0.15f), apex::Texture::Metal);
+    sight_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.008f, 0.010f, 0.010f),
                   apex::Vec3(0.85f, 0.75f, 0.30f), apex::Texture::White);
+    rearSight_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.026f, 0.010f, 0.012f),
+                      apex::Vec3(0.20f, 0.21f, 0.24f), apex::Texture::Metal);
     flash_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.0f),
                   apex::Vec3(1.0f, 0.85f, 0.35f), apex::Texture::White);
+
 }
 
 void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
@@ -127,26 +149,69 @@ void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
 
     // The slide points along the view axis: rotationY then rotationX match the
     // camera basis used to build `forward`.
-    world.setPosition(slide_, root + basis.forward * 0.16f);
+    // The slide cycles: back 3.2 cm, then forward, in 70 ms. The frame, the grip
+    // and the muzzle stay put, the way they do on a real pistol.
+    if (slideTimer_ > 0.0f) {
+        slideTimer_ -= engine.frameMs() * 0.001f;
+        if (slideTimer_ < 0.0f) {
+            slideTimer_ = 0.0f;
+        }
+    }
+    // APEX_SLIDE holds the slide at full travel, so a capture can show it.
+    static const bool holdSlide = std::getenv("APEX_SLIDE") != nullptr;
+    if (holdSlide) {
+        slideTimer_ = kSlideSeconds * 0.5f;
+    }
+    const apex::f32 phase = slideTimer_ / kSlideSeconds;
+    const apex::f32 slideOffset = -kSlideTravel * std::sin(phase * apex::kPi);
+
+    // Slide: 20 cm long, its bottom on the frame, its top 11 cm above the root.
+    world.setPosition(slide_, root + basis.forward * (0.145f + slideOffset) +
+                                  basis.up * 0.090f);
     world.setRotationY(slide_, look_.yaw);
     world.setRotationX(slide_, look_.pitch);
 
-    world.setPosition(barrel_, root + basis.forward * 0.30f);
+    // Frame under the slide: it carries the trigger guard and the grip.
+    world.setPosition(frame_, root + basis.forward * 0.130f + basis.up * 0.055f);
+    world.setRotationY(frame_, look_.yaw);
+    world.setRotationX(frame_, look_.pitch);
+
+    // Muzzle: flush with the front face of the slide, not 10 cm proud.
+    world.setPosition(barrel_, root + basis.forward * 0.246f + basis.up * 0.090f);
     world.setRotationY(barrel_, look_.yaw);
     world.setRotationX(barrel_, look_.pitch);
 
-    world.setPosition(grip_, root - basis.forward * 0.02f - basis.up * 0.13f);
+    // The grip starts inside the frame and leans back 20 degrees.
+    world.setPosition(grip_, root + basis.forward * 0.055f - basis.up * 0.005f);
     world.setRotationY(grip_, look_.yaw);
-    world.setRotationX(grip_, look_.pitch + 0.35f);
+    world.setRotationX(grip_, look_.pitch + 0.30f);
 
-    world.setPosition(sight_, root + basis.forward * 0.28f + basis.up * 0.07f);
+    // Trigger guard, under the front of the frame.
+    world.setPosition(guard_, root + basis.forward * 0.115f + basis.up * 0.028f);
+    world.setRotationY(guard_, look_.yaw);
+    world.setRotationX(guard_, look_.pitch);
+
+    // Magazine floor plate, on the bottom face of the grip. The grip leans back
+    // 20 degrees, so the plate sits 1.5 cm forward of the grip centre.
+    world.setPosition(magazine_, root + basis.forward * 0.070f - basis.up * 0.055f);
+    world.setRotationY(magazine_, look_.yaw);
+    world.setRotationX(magazine_, look_.pitch + 0.30f);
+
+    // Front and rear sights, both on the slide, so they move with it.
+    world.setPosition(sight_, root + basis.forward * (0.225f + slideOffset) +
+                                  basis.up * 0.115f);
     world.setRotationY(sight_, look_.yaw);
     world.setRotationX(sight_, look_.pitch);
+
+    world.setPosition(rearSight_, root + basis.forward * (0.055f + slideOffset) +
+                                      basis.up * 0.115f);
+    world.setRotationY(rearSight_, look_.yaw);
+    world.setRotationX(rearSight_, look_.pitch);
 
     // Muzzle flash: the box is scaled up for a few frames after a shot.
     if (flashTimer_ > 0.0f) {
         flashTimer_ -= engine.frameMs() * 0.001f;
-        world.setPosition(flash_, root + basis.forward * 0.50f + basis.up * 0.015f);
+        world.setPosition(flash_, root + basis.forward * 0.30f + basis.up * 0.090f);
         world.setScale(flash_, apex::Vec3(0.16f));
         world.setRotationY(flash_, look_.yaw + flashTimer_ * 40.0f);
     } else {
@@ -312,6 +377,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         }
 
         flashTimer_ = kFlashSeconds;
+        slideTimer_ = kSlideSeconds;
         if (bestIndex < kTargetCount) {
             ++hits_;
             ++score_;
