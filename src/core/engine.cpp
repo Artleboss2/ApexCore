@@ -92,6 +92,12 @@ struct Engine::Impl {
                 shotFrames = static_cast<u32>(parsed);
             }
         }
+        if (const char *frames = std::getenv("APEX_BENCH")) {
+            const int parsed = std::atoi(frames);
+            if (parsed > 0) {
+                benchFrames = static_cast<u32>(parsed);
+            }
+        }
     }
 
     // One allocation for the whole engine graph. Everything else is carved from
@@ -121,6 +127,14 @@ struct Engine::Impl {
     const char *shotPath = nullptr;
     u32 shotFrames = 90;
     u32 shotCounter = 0;
+
+    // APEX_BENCH=<frames> renders without the window blit and prints the frame
+    // time. The window presents on the monitor clock, so a fast renderer still
+    // shows 60 fps on screen; the bench reports what the machine can do.
+    u32 benchFrames = 0;
+    u32 benchCounter = 0;
+    double benchBuildMs = 0.0;
+    double benchRasterMs = 0.0;
 };
 
 Engine::~Engine()
@@ -309,14 +323,16 @@ bool Engine::run(Game &game) noexcept
                                Mat4::rotationX(rotation.x) * Mat4::rotationZ(rotation.z) *
                                Mat4::scaling(scale);
 
-            // One texture repeat every two world units: big surfaces keep their
-            // pattern instead of smearing one tile over the whole face.
+            // Texture repeat count from the size of the entity and the scale of
+            // its material: a 2 m brick face shows 25 cm bricks, a 20 m lawn
+            // shows five repeats, whatever the object.
             const f32 extent = std::fmax(std::fabs(scale.x),
                                          std::fmax(std::fabs(scale.y), std::fabs(scale.z)));
-            const f32 repeat = 0.5f * extent > 0.0f ? 0.5f * extent : 1.0f;
+            const f32 meters = renderer::textureMeters(engine.world.textureAt(i));
+            const f32 repeat = extent > 0.0f ? extent / meters : 1.0f;
             engine.renderer.draw(engine.geometry, engine.world.meshAt(i),
                                  engine.world.textureAt(i), engine.world.colorAt(i), model,
-                                 viewProjection, Vec2(repeat, repeat));
+                                 viewProjection, Vec2(repeat, repeat), meters);
         }
         // Bezier patches: cull, sync the cache, submit one draw per patch.
         engine.patches.submit(engine.renderer, viewProjection, engine.camera.position());
@@ -328,6 +344,32 @@ bool Engine::run(Game &game) noexcept
                               engine.target, engine.geometry, engine.atlas, engine.clearColor,
                               engine.camera.position());
         const auto profileRasterEnd = std::chrono::steady_clock::now();
+
+        if (engine.benchFrames > 0) {
+            using millis = std::chrono::duration<double, std::milli>;
+            engine.benchBuildMs += millis(profileRasterStart - profileStart).count();
+            engine.benchRasterMs += millis(profileRasterEnd - profileRasterStart).count();
+            if (++engine.benchCounter >= engine.benchFrames) {
+                const backend::CpuRaster::FrameStats work = engine.raster.frameStats();
+                const double frames = static_cast<double>(engine.benchCounter);
+                const double total = engine.benchBuildMs + engine.benchRasterMs;
+                std::printf("[bench] %u frames | build %.2f ms | raster %.2f ms"
+                            " | total %.2f ms | %.0f fps render"
+                            " | %llu triangles, %llu pixels"
+                            " | render %ux%u, %u threads\n",
+                            static_cast<unsigned>(engine.benchCounter),
+                            engine.benchBuildMs / frames, engine.benchRasterMs / frames,
+                            total / frames, 1000.0 * frames / total,
+                            static_cast<unsigned long long>(work.triangles),
+                            static_cast<unsigned long long>(work.pixels),
+                            engine.config.renderWidth, engine.config.renderHeight,
+                            static_cast<unsigned>(engine.raster.workerCount() + 1u));
+                std::fflush(stdout);
+                engine.window.requestClose();
+            }
+            continue;
+        }
+
         game.onOverlay(*this);
         engine.window.present();
         if (std::getenv("APEX_PROFILE") != nullptr) {
@@ -341,10 +383,14 @@ bool Engine::run(Game &game) noexcept
             buildMs += ms(profileRasterStart - profileStart).count();
             restMs += ms(profileEnd - profileRasterEnd).count();
             if (++frames == 120u) {
+                const backend::CpuRaster::FrameStats work = engine.raster.frameStats();
                 std::fprintf(stderr,
                              "[profile] build %.2f ms | raster %.2f ms | overlay+blit %.2f ms"
+                             " | %llu triangles, %llu pixels"
                              " | patches %u tesselles, %u en cache, %u hors champ\n",
                              buildMs / 120.0, rasterMs / 120.0, restMs / 120.0,
+                             static_cast<unsigned long long>(work.triangles),
+                             static_cast<unsigned long long>(work.pixels),
                              static_cast<unsigned>(engine.patches.stats().tessellated),
                              static_cast<unsigned>(engine.patches.stats().cached),
                              static_cast<unsigned>(engine.patches.stats().culled));
