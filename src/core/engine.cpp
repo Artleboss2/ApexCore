@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "backend_cpu/cpu_raster.h"
 #include "backend_gpu/gpu_backend.h"
@@ -98,6 +99,43 @@ struct Engine::Impl {
                 benchFrames = static_cast<u32>(parsed);
             }
         }
+        // Linear HDR pipeline: exposure before the ACES tone map, and a debug
+        // view of the linear buffer (1 = linear view, 2 = gradient mire).
+        if (const char *value = std::getenv("APEX_EXPOSURE")) {
+            const f32 parsed = static_cast<f32>(std::atof(value));
+            if (parsed > 0.0f) {
+                exposure = parsed;
+            }
+        }
+        if (const char *value = std::getenv("APEX_DEBUG_LINEAR")) {
+            const int parsed = std::atoi(value);
+            if (parsed == 1) {
+                debugView = 1;
+            } else if (parsed == 2) {
+                debugView = 2;
+            }
+        }
+        if (const char *value = std::getenv("APEX_DEBUG_VIEW")) {
+            if (std::strcmp(value, "off") == 0) {
+                debugView = 0;
+            } else if (std::strcmp(value, "linear") == 0) {
+                debugView = 1;
+            } else if (std::strcmp(value, "mire") == 0) {
+                debugView = 2;
+            } else if (std::strcmp(value, "albedo") == 0) {
+                debugView = 3;
+            } else if (std::strcmp(value, "normals") == 0) {
+                debugView = 4;
+            } else if (std::strcmp(value, "depth") == 0) {
+                debugView = 5;
+            } else if (std::strcmp(value, "roughness") == 0) {
+                debugView = 6;
+            } else if (std::strcmp(value, "overdraw") == 0) {
+                debugView = 7;
+            } else if (std::strcmp(value, "wireframe") == 0) {
+                debugView = 8;
+            }
+        }
     }
 
     // One allocation for the whole engine graph. Everything else is carved from
@@ -112,7 +150,10 @@ struct Engine::Impl {
     renderer::PatchScene patches;
     backend::CpuRaster raster;
     u32 *atlas = nullptr;
+    renderer::LinearAtlas *linearAtlas = nullptr;
     u32 *target = nullptr; // window-owned back buffer, zero copy
+    f32 exposure = 1.0f;
+    u32 debugView = 0;
 
     World world;
     Camera camera;
@@ -190,6 +231,140 @@ bool Engine::init(const Config &config) noexcept
         }
     }
 
+    // Quality setting: off, fxaa (default), msaa2 or msaa4 (APEX_AA).
+    backend::CpuRaster::AntiAliasing aa = backend::CpuRaster::AntiAliasing::Fxaa;
+    if (const char *setting = std::getenv("APEX_AA")) {
+        if (std::strcmp(setting, "off") == 0) {
+            aa = backend::CpuRaster::AntiAliasing::Off;
+        } else if (std::strcmp(setting, "fxaa") == 0) {
+            aa = backend::CpuRaster::AntiAliasing::Fxaa;
+        } else if (std::strcmp(setting, "msaa2") == 0) {
+            aa = backend::CpuRaster::AntiAliasing::Msaa2;
+        } else if (std::strcmp(setting, "msaa4") == 0) {
+            aa = backend::CpuRaster::AntiAliasing::Msaa4;
+        }
+    }
+    // Shadow configuration: Config fields, overridden by APEX_SHADOWS=0,
+    // APEX_SHADOW_QUALITY=off|low|medium|high, APEX_SHADOW_RES=256..2048 and
+    // APEX_SHADOW_BAKE=0|1.
+    renderer::ShadowConfig shadowCfg;
+    shadowCfg.resolution = cfg.shadowResolution;
+    if (shadowCfg.resolution < 256u) {
+        shadowCfg.resolution = 256u;
+    }
+    if (shadowCfg.resolution > 2048u) {
+        shadowCfg.resolution = 2048u;
+    }
+    const u32 quality = cfg.shadowQuality > 3u ? 3u : cfg.shadowQuality;
+    shadowCfg.quality = static_cast<renderer::ShadowQuality>(quality);
+    shadowCfg.staticBake = cfg.shadowStaticBake;
+    if (const char *setting = std::getenv("APEX_SHADOWS")) {
+        if (std::atoi(setting) == 0) {
+            shadowCfg.quality = renderer::ShadowQuality::Off;
+        }
+    }
+    if (const char *setting = std::getenv("APEX_SHADOW_QUALITY")) {
+        if (std::strcmp(setting, "off") == 0) {
+            shadowCfg.quality = renderer::ShadowQuality::Off;
+        } else if (std::strcmp(setting, "low") == 0) {
+            shadowCfg.quality = renderer::ShadowQuality::Low;
+        } else if (std::strcmp(setting, "medium") == 0) {
+            shadowCfg.quality = renderer::ShadowQuality::Medium;
+        } else if (std::strcmp(setting, "high") == 0) {
+            shadowCfg.quality = renderer::ShadowQuality::High;
+        }
+    }
+    if (const char *setting = std::getenv("APEX_SHADOW_RES")) {
+        const int parsed = std::atoi(setting);
+        if (parsed >= 256 && parsed <= 2048) {
+            shadowCfg.resolution = static_cast<u32>(parsed);
+        }
+    }
+    if (const char *setting = std::getenv("APEX_SHADOW_BAKE")) {
+        shadowCfg.staticBake = std::atoi(setting) != 0;
+    }
+    // Post-process configuration: Config fields, overridden by APEX_BLOOM and
+    // APEX_SSAO (off|low|medium|high or 0..3), APEX_BLOOM_THRESHOLD,
+    // APEX_BLOOM_INTENSITY, APEX_SSAO_RADIUS and APEX_SSAO_STRENGTH.
+    backend::PostConfig postCfg;
+    postCfg.bloomQuality = cfg.bloomQuality > 3u ? 3u : cfg.bloomQuality;
+    postCfg.ssaoQuality = cfg.ssaoQuality > 3u ? 3u : cfg.ssaoQuality;
+    postCfg.bloomThreshold = cfg.bloomThreshold >= 0.0f ? cfg.bloomThreshold : 0.5f;
+    postCfg.bloomIntensity = cfg.bloomIntensity >= 0.0f ? cfg.bloomIntensity : 0.75f;
+    postCfg.ssaoRadius = cfg.ssaoRadius > 0.01f ? cfg.ssaoRadius : 0.6f;
+    postCfg.ssaoStrength = cfg.ssaoStrength < 0.0f ? 0.0f
+                                                     : (cfg.ssaoStrength > 1.0f ? 1.0f : cfg.ssaoStrength);
+    auto parsePostQuality = [](const char *setting, u32 &target) {
+        if (setting == nullptr) {
+            return;
+        }
+        if (std::strcmp(setting, "off") == 0) {
+            target = 0u;
+        } else if (std::strcmp(setting, "low") == 0) {
+            target = 1u;
+        } else if (std::strcmp(setting, "medium") == 0) {
+            target = 2u;
+        } else if (std::strcmp(setting, "high") == 0) {
+            target = 3u;
+        } else {
+            const int parsed = std::atoi(setting);
+            if (parsed >= 0 && parsed <= 3) {
+                target = static_cast<u32>(parsed);
+            }
+        }
+    };
+    parsePostQuality(std::getenv("APEX_BLOOM"), postCfg.bloomQuality);
+    parsePostQuality(std::getenv("APEX_SSAO"), postCfg.ssaoQuality);
+    if (const char *setting = std::getenv("APEX_BLOOM_THRESHOLD")) {
+        const f32 parsed = static_cast<f32>(std::atof(setting));
+        if (parsed >= 0.0f) {
+            postCfg.bloomThreshold = parsed;
+        }
+    }
+    if (const char *setting = std::getenv("APEX_BLOOM_INTENSITY")) {
+        const f32 parsed = static_cast<f32>(std::atof(setting));
+        if (parsed >= 0.0f) {
+            postCfg.bloomIntensity = parsed;
+        }
+    }
+    if (const char *setting = std::getenv("APEX_SSAO_RADIUS")) {
+        const f32 parsed = static_cast<f32>(std::atof(setting));
+        if (parsed > 0.01f) {
+            postCfg.ssaoRadius = parsed;
+        }
+    }
+    if (const char *setting = std::getenv("APEX_SSAO_STRENGTH")) {
+        const f32 parsed = static_cast<f32>(std::atof(setting));
+        if (parsed >= 0.0f && parsed <= 1.0f) {
+            postCfg.ssaoStrength = parsed;
+        }
+    }
+
+    // Raise the arena when the resolution or the AA mode needs more than the
+    // caller reserved: geometry + colour/normal atlases + commands + world
+    // (~8 MiB), then colour and depth (FXAA works in place with a few scratch
+    // rows), or the MSAA samples, plus the shadow depth planes.
+    const u32 samples =
+        aa == backend::CpuRaster::AntiAliasing::Msaa4
+            ? 4u
+            : (aa == backend::CpuRaster::AntiAliasing::Msaa2 ? 2u : 1u);
+    const usize aaPixels = static_cast<usize>(cfg.renderWidth) * cfg.renderHeight;
+    const usize perPixel = samples > 1u ? static_cast<usize>(samples) * 8u : 12u + 4u;
+    const usize shadowPlanes = shadowCfg.quality != renderer::ShadowQuality::Off
+                                  ? renderer::kMaxShadowCascades
+                                  : 0u;
+    const usize shadowBytes = shadowPlanes * static_cast<usize>(shadowCfg.resolution) *
+                              shadowCfg.resolution * sizeof(f32);
+    // Post-process buffers: SSAO half-res planes (~2 B/px), bloom quarter and
+    // eighth pyramids (~1.9 B/px) and the u16 overdraw map (2 B/px); budget
+    // 8 B/px to keep headroom.
+    const usize postBytes = aaPixels * 8u;
+    const usize neededArena = aaPixels * perPixel + 8u * 1024u * 1024u + shadowBytes +
+                              postBytes;
+    if (cfg.arenaBytes < neededArena) {
+        cfg.arenaBytes = neededArena;
+    }
+
     auto *impl = new Impl(cfg);
 
     if (!impl->window.create(cfg.title, cfg.width, cfg.height)) {
@@ -208,6 +383,14 @@ bool Engine::init(const Config &config) noexcept
     impl->atlas = renderer::buildTextureAtlas(impl->arena);
     if (impl->atlas == nullptr) {
         std::fprintf(stderr, "[ApexCore] texture atlas build failed\n");
+        impl->window.destroy();
+        delete impl;
+        return false;
+    }
+    // Linear light conversion and mip chain, built once at load.
+    impl->linearAtlas = renderer::buildLinearAtlas(impl->arena, impl->atlas);
+    if (impl->linearAtlas == nullptr) {
+        std::fprintf(stderr, "[ApexCore] linear atlas build failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -232,12 +415,42 @@ bool Engine::init(const Config &config) noexcept
         return false;
     }
 
-    if (!impl->raster.init(impl->arena, cfg.renderWidth, cfg.renderHeight)) {
-        std::fprintf(stderr, "[ApexCore] depth buffer allocation failed\n");
+    if (!impl->raster.init(impl->arena, cfg.renderWidth, cfg.renderHeight, aa, shadowCfg,
+                           postCfg)) {
+        std::fprintf(stderr, "[ApexCore] colour or depth buffer allocation failed\n");
         impl->window.destroy();
         delete impl;
         return false;
     }
+    {
+        const renderer::ShadowConfig active = impl->raster.shadowConfig();
+        if (active.quality != renderer::ShadowQuality::Off) {
+            std::printf("[ApexCore] shadows: %s | %u px | %u cascades | PCF %ux%u%s\n",
+                        active.quality == renderer::ShadowQuality::High
+                            ? "high"
+                            : (active.quality == renderer::ShadowQuality::Medium ? "medium" : "low"),
+                        static_cast<unsigned>(active.resolution),
+                        static_cast<unsigned>(renderer::shadowCascadeCount(active.quality)),
+                        static_cast<unsigned>(renderer::shadowPcfTaps(active.quality)),
+                        static_cast<unsigned>(renderer::shadowPcfTaps(active.quality)),
+                        active.staticBake ? " | static bake" : "");
+        }
+    }
+    {
+        const backend::PostConfig active = impl->raster.postConfig();
+        if (active.bloomQuality > 0u || active.ssaoQuality > 0u) {
+            auto qualityName = [](u32 q) {
+                return q == 3u ? "high" : (q == 2u ? "medium" : (q == 1u ? "low" : "off"));
+            };
+            std::printf("[ApexCore] post: bloom %s (threshold %.2f, intensity %.2f) | "
+                        "ssao %s (radius %.2f, strength %.2f)\n",
+                        qualityName(active.bloomQuality), active.bloomThreshold,
+                        active.bloomIntensity, qualityName(active.ssaoQuality),
+                        active.ssaoRadius, active.ssaoStrength);
+        }
+    }
+    impl->raster.setExposure(impl->exposure);
+    impl->raster.setDebugView(static_cast<backend::CpuRaster::DebugView>(impl->debugView));
 
     if (!impl->world.init(impl->arena, cfg.entityCapacity)) {
         std::fprintf(stderr, "[ApexCore] world allocation failed\n");
@@ -330,9 +543,12 @@ bool Engine::run(Game &game) noexcept
                                          std::fmax(std::fabs(scale.y), std::fabs(scale.z)));
             const f32 meters = renderer::textureMeters(engine.world.textureAt(i));
             const f32 repeat = extent > 0.0f ? extent / meters : 1.0f;
+            const renderer::Material material{engine.world.roughnessAt(i),
+                                              engine.world.metallicAt(i),
+                                              engine.world.emissiveAt(i)};
             engine.renderer.draw(engine.geometry, engine.world.meshAt(i),
                                  engine.world.textureAt(i), engine.world.colorAt(i), model,
-                                 viewProjection, Vec2(repeat, repeat), meters);
+                                 viewProjection, Vec2(repeat, repeat), meters, material);
         }
         // Bezier patches: cull, sync the cache, submit one draw per patch.
         engine.patches.submit(engine.renderer, viewProjection, engine.camera.position());
@@ -340,9 +556,13 @@ bool Engine::run(Game &game) noexcept
         engine.renderer.end();
         const auto profileRasterStart = std::chrono::steady_clock::now();
 
+        // Sort the scene lights by influence for the current view, capped to
+        // the per-pixel light budget (or the default key light).
+        renderer::LightBuffer lightBuffer;
+        engine.world.buildLightBuffer(engine.camera.position(), lightBuffer);
         engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
-                              engine.target, engine.geometry, engine.atlas, engine.clearColor,
-                              engine.camera.position());
+                              engine.target, engine.geometry, engine.linearAtlas, lightBuffer,
+                              engine.clearColor, engine.camera.viewInfo());
         const auto profileRasterEnd = std::chrono::steady_clock::now();
 
         if (engine.benchFrames > 0) {
@@ -494,6 +714,14 @@ void Engine::setClearColor(Vec3 rgb) noexcept
 {
     if (impl_ != nullptr) {
         impl_->clearColor = rgb;
+    }
+}
+
+void Engine::setExposure(f32 exposure) noexcept
+{
+    if (impl_ != nullptr && exposure > 0.0f) {
+        impl_->exposure = exposure;
+        impl_->raster.setExposure(exposure);
     }
 }
 
