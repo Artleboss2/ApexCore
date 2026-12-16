@@ -1,6 +1,6 @@
 #pragma once
 
-// ApexCore public API.
+// Renderbud public API.
 //
 //   apex::Config  window size, internal render size, entity capacity, arena
 //   apex::Game    the interface you implement (three callbacks)
@@ -68,7 +68,7 @@ enum class MouseButton : int {
 };
 
 struct Config {
-    const char *title = "ApexCore";
+    const char *title = "Renderbud";
     u32 width = 960;
     u32 height = 540;
     // Internal resolution of the software rasterizer. The window blit scales
