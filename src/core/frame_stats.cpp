@@ -37,12 +37,12 @@ void formatWindowTitle(char *out, usize capacity, u32 fps, f32 frameMs,
 
     if (status != nullptr && status[0] != '\0') {
         std::snprintf(out, capacity,
-                      "ApexCore | FPS: %u | Frame: %.2f ms | RAM Arena: %.2f Mo | %s",
+                      "Renderbud | FPS: %u | Frame: %.2f ms | RAM Arena: %.2f Mo | %s",
                       fps, static_cast<f64>(frameMs), arenaMiB, status);
         return;
     }
 
-    std::snprintf(out, capacity, "ApexCore | FPS: %u | Frame: %.2f ms | RAM Arena: %.2f Mo",
+    std::snprintf(out, capacity, "Renderbud | FPS: %u | Frame: %.2f ms | RAM Arena: %.2f Mo",
                   fps, static_cast<f64>(frameMs), arenaMiB);
 }
 
