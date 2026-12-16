@@ -8,8 +8,10 @@
 //   * Physically based shading: Cook-Torrance GGX (D_GGX, G_Smith,
 //     F_Schlick), metal/roughness material, sorted directional/point/spot
 //     light buffer, sky/ground ambient and tangent-space normal mapping.
-//   * 32x32 tiles: a tile's colour and depth stay in L1, so the depth test
-//     never leaves the cache and no lock is needed.
+//   * 64x64 tiles with binning: triangles are clipped and projected once per
+//     frame, binned into the tiles they cover in submission order, then each
+//     tile is drawn by one thread. Colour and depth stay in cache, pixels are
+//     disjoint and the output is identical whatever the thread count.
 //   * Linear depth buffer in metres: f32 by default, u16 as a low-memory option
 //     (APEX_DEPTH16=1). Range comes from the camera near and far planes.
 //   * 28.4 fixed-point screen coordinates: integer edge functions, no crack at
@@ -19,6 +21,7 @@
 
 #include "backend_cpu/cpu_raster.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -206,14 +209,39 @@ inline u32 encodeSrgb(f32 linear, f32 dither) noexcept
     return quantizeByte(g_srgb.value[static_cast<u32>(scaled)], dither);
 }
 
-// One mip level of one atlas tile, prepared once per triangle: base pointer,
-// atlas side, tile side and the tile's first texel in that level.
-struct MipLevel {
-    const f32 *base = nullptr;  // tile texel (0, 0) in this level
-    u32 rowStride = 0;          // floats between two atlas rows
-    u32 mask = 0;               // tileSize - 1, wraps inside the tile
-    f32 ts = 0.0f;              // tileSize as float for coordinate scaling
-};
+// Inline copies of the matrix helpers: the geometry pass transforms every
+// vertex many times per frame, and keeping the arithmetic here avoids a call
+// per vertex and per attribute. The operation order matches math.cpp exactly.
+inline Vec4 xform4(const Mat4 &m, const Vec4 &v) noexcept
+{
+    return Vec4(m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z + m.m[12] * v.w,
+                m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z + m.m[13] * v.w,
+                m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14] * v.w,
+                m.m[3] * v.x + m.m[7] * v.y + m.m[11] * v.z + m.m[15] * v.w);
+}
+
+inline Vec3 xformPoint(const Mat4 &m, const Vec3 &p) noexcept
+{
+    const Vec4 r = xform4(m, Vec4(p.x, p.y, p.z, 1.0f));
+    const f32 w = r.w != 0.0f ? r.w : 1.0f;
+    return Vec3(r.x / w, r.y / w, r.z / w);
+}
+
+inline Vec3 xformVector(const Mat4 &m, const Vec3 &v) noexcept
+{
+    return Vec3(m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z,
+                m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z,
+                m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z);
+}
+
+// Same as xformPoint() for an affine model matrix (last row 0,0,0,1): w is
+// exactly 1, so dividing by it changes nothing and the instruction is skipped.
+inline Vec3 xformPointAffine(const Mat4 &m, const Vec3 &p) noexcept
+{
+    return Vec3(m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12],
+                m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13],
+                m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]);
+}
 
 // Fast log2 for LOD selection: the IEEE exponent with a linear mantissa, one
 // conversion and one multiply, no branch and no polynomial. The worst error
@@ -532,8 +560,9 @@ inline bool rowSpan(i64 w, i64 step, i32 pxMin, i64 &lo, i64 &hi) noexcept
 // curved faces interpolate the normal and the world position and run the
 // Phong sum per pixel.
 struct Span {
-    // Every mip level of this triangle's tile, prepared once per triangle.
-    MipLevel mips[renderer::kAtlasMipCount]{};
+    // Mip levels of this draw's texture tile, shared read-only and prepared
+    // once per command.
+    const MipLevel *mips = nullptr;
     f32 mipBias = 0.0f;
     i32 mipBiasFix = 0;
     // Derivative and 1/w gradient vectors for the pixel loop, packed once per
@@ -576,7 +605,7 @@ struct Span {
     bool normalMap = false;
     const renderer::LightBuffer *lights = nullptr;
     const ShadowFrame *shadow = nullptr;
-    MipLevel normalMips[renderer::kAtlasMipCount]{};
+    const MipLevel *normalMips = nullptr;
     Vec3 skyLinear{0.0f, 0.0f, 0.0f};
     f32 fogT = 0.0f;
     bool fogVaries = false;
@@ -2319,8 +2348,7 @@ inline u32 rasterizeSpanQuads(const Span &s) noexcept
                 if (lo0 > s.pxMin) {
                     spanInterpSkip(p0, s, lo0 - s.pxMin);
                 }
-                rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0),
-                                       p0);
+                rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0), p0);
             }
             break;
         }
@@ -2354,12 +2382,10 @@ inline u32 rasterizeSpanQuads(const Span &s) noexcept
                 if (qLo + 1 <= minHi) {
                     const i64 lastQuad = qLo + ((minHi - qLo + 1) / 2) * 2 - 2;
                     if (lo0 < qLo) {
-                        rasterizeSegmentScalar(s, y, static_cast<i32>(lo0),
-                                               static_cast<i32>(qLo - 1), p0);
+                        rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(qLo - 1), p0);
                     }
                     if (lo1 < qLo) {
-                        rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1),
-                                               static_cast<i32>(qLo - 1), p1);
+                        rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1), static_cast<i32>(qLo - 1), p1);
                     }
                     for (i64 x = qLo; x <= lastQuad; x += 2) {
                         rasterizeQuadPixels(s, static_cast<i32>(x), y, p0, p1);
@@ -2370,25 +2396,19 @@ inline u32 rasterizeSpanQuads(const Span &s) noexcept
                     }
                     const i64 qEnd = lastQuad + 2;
                     if (qEnd <= hi0) {
-                        rasterizeSegmentScalar(s, y, static_cast<i32>(qEnd),
-                                               static_cast<i32>(hi0), p0);
+                        rasterizeSegmentScalar(s, y, static_cast<i32>(qEnd), static_cast<i32>(hi0), p0);
                     }
                     if (qEnd <= hi1) {
-                        rasterizeSegmentScalar(s, y + 1, static_cast<i32>(qEnd),
-                                               static_cast<i32>(hi1), p1);
+                        rasterizeSegmentScalar(s, y + 1, static_cast<i32>(qEnd), static_cast<i32>(hi1), p1);
                     }
                 } else {
-                    rasterizeSegmentScalar(s, y, static_cast<i32>(lo0),
-                                           static_cast<i32>(hi0), p0);
-                    rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1),
-                                           static_cast<i32>(hi1), p1);
+                    rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0), p0);
+                    rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1), static_cast<i32>(hi1), p1);
                 }
             } else if (ok0) {
-                rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0),
-                                       p0);
+                rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0), p0);
             } else {
-                rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1),
-                                       static_cast<i32>(hi1), p1);
+                rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1), static_cast<i32>(hi1), p1);
             }
         }
         rowStart = nextStart;
@@ -2955,6 +2975,25 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height,
         color_ = arena.allocateArray<f32>(pixels * 3u);
     }
     i32 *bounds = arena.allocateArray<i32>(static_cast<usize>(height) * 2u);
+    // Tile grid: 64x64 tiles, per-tile bin metadata and per-tile row bounds.
+    tileCols_ = (width + kTileSize - 1u) / kTileSize;
+    tileRows_ = (height + kTileSize - 1u) / kTileSize;
+    tileCount_ = tileCols_ * tileRows_;
+    binOffsets_ = arena.allocateArray<u32>(static_cast<usize>(tileCount_) + 1u);
+    binCursor_ = arena.allocateArray<u32>(tileCount_);
+    tileRowMinX_ = arena.allocateArray<i32>(static_cast<usize>(tileCount_) * kTileSize);
+    tileRowMaxX_ = arena.allocateArray<i32>(static_cast<usize>(tileCount_) * kTileSize);
+    tileOrder_ = arena.allocateArray<u32>(tileCount_);
+    u32 *slotOffsets = arena.allocateArray<u32>(
+        static_cast<usize>(kMaxWorkers + 1u) * (static_cast<usize>(tileCount_) + 1u));
+    u32 *slotCursors = arena.allocateArray<u32>(
+        static_cast<usize>(kMaxWorkers + 1u) * static_cast<usize>(tileCount_));
+    if (slotOffsets != nullptr && slotCursors != nullptr) {
+        for (u32 s = 0; s <= kMaxWorkers; ++s) {
+            slotBinOffsets_[s] = slotOffsets + static_cast<usize>(s) * (tileCount_ + 1u);
+            slotBinCursor_[s] = slotCursors + static_cast<usize>(s) * tileCount_;
+        }
+    }
     // Post-process buffers, always allocated so quality can be changed at run
     // time without reallocating. Bloom uses 1/4 and 1/8 interleaved RGB f32
     // pyramids with a second buffer for the separable blur; SSAO uses two
@@ -2972,7 +3011,10 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height,
     ao_ = arena.allocateArray<f32>(static_cast<usize>(aoWidth_) * aoHeight_);
     aoBlur_ = arena.allocateArray<f32>(static_cast<usize>(aoWidth_) * aoHeight_);
     overdraw_ = arena.allocateArray<u16>(pixels);
-    bool buffersReady = bounds != nullptr;
+    bool buffersReady = bounds != nullptr && binOffsets_ != nullptr && binCursor_ != nullptr &&
+                        tileRowMinX_ != nullptr && tileRowMaxX_ != nullptr &&
+                        tileOrder_ != nullptr && slotBinOffsets_[0] != nullptr &&
+                        slotBinCursor_[0] != nullptr;
     buffersReady = buffersReady && bloomQ0_ != nullptr && bloomQ1_ != nullptr &&
                    bloomE0_ != nullptr && bloomE1_ != nullptr && ao_ != nullptr &&
                    aoBlur_ != nullptr && overdraw_ != nullptr;
@@ -3385,6 +3427,12 @@ void CpuRaster::shutdown() noexcept
 CpuRaster::~CpuRaster()
 {
     shutdown();
+    std::free(preparedDraws_);
+    for (u32 s = 0; s <= kMaxWorkers; ++s) {
+        std::free(slotTris_[s]);
+        std::free(slotBinEntries_[s]);
+    }
+    std::free(binEntries_);
 }
 
 CpuRaster::FrameStats CpuRaster::frameStats() const noexcept
@@ -3433,7 +3481,7 @@ void CpuRaster::worker(u32 index) noexcept
             bands = bands_;
         }
 
-        renderBand(job, index + 1u, bands);
+        runPass(job, index + 1u, bands);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -3579,7 +3627,7 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
     auto dispatch = [&](const Job &passJob) noexcept {
         if (workerCount_ == 0) {
             bandCount_ = 1;
-            renderBand(passJob, 0, 1);
+            runPass(passJob, 0, 1);
             return;
         }
         {
@@ -3590,7 +3638,7 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
             ++generation_;
         }
         wake_.notify_all();
-        renderBand(passJob, 0, bands);
+        runPass(passJob, 0, bands);
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return pending_ == 0u; });
     };
@@ -3617,7 +3665,55 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
         shadowMapsValid_ = false;
     }
 
+    // Geometry pass: prepare the projected triangles and bin them into the
+    // 64x64 tiles once, then let every thread pull tiles until the grid is
+    // empty. If the command stream cannot be split (a clear after a draw), the
+    // band path below handles the frame unchanged.
+    job.tileMode = false;
+    if (buildTileBins(job)) {
+        job.draws = preparedDraws_;
+        binOk_.store(true, std::memory_order_relaxed);
+        job.pass = 14u;
+        dispatch(job);
+        job.pass = 0u;
+        if (finalizeTileBins(job)) {
+            job.tileMode = true;
+            tileCursor_.store(0u, std::memory_order_relaxed);
+        }
+    }
     dispatch(job);
+    if (job.tileMode) {
+        // Merge the disjoint per-tile row bounds into the global bounds the
+        // resolve and FXAA passes read. Rows with no triangle stay empty.
+        const i32 emptyMin = scissorX_ + scissorWidth_;
+        for (u32 y = 0; y < height_; ++y) {
+            rowMinX_[y] = emptyMin;
+            rowMaxX_[y] = -1;
+        }
+        for (u32 t = 0; t < tileCount_; ++t) {
+            const i32 ty0 = static_cast<i32>((t / tileCols_) * kTileSize);
+            const i32 *tileMin = tileRowMinX_ + static_cast<usize>(t) * kTileSize;
+            const i32 *tileMax = tileRowMaxX_ + static_cast<usize>(t) * kTileSize;
+            for (u32 r = 0; r < kTileSize; ++r) {
+                const i32 y = ty0 + static_cast<i32>(r);
+                if (y >= static_cast<i32>(height_)) {
+                    break;
+                }
+                const i32 lo = tileMin[r];
+                const i32 hi = tileMax[r];
+                if (hi < lo) {
+                    continue;
+                }
+                if (lo < rowMinX_[static_cast<usize>(y)]) {
+                    rowMinX_[static_cast<usize>(y)] = lo;
+                }
+                if (hi > rowMaxX_[static_cast<usize>(y)]) {
+                    rowMaxX_[static_cast<usize>(y)] = hi;
+                }
+            }
+        }
+        job.tileMode = false;
+    }
     if (msaa) {
         job.pass = 2;
         dispatch(job);
@@ -4010,6 +4106,754 @@ void CpuRaster::bloomBlurBand(const Job &job, const f32 *src, f32 *dst, u32 w, u
     }
 }
 
+void CpuRaster::runPass(const Job &job, u32 band, u32 bands) noexcept
+{
+    if (job.pass == 14u) {
+        renderBinChunk(job, band, bands);
+        return;
+    }
+    if (job.pass == 0u && job.tileMode) {
+        renderTiles(job, band);
+        return;
+    }
+    renderBand(job, band, bands);
+}
+
+// Clears a rectangle already clipped to the scissor and the screen: sky in the
+// target (or MSAA samples), untouched depth, bloom sky and the overdraw map.
+void CpuRaster::clearRect(const Job &job, i32 x0, i32 x1, i32 y0, i32 y1) noexcept
+{
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    // The clear colour arrives in linear light (Job::sky). Its 4x4 ordered-dither
+    // variants are tone mapped once, then written straight into the 8-bit
+    // target. The 0xFFFF (u16) or FLT_MAX (f32) depth marks the pixel as
+    // untouched, so the resolve pass skips it.
+    const bool debugLinear = debugEncodeView(job.debugView);
+    u32 skyPixel[16];
+    for (u32 i = 0; i < 16u; ++i) {
+        const f32 d = bayerOffset(i & 3u, i >> 2);
+        u32 R;
+        u32 G;
+        u32 B;
+        if (debugLinear) {
+            R = encodeSrgb(job.sky.x * job.exposure, d);
+            G = encodeSrgb(job.sky.y * job.exposure, d);
+            B = encodeSrgb(job.sky.z * job.exposure, d);
+        } else {
+            R = quantizeByte(toneLookup(job.toneLut, job.sky.x, job.exposure), d);
+            G = quantizeByte(toneLookup(job.toneLut, job.sky.y, job.exposure), d);
+            B = quantizeByte(toneLookup(job.toneLut, job.sky.z, job.exposure), d);
+        }
+        skyPixel[i] = (R << 16) | (G << 8) | B;
+    }
+    const u32 ux0 = static_cast<u32>(x0);
+    const u32 ux1 = static_cast<u32>(x1);
+    for (i32 y = y0; y < y1; ++y) {
+        const usize rowBase = static_cast<usize>(y) * job.width;
+        const u32 tileRow = (static_cast<u32>(y) & 3u) << 2;
+        if (job.samples > 1u) {
+            // MSAA: sky and untouched depth in every sample slot.
+            u32 *colorSamples = job.msaaColor + rowBase * job.samples;
+            u16 *d16 = job.depth16 ? job.msaaDepthU16 + rowBase * job.samples : nullptr;
+            f32 *d32 = job.depth16 ? nullptr : job.msaaDepthF32 + rowBase * job.samples;
+            for (u32 x = ux0; x < ux1; ++x) {
+                const u32 px = skyPixel[tileRow | (x & 3u)];
+                const usize base = static_cast<usize>(x) * job.samples;
+                for (u32 si = 0; si < job.samples; ++si) {
+                    colorSamples[base + si] = px;
+                    if (d16 != nullptr) {
+                        d16[base + si] = 0xFFFFu;
+                    } else {
+                        d32[base + si] = kDepthClear;
+                    }
+                }
+            }
+        } else {
+            u32 *row = job.colorTarget + rowBase;
+            u16 *depthRow16 = job.depth16 ? job.depthU16 + rowBase : nullptr;
+            f32 *depthRow32 = job.depth16 ? nullptr : job.depthF32 + rowBase;
+            auto clearDepth = [&](u32 xx) noexcept {
+                if (depthRow16 != nullptr) {
+                    depthRow16[xx] = 0xFFFFu;
+                } else {
+                    depthRow32[xx] = kDepthClear;
+                }
+            };
+            u32 x = ux0;
+            // Reach a multiple of 4 first, then write four pixels per step: the
+            // 4x4 Bayer tile repeats every four columns.
+            while (x < ux1 && (x & 3u) != 0u) {
+                row[x] = skyPixel[tileRow | (x & 3u)];
+                clearDepth(x);
+                ++x;
+            }
+            const u32 p0 = skyPixel[tileRow | 0u];
+            const u32 p1 = skyPixel[tileRow | 1u];
+            const u32 p2 = skyPixel[tileRow | 2u];
+            const u32 p3 = skyPixel[tileRow | 3u];
+            for (; x + 4u <= ux1; x += 4u) {
+                row[x + 0u] = p0;
+                row[x + 1u] = p1;
+                row[x + 2u] = p2;
+                row[x + 3u] = p3;
+                clearDepth(x + 0u);
+                clearDepth(x + 1u);
+                clearDepth(x + 2u);
+                clearDepth(x + 3u);
+            }
+            for (; x < ux1; ++x) {
+                row[x] = skyPixel[tileRow | (x & 3u)];
+                clearDepth(x);
+            }
+        }
+        // Bloom reads the HDR colour buffer for every pixel, including the sky:
+        // fill untouched pixels with the clear colour here.
+        if (job.samples == 1u && job.bloomActive && job.color != nullptr) {
+            const usize plane = static_cast<usize>(job.width) * job.height;
+            f32 *cr = job.color + rowBase;
+            f32 *cg = cr + plane;
+            f32 *cb = cg + plane;
+            for (u32 x = ux0; x < ux1; ++x) {
+                cr[x] = job.sky.x;
+                cg[x] = job.sky.y;
+                cb[x] = job.sky.z;
+            }
+        }
+        if (job.debugView == static_cast<u32>(DebugView::Overdraw) && job.overdraw != nullptr) {
+            std::memset(job.overdraw + rowBase + ux0, 0,
+                        static_cast<usize>(ux1 - ux0) * sizeof(u16));
+        }
+    }
+}
+
+// Tile workers pull tiles from one shared counter until the grid is empty. A
+// tile is owned by a single thread, so its pixels and row bounds need no lock;
+// the order in which tiles are pulled does not change any pixel.
+void CpuRaster::renderTiles(const Job &job, u32 slot) noexcept
+{
+    for (;;) {
+        const u32 next = tileCursor_.fetch_add(1u, std::memory_order_relaxed);
+        if (next >= job.tileCount) {
+            return;
+        }
+        renderTile(job, job.tileOrder[next], slot);
+    }
+}
+
+void CpuRaster::renderTile(const Job &job, u32 tile, u32 slot) noexcept
+{
+    const u32 tx = tile % job.tileCols;
+    const u32 ty = tile / job.tileCols;
+    const i32 tx0 = static_cast<i32>(tx * kTileSize);
+    const i32 ty0 = static_cast<i32>(ty * kTileSize);
+    const i32 tx1 = static_cast<i32>(std::min(tx0 + static_cast<i32>(kTileSize),
+                                             static_cast<i32>(job.width)));
+    const i32 ty1 = static_cast<i32>(std::min(ty0 + static_cast<i32>(kTileSize),
+                                             static_cast<i32>(job.height)));
+    i32 *tileMin = tileRowMinX_ + static_cast<usize>(tile) * kTileSize;
+    i32 *tileMax = tileRowMaxX_ + static_cast<usize>(tile) * kTileSize;
+    for (u32 r = 0; r < kTileSize; ++r) {
+        tileMin[r] = static_cast<i32>(job.width);
+        tileMax[r] = -1;
+    }
+    const i32 sx0 = scissorX_ > tx0 ? scissorX_ : tx0;
+    const i32 sx1 = scissorX_ + scissorWidth_ < tx1 ? scissorX_ + scissorWidth_ : tx1;
+    const i32 sy0 = scissorY_ > ty0 ? scissorY_ : ty0;
+    const i32 sy1 = scissorY_ + scissorHeight_ < ty1 ? scissorY_ + scissorHeight_ : ty1;
+    if (sx0 >= sx1 || sy0 >= sy1) {
+        return;
+    }
+    if (job.tileClear) {
+        clearRect(job, sx0, sx1, sy0, sy1);
+    }
+    const u32 start = job.binOffsets[tile];
+    const u32 end = job.binOffsets[tile + 1u];
+    u64 shaded = 0u;
+    for (u32 e = start; e < end; ++e) {
+        const u32 entry = job.binEntries[e];
+        const PreparedTriangle &pt = job.slotTris[entry >> 28][entry & 0x0FFFFFFFu];
+        const PreparedDraw &draw = job.draws[pt.draw];
+        shaded += rasterizeTriangle(pt.v, draw, job, tx0, tx1 - 1, ty0, ty1 - 1,
+                                    tileMin, tileMax, ty0);
+    }
+    bandPixels_[slot] += shaded;
+}
+
+// Copies the material state of one draw command and builds the mip-level
+// pointers once per command instead of once per triangle and per band.
+void CpuRaster::prepareDraw(const Job &job, const renderer::RenderCommand &command,
+                            PreparedDraw &draw) noexcept
+{
+    Surface &surface = draw.surface;
+    // Material tints are 8-bit sRGB colours: decode them to linear light.
+    surface.base = Vec3(decodeSrgb((command.color >> 16) & 0xFFu),
+                        decodeSrgb((command.color >> 8) & 0xFFu),
+                        decodeSrgb(command.color & 0xFFu));
+    surface.camera = job.camera;
+    surface.emissive = Vec3(command.emissiveR, command.emissiveG, command.emissiveB);
+    surface.roughness = command.roughness;
+    surface.metallic = command.metallic;
+    const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
+    // APEX_NORMALMAP=0 turns tangent-space normal mapping off for comparison.
+    static const bool normalMapsEnabled = [] {
+        const char *value = std::getenv("APEX_NORMALMAP");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    surface.normalStrength = normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
+    surface.uvMeters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
+    surface.mipBias = renderer::materialMipBias(texId);
+    // Per-material polygon offset, carried by the command. APEX_NOBIAS=1 turns
+    // it off to compare a coplanar test scene with and without the offset.
+    static const bool offsetEnabled = std::getenv("APEX_NOBIAS") == nullptr;
+    surface.polygonOffsetFactor = offsetEnabled ? command.polygonOffsetFactor : 0.0f;
+    surface.polygonOffsetUnits = offsetEnabled ? command.polygonOffsetUnits : 0.0f;
+
+    // A baked closed mesh starts at vertex 0; a cached patch points at its own
+    // slice and must stay two-sided. APEX_NOCULL turns the cull off: a scene that
+    // loses faces with it on has a winding problem, not a culling problem.
+    static const bool cullEnabled = std::getenv("APEX_NOCULL") == nullptr;
+    draw.cull = cullEnabled && command.firstVertex == 0u &&
+                closedSolid(static_cast<renderer::MeshId>(command.mesh));
+    const Mat4 &model = *reinterpret_cast<const Mat4 *>(command.model);
+    draw.affine = model.m[3] == 0.0f && model.m[7] == 0.0f && model.m[11] == 0.0f &&
+                  model.m[15] == 1.0f;
+    draw.texture = command.texture;
+    draw.normalMap = surface.normalStrength > 0.0f && job.atlas->normalPixels != nullptr;
+    const u32 texture = command.texture;
+    for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+        const u32 levelAtlasSize = renderer::kAtlasSize >> level;
+        const u32 levelTileSize = renderer::kTileSize >> level;
+        const usize tileBase = static_cast<usize>((texture / 4u) * levelTileSize) *
+                                   levelAtlasSize +
+                               (texture % 4u) * levelTileSize;
+        MipLevel &mip = draw.mips[level];
+        mip.base = job.atlas->pixels +
+                   (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
+        mip.rowStride = levelAtlasSize * 4u;
+        mip.mask = levelTileSize - 1u;
+        mip.ts = static_cast<f32>(levelTileSize);
+        if (draw.normalMap) {
+            MipLevel &nmip = draw.normalMips[level];
+            nmip.base = job.atlas->normalPixels +
+                        (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
+            nmip.rowStride = levelAtlasSize * 4u;
+            nmip.mask = levelTileSize - 1u;
+            nmip.ts = static_cast<f32>(levelTileSize);
+        }
+    }
+}
+
+// Shared geometry stage for one draw command: culling, vertex transform,
+// six-plane clipping, projection and fan triangulation. The binning pass and
+// the band fallback both call it, so they produce the same ScreenVertex values.
+template <typename EmitFn>
+void CpuRaster::emitCommandTriangles(const Job &job, const renderer::RenderCommand &command,
+                                     const PreparedDraw &draw, u32 triBegin, u32 triEnd,
+                                     EmitFn &&emit) noexcept
+{
+    const u32 base = command.firstVertex;
+    const Mat4 mvp = *reinterpret_cast<const Mat4 *>(command.mvp);
+    const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
+    const f32 nearClip = job.nearPlane > kNearW ? job.nearPlane : kNearW;
+    const f32 farClip = job.farPlane;
+    constexpr f32 kGuardBand = 8.0f;
+    struct Plane {
+        f32 x, y, z, w;
+        f32 offset;
+    };
+    const Plane planes[6] = {
+        {0.0f, 0.0f, 0.0f, 1.0f, -nearClip},  // near: w >= near
+        {0.0f, 0.0f, 0.0f, -1.0f, farClip},   // far: w <= far
+        {1.0f, 0.0f, 0.0f, kGuardBand, 0.0f},  // left
+        {-1.0f, 0.0f, 0.0f, kGuardBand, 0.0f}, // right
+        {0.0f, 1.0f, 0.0f, kGuardBand, 0.0f},  // bottom
+        {0.0f, -1.0f, 0.0f, kGuardBand, 0.0f}, // top
+    };
+    auto planeDistance = [](const Plane &plane, const ClipVertex &v) noexcept {
+        return plane.x * v.clip.x + plane.y * v.clip.y + plane.z * v.clip.z +
+               plane.w * v.clip.w + plane.offset;
+    };
+    for (u32 t = triBegin; t < triEnd; ++t) {
+        const u32 i = t * 3u;
+        const u32 i0 = job.geometry->indices[command.firstIndex + i + 0] + base;
+        const u32 i1 = job.geometry->indices[command.firstIndex + i + 1] + base;
+        const u32 i2 = job.geometry->indices[command.firstIndex + i + 2] + base;
+        const renderer::Vertex *v[3] = {&job.geometry->vertices[i0],
+                                        &job.geometry->vertices[i1],
+                                        &job.geometry->vertices[i2]};
+        // World positions serve both the back-face test and the vertex stage.
+        Vec3 worldPos[3];
+        if (draw.affine) {
+            for (u32 k = 0; k < 3; ++k) {
+                worldPos[k] = xformPointAffine(model, v[k]->position);
+            }
+        } else {
+            for (u32 k = 0; k < 3; ++k) {
+                worldPos[k] = xformPoint(model, v[k]->position);
+            }
+        }
+        if (draw.cull) {
+            const Vec3 &p0 = worldPos[0];
+            const Vec3 &p1 = worldPos[1];
+            const Vec3 &p2 = worldPos[2];
+            const Vec3 e1 = p1 - p0;
+            const Vec3 e2 = p2 - p0;
+            const Vec3 fn = cross(e1, e2);
+            const f32 cx = (p0.x + p1.x + p2.x) * (1.0f / 3.0f);
+            const f32 cy = (p0.y + p1.y + p2.y) * (1.0f / 3.0f);
+            const f32 cz = (p0.z + p1.z + p2.z) * (1.0f / 3.0f);
+            if (fn.x * (draw.surface.camera.x - cx) + fn.y * (draw.surface.camera.y - cy) +
+                fn.z * (draw.surface.camera.z - cz) <= 0.0f) {
+                continue;
+            }
+        }
+
+        // ---- Vertex stage: transform and fog. Lighting waits for the pixel.
+        ClipVertex input[3];
+        for (u32 k = 0; k < 3; ++k) {
+            const Vec4 clip = xform4(mvp, Vec4(v[k]->position.x, v[k]->position.y,
+                                               v[k]->position.z, 1.0f));
+            const Vec3 &worldPosition = worldPos[k];
+            const Vec3 worldNormal = normalizeFast(xformVector(model, v[k]->normal));
+            Vec3 worldTangent = xformVector(model, v[k]->tangent);
+            const f32 tangentLen = fastSqrt(dot(worldTangent, worldTangent));
+            if (tangentLen > 1e-6f) {
+                worldTangent = worldTangent * (1.0f / tangentLen);
+            } else {
+                worldTangent = Vec3(1.0f, 0.0f, 0.0f);
+            }
+
+            ClipVertex &out = input[k];
+            out.clip = clip;
+            out.u = v[k]->uv.x * command.uvScaleX;
+            out.v = v[k]->uv.y * command.uvScaleY;
+            out.nx = worldNormal.x;
+            out.ny = worldNormal.y;
+            out.nz = worldNormal.z;
+            out.wx = worldPosition.x;
+            out.wy = worldPosition.y;
+            out.wz = worldPosition.z;
+            out.tx = worldTangent.x;
+            out.ty = worldTangent.y;
+            out.tz = worldTangent.z;
+            out.tangentSign = v[k]->tangentSign >= 0.0f ? 1.0f : -1.0f;
+        }
+
+        // Flat faces keep the triplanar object-space UVs.
+        const f32 same01 = input[0].nx * input[1].nx + input[0].ny * input[1].ny +
+                           input[0].nz * input[1].nz;
+        const f32 same02 = input[0].nx * input[2].nx + input[0].ny * input[2].ny +
+                           input[0].nz * input[2].nz;
+        if (same01 > 0.9999f && same02 > 0.9999f) {
+            const f32 meters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
+            const f32 invMeters = 1.0f / meters;
+            const f32 ax = std::fabs(input[0].nx);
+            const f32 ay = std::fabs(input[0].ny);
+            const f32 az = std::fabs(input[0].nz);
+            for (u32 k = 0; k < 3; ++k) {
+                const Vec3 local = xformVector(model, v[k]->position);
+                if (ax >= ay && ax >= az) {
+                    input[k].u = local.z * invMeters;
+                    input[k].v = local.y * invMeters;
+                } else if (ay >= az) {
+                    input[k].u = local.x * invMeters;
+                    input[k].v = local.z * invMeters;
+                } else {
+                    input[k].u = local.x * invMeters;
+                    input[k].v = local.y * invMeters;
+                }
+            }
+        }
+
+        // ---- Clip against the six planes of the view volume, with a guard band.
+        ClipVertex polygon[16];
+        polygon[0] = input[0];
+        polygon[1] = input[1];
+        polygon[2] = input[2];
+        u32 polygonCount = 3;
+        bool fullyInside = true;
+        for (u32 k = 0; k < 3; ++k) {
+            const Vec4 &c = input[k].clip;
+            if (c.w < nearClip || c.w > farClip || c.x < -kGuardBand * c.w ||
+                c.x > kGuardBand * c.w || c.y < -kGuardBand * c.w ||
+                c.y > kGuardBand * c.w) {
+                fullyInside = false;
+                break;
+            }
+        }
+        for (const Plane &plane : planes) {
+            if (fullyInside) {
+                break;
+            }
+            bool allInside = true;
+            for (u32 k = 0; k < polygonCount; ++k) {
+                if (planeDistance(plane, polygon[k]) < 0.0f) {
+                    allInside = false;
+                    break;
+                }
+            }
+            if (allInside) {
+                continue;
+            }
+            ClipVertex clipped[16];
+            u32 clippedCount = 0;
+            for (u32 k = 0; k < polygonCount; ++k) {
+                const ClipVertex &a = polygon[k];
+                const ClipVertex &b = polygon[(k + 1u) % polygonCount];
+                const f32 da = planeDistance(plane, a);
+                const f32 db = planeDistance(plane, b);
+                const bool insideA = da >= 0.0f;
+                const bool insideB = db >= 0.0f;
+                if (insideA) {
+                    clipped[clippedCount++] = a;
+                }
+                if (insideA != insideB) {
+                    const f32 t = da / (da - db);
+                    clipped[clippedCount++] = mixClip(a, b, t);
+                }
+            }
+            polygonCount = clippedCount;
+            if (polygonCount < 3) {
+                break;
+            }
+            for (u32 k = 0; k < polygonCount; ++k) {
+                polygon[k] = clipped[k];
+            }
+        }
+        if (polygonCount < 3) {
+            continue;
+        }
+
+        // ---- Project the resulting fan into screen space.
+        for (u32 fan = 1; fan + 1 < polygonCount; ++fan) {
+            const ClipVertex *src[3] = {&polygon[0], &polygon[fan], &polygon[fan + 1]};
+            ScreenVertex sv[3];
+            for (u32 k = 0; k < 3; ++k) {
+                const f32 invW = fastRecip(src[k]->clip.w);
+                const f32 ndcX = src[k]->clip.x * invW;
+                const f32 ndcY = src[k]->clip.y * invW;
+                const f32 ndcZ = src[k]->clip.z * invW;
+                ScreenVertex &out = sv[k];
+                out.x = (ndcX * 0.5f + 0.5f) * static_cast<f32>(job.width);
+                out.y = (0.5f - ndcY * 0.5f) * static_cast<f32>(job.height);
+                // Snap to the 28.4 grid before the barycentric setup: coverage
+                // and interpolation use the same coordinates, so a shared edge
+                // is neither cracked nor shaded twice.
+                out.x = std::floor(out.x * static_cast<f32>(kSubPixelScale)) /
+                        static_cast<f32>(kSubPixelScale);
+                out.y = std::floor(out.y * static_cast<f32>(kSubPixelScale)) /
+                        static_cast<f32>(kSubPixelScale);
+                out.z = ndcZ * 0.5f + 0.5f;
+                out.u = src[k]->u * invW;
+                out.v = src[k]->v * invW;
+                out.invW = invW;
+                out.nx = src[k]->nx * invW;
+                out.ny = src[k]->ny * invW;
+                out.nz = src[k]->nz * invW;
+                out.wx = src[k]->wx * invW;
+                out.wy = src[k]->wy * invW;
+                out.wz = src[k]->wz * invW;
+                out.tx = src[k]->tx * invW;
+                out.ty = src[k]->ty * invW;
+                out.tz = src[k]->tz * invW;
+                out.tangentSign = src[k]->tangentSign;
+            }
+            emit(sv);
+        }
+    }
+}
+
+// Builds the whole frame's bin lists: one pass over the commands clips and
+// projects each triangle, stores it once, and counts its tile coverage; a
+// second pass fills the per-tile lists in submission order. Returns false when
+// the command layout cannot be split (a Clear after a DrawIndexed) or an
+// allocation fails, so the caller can fall back to the band path.
+// Serial part of the tile binning: prepare each draw command's material state
+// and record the command's triangle range in the submission-order stream. The
+// triangle transform, clipping and binning themselves run in renderBinChunk on
+// every worker.
+bool CpuRaster::buildTileBins(Job &job) noexcept
+{
+    job.tileClear = false;
+    const u32 drawCount = job.count;
+    if (drawCount > preparedDrawCap_) {
+        const u32 newCap = drawCount < 64u ? 64u : drawCount;
+        PreparedDraw *grown = static_cast<PreparedDraw *>(
+            std::realloc(preparedDraws_, static_cast<usize>(newCap) * sizeof(PreparedDraw)));
+        if (grown == nullptr) {
+            return false;
+        }
+        preparedDraws_ = grown;
+        preparedDrawCap_ = newCap;
+    }
+    bool hasDraw = false;
+    u32 totalTris = 0u;
+    for (u32 ci = 0; ci < drawCount; ++ci) {
+        const renderer::RenderCommand &command = job.commands[ci];
+        switch (static_cast<renderer::CommandType>(command.type)) {
+        case renderer::CommandType::Clear:
+            if (hasDraw) {
+                return false;
+            }
+            job.tileClear = true;
+            break;
+        case renderer::CommandType::DrawIndexed: {
+            hasDraw = true;
+            PreparedDraw &draw = preparedDraws_[ci];
+            const renderer::MeshRange &range = job.geometry->meshes[command.mesh];
+            if (range.indexCount == 0u) {
+                draw.triStart = totalTris;
+                draw.triEnd = totalTris;
+                break;
+            }
+            prepareDraw(job, command, draw);
+            const u32 tris = command.indexCount / 3u;
+            draw.triStart = totalTris;
+            draw.triEnd = totalTris + tris;
+            totalTris += tris;
+            break;
+        }
+        case renderer::CommandType::SetPipeline:
+        case renderer::CommandType::Present:
+            break;
+        }
+    }
+    job.binTotalTris = totalTris;
+    job.tileCols = tileCols_;
+    job.tileRows = tileRows_;
+    job.tileCount = tileCount_;
+    return true;
+}
+
+// One worker's slice of the binning pass: it transforms, clips and projects the
+// triangles in its contiguous input range, stores them in its own prepared
+// array and builds its local per-tile lists. No lock is taken and the result
+// depends only on the slot boundaries, which are fixed functions of the input
+// count and the band count.
+void CpuRaster::renderBinChunk(const Job &job, u32 slot, u32 bands) noexcept
+{
+    if (slot > kMaxWorkers) {
+        return;
+    }
+    const u32 total = job.binTotalTris;
+    const u32 beginTri = static_cast<u32>((static_cast<u64>(total) * slot) / bands);
+    const u32 endTri = static_cast<u32>((static_cast<u64>(total) * (slot + 1u)) / bands);
+    u32 *localOffsets = slotBinOffsets_[slot];
+    for (u32 t = 0; t < tileCount_; ++t) {
+        localOffsets[t] = 0u;
+    }
+    PreparedTriangle *slotBuf = slotTris_[slot];
+    u32 cap = slotTriCap_[slot];
+    u32 triCount = 0u;
+    u64 submitted = 0u;
+    bool ok = true;
+    auto pushTriangle = [&](u32 drawIndex, const ScreenVertex *sv) noexcept {
+        ++submitted;
+        const i32 x0 = static_cast<i32>(sv[0].x * static_cast<f32>(kSubPixelScale));
+        const i32 y0 = static_cast<i32>(sv[0].y * static_cast<f32>(kSubPixelScale));
+        const i32 x1 = static_cast<i32>(sv[1].x * static_cast<f32>(kSubPixelScale));
+        const i32 y1 = static_cast<i32>(sv[1].y * static_cast<f32>(kSubPixelScale));
+        const i32 x2 = static_cast<i32>(sv[2].x * static_cast<f32>(kSubPixelScale));
+        const i32 y2 = static_cast<i32>(sv[2].y * static_cast<f32>(kSubPixelScale));
+        if (edgeFunction(x0, y0, x1, y1, x2, y2) == 0) {
+            return;
+        }
+        const i32 minX = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+        const i32 maxX = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+        const i32 minY = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+        const i32 maxY = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+        i32 pxMin = (minX >> kSubPixelBits) < 0 ? 0 : (minX >> kSubPixelBits);
+        i32 pxMax = (maxX >> kSubPixelBits) >= static_cast<i32>(job.width)
+                        ? static_cast<i32>(job.width) - 1
+                        : (maxX >> kSubPixelBits);
+        i32 pyMin = (minY >> kSubPixelBits) < 0 ? 0 : (minY >> kSubPixelBits);
+        i32 pyMax = (maxY >> kSubPixelBits) >= static_cast<i32>(job.height)
+                        ? static_cast<i32>(job.height) - 1
+                        : (maxY >> kSubPixelBits);
+        if (pxMin < scissorX_) {
+            pxMin = scissorX_;
+        }
+        if (pxMax > scissorX_ + scissorWidth_ - 1) {
+            pxMax = scissorX_ + scissorWidth_ - 1;
+        }
+        if (pyMin < scissorY_) {
+            pyMin = scissorY_;
+        }
+        if (pyMax > scissorY_ + scissorHeight_ - 1) {
+            pyMax = scissorY_ + scissorHeight_ - 1;
+        }
+        if (pxMin > pxMax || pyMin > pyMax) {
+            return;
+        }
+        if (triCount >= cap) {
+            const u32 newCap = cap == 0u ? 1024u : cap * 2u;
+            PreparedTriangle *grown = static_cast<PreparedTriangle *>(
+                std::realloc(slotBuf, static_cast<usize>(newCap) * sizeof(PreparedTriangle)));
+            if (grown == nullptr) {
+                ok = false;
+                return;
+            }
+            slotBuf = grown;
+            slotTris_[slot] = grown;
+            slotTriCap_[slot] = newCap;
+            cap = newCap;
+        }
+        PreparedTriangle &pt = slotBuf[triCount++];
+        pt.v[0] = sv[0];
+        pt.v[1] = sv[1];
+        pt.v[2] = sv[2];
+        pt.draw = drawIndex;
+        pt.tileX0 = static_cast<u16>(pxMin / static_cast<i32>(kTileSize));
+        pt.tileX1 = static_cast<u16>(pxMax / static_cast<i32>(kTileSize));
+        pt.tileY0 = static_cast<u16>(pyMin / static_cast<i32>(kTileSize));
+        pt.tileY1 = static_cast<u16>(pyMax / static_cast<i32>(kTileSize));
+        for (u32 ty = pt.tileY0; ty <= pt.tileY1; ++ty) {
+            for (u32 tx = pt.tileX0; tx <= pt.tileX1; ++tx) {
+                ++localOffsets[ty * tileCols_ + tx];
+            }
+        }
+    };
+    if (beginTri < endTri) {
+        for (u32 ci = 0; ci < job.count; ++ci) {
+            const renderer::RenderCommand &command = job.commands[ci];
+            if (static_cast<renderer::CommandType>(command.type) !=
+                renderer::CommandType::DrawIndexed) {
+                continue;
+            }
+            const PreparedDraw &draw = job.draws[ci];
+            if (draw.triEnd <= beginTri || draw.triStart >= endTri ||
+                draw.triEnd <= draw.triStart) {
+                continue;
+            }
+            const u32 lo = draw.triStart > beginTri ? draw.triStart : beginTri;
+            const u32 hi = draw.triEnd < endTri ? draw.triEnd : endTri;
+            emitCommandTriangles(job, command, draw, lo - draw.triStart, hi - draw.triStart,
+                                 [&](const ScreenVertex *sv) { pushTriangle(ci, sv); });
+            if (!ok) {
+                break;
+            }
+        }
+    }
+    bandTriangles_[slot] += submitted;
+    if (!ok) {
+        binOk_.store(false, std::memory_order_relaxed);
+        return;
+    }
+    u32 totalEntries = 0u;
+    for (u32 t = 0; t < tileCount_; ++t) {
+        const u32 count = localOffsets[t];
+        localOffsets[t] = totalEntries;
+        totalEntries += count;
+    }
+    localOffsets[tileCount_] = totalEntries;
+    if (totalEntries > slotBinEntryCap_[slot]) {
+        u32 newCap = slotBinEntryCap_[slot] == 0u ? 4096u : slotBinEntryCap_[slot];
+        while (newCap < totalEntries) {
+            newCap *= 2u;
+        }
+        u32 *grown = static_cast<u32 *>(
+            std::realloc(slotBinEntries_[slot], static_cast<usize>(newCap) * sizeof(u32)));
+        if (grown == nullptr) {
+            binOk_.store(false, std::memory_order_relaxed);
+            return;
+        }
+        slotBinEntries_[slot] = grown;
+        slotBinEntryCap_[slot] = newCap;
+    }
+    u32 *cursor = slotBinCursor_[slot];
+    for (u32 t = 0; t < tileCount_; ++t) {
+        cursor[t] = localOffsets[t];
+    }
+    const u32 encodedSlot = slot << 28;
+    for (u32 i = 0; i < triCount; ++i) {
+        const PreparedTriangle &pt = slotBuf[i];
+        for (u32 ty = pt.tileY0; ty <= pt.tileY1; ++ty) {
+            for (u32 tx = pt.tileX0; tx <= pt.tileX1; ++tx) {
+                const u32 tile = ty * tileCols_ + tx;
+                slotBinEntries_[slot][cursor[tile]++] = encodedSlot | i;
+            }
+        }
+    }
+}
+
+// Merges the per-slot bin lists into the global tile lists in slot order. Since
+// each slot owns a contiguous input range, the merged list of every tile is in
+// submission order whatever the number of threads.
+bool CpuRaster::finalizeTileBins(Job &job) noexcept
+{
+    if (!binOk_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const u32 bands = workerCount_ + 1u;
+    for (u32 t = 0; t < tileCount_; ++t) {
+        u32 total = 0u;
+        for (u32 s = 0; s < bands; ++s) {
+            const u32 *offs = slotBinOffsets_[s];
+            total += offs[t + 1u] - offs[t];
+        }
+        binOffsets_[t] = total;
+    }
+    u32 totalEntries = 0u;
+    for (u32 t = 0; t < tileCount_; ++t) {
+        const u32 count = binOffsets_[t];
+        binOffsets_[t] = totalEntries;
+        totalEntries += count;
+    }
+    binOffsets_[tileCount_] = totalEntries;
+    if (totalEntries > binEntryCap_) {
+        u32 newCap = binEntryCap_ == 0u ? 16384u : binEntryCap_;
+        while (newCap < totalEntries) {
+            newCap *= 2u;
+        }
+        u32 *grown = static_cast<u32 *>(
+            std::realloc(binEntries_, static_cast<usize>(newCap) * sizeof(u32)));
+        if (grown == nullptr) {
+            return false;
+        }
+        binEntries_ = grown;
+        binEntryCap_ = newCap;
+    }
+    for (u32 t = 0; t < tileCount_; ++t) {
+        binCursor_[t] = binOffsets_[t];
+    }
+    for (u32 s = 0; s < bands; ++s) {
+        const u32 *offs = slotBinOffsets_[s];
+        const u32 *entries = slotBinEntries_[s];
+        for (u32 t = 0; t < tileCount_; ++t) {
+            const u32 a = offs[t];
+            const u32 b = offs[t + 1u];
+            if (a < b) {
+                std::memcpy(binEntries_ + binCursor_[t], entries + a,
+                            static_cast<usize>(b - a) * sizeof(u32));
+                binCursor_[t] += b - a;
+            }
+        }
+    }
+    // Heaviest tiles first: the dynamic queue then hands the long tiles out at
+    // the start and keeps the tail small. The processing order does not change
+    // any pixel, only the load balance between threads.
+    for (u32 t = 0; t < tileCount_; ++t) {
+        tileOrder_[t] = t;
+    }
+    std::sort(tileOrder_, tileOrder_ + tileCount_, [this](u32 a, u32 b) noexcept {
+        const u32 ca = binOffsets_[a + 1u] - binOffsets_[a];
+        const u32 cb = binOffsets_[b + 1u] - binOffsets_[b];
+        return ca != cb ? ca > cb : a < b;
+    });
+    for (u32 s = 0; s < bands; ++s) {
+        job.slotTris[s] = slotTris_[s];
+    }
+    job.binEntries = binEntries_;
+    job.binOffsets = binOffsets_;
+    job.tileOrder = tileOrder_;
+    job.tileCols = tileCols_;
+    job.tileRows = tileRows_;
+    job.tileCount = tileCount_;
+    return true;
+}
+
 void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
 {
     if (job.pass == 3u) {
@@ -4081,116 +4925,17 @@ void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
         const renderer::RenderCommand &command = job.commands[i];
         switch (static_cast<renderer::CommandType>(command.type)) {
         case renderer::CommandType::Clear: {
-            // The clear colour arrives in linear light (Job::sky). Its 4x4
-            // ordered-dither variants are tone mapped once, then written
-            // straight into the 8-bit target. The 0xFFFF (u16) or FLT_MAX
-            // (f32) depth marks the pixel as untouched, so the resolve pass
-            // skips it.
-            const bool debugLinear = debugEncodeView(job.debugView);
-            u32 skyPixel[16];
-            for (u32 i = 0; i < 16u; ++i) {
-                const f32 d = bayerOffset(i & 3u, i >> 2);
-                u32 R;
-                u32 G;
-                u32 B;
-                if (debugLinear) {
-                    R = encodeSrgb(job.sky.x * job.exposure, d);
-                    G = encodeSrgb(job.sky.y * job.exposure, d);
-                    B = encodeSrgb(job.sky.z * job.exposure, d);
-                } else {
-                    R = quantizeByte(toneLookup(job.toneLut, job.sky.x, job.exposure), d);
-                    G = quantizeByte(toneLookup(job.toneLut, job.sky.y, job.exposure), d);
-                    B = quantizeByte(toneLookup(job.toneLut, job.sky.z, job.exposure), d);
-                }
-                skyPixel[i] = (R << 16) | (G << 8) | B;
-            }
-            const u32 x0 = static_cast<u32>(scissorX_);
-            const u32 x1 = x0 + static_cast<u32>(scissorWidth_);
+            const i32 clearX0 = scissorX_;
+            const i32 clearX1 = scissorX_ + scissorWidth_;
             const i32 clearTop = static_cast<i32>(top) < scissorY_ ? scissorY_
                                                                   : static_cast<i32>(top);
             const i32 clearBottom = static_cast<i32>(bottom) > scissorY_ + scissorHeight_
                                         ? scissorY_ + scissorHeight_
                                         : static_cast<i32>(bottom);
+            clearRect(job, clearX0, clearX1, clearTop, clearBottom);
             for (i32 y = clearTop; y < clearBottom; ++y) {
-                const usize rowBase = static_cast<usize>(y) * job.width;
-                const u32 tileRow = (static_cast<u32>(y) & 3u) << 2;
-                if (job.samples > 1u) {
-                    // MSAA: sky and untouched depth in every sample slot.
-                    u32 *colorSamples = job.msaaColor + rowBase * job.samples;
-                    u16 *d16 = job.depth16 ? job.msaaDepthU16 + rowBase * job.samples
-                                           : nullptr;
-                    f32 *d32 = job.depth16 ? nullptr
-                                           : job.msaaDepthF32 + rowBase * job.samples;
-                    for (u32 x = x0; x < x1; ++x) {
-                        const u32 px = skyPixel[tileRow | (x & 3u)];
-                        const usize base = static_cast<usize>(x) * job.samples;
-                        for (u32 si = 0; si < job.samples; ++si) {
-                            colorSamples[base + si] = px;
-                            if (d16 != nullptr) {
-                                d16[base + si] = 0xFFFFu;
-                            } else {
-                                d32[base + si] = kDepthClear;
-                            }
-                        }
-                    }
-                } else {
-                    u32 *row = job.colorTarget + rowBase;
-                    u16 *depthRow16 = job.depth16 ? job.depthU16 + rowBase : nullptr;
-                    f32 *depthRow32 = job.depth16 ? nullptr : job.depthF32 + rowBase;
-                    auto clearDepth = [&](u32 xx) noexcept {
-                        if (depthRow16 != nullptr) {
-                            depthRow16[xx] = 0xFFFFu;
-                        } else {
-                            depthRow32[xx] = kDepthClear;
-                        }
-                    };
-                    u32 x = x0;
-                    // Reach a multiple of 4 first, then write four pixels per
-                    // step: the 4x4 Bayer tile repeats every four columns.
-                    while (x < x1 && (x & 3u) != 0u) {
-                        row[x] = skyPixel[tileRow | (x & 3u)];
-                        clearDepth(x);
-                        ++x;
-                    }
-                    const u32 p0 = skyPixel[tileRow | 0u];
-                    const u32 p1 = skyPixel[tileRow | 1u];
-                    const u32 p2 = skyPixel[tileRow | 2u];
-                    const u32 p3 = skyPixel[tileRow | 3u];
-                    for (; x + 4u <= x1; x += 4u) {
-                        row[x + 0u] = p0;
-                        row[x + 1u] = p1;
-                        row[x + 2u] = p2;
-                        row[x + 3u] = p3;
-                        clearDepth(x + 0u);
-                        clearDepth(x + 1u);
-                        clearDepth(x + 2u);
-                        clearDepth(x + 3u);
-                    }
-                    for (; x < x1; ++x) {
-                        row[x] = skyPixel[tileRow | (x & 3u)];
-                        clearDepth(x);
-                    }
-                }
-                // Bloom reads the HDR colour buffer for every pixel, including
-                // the sky: fill untouched pixels with the clear colour here.
-                if (job.samples == 1u && job.bloomActive && job.color != nullptr) {
-                    const usize plane = static_cast<usize>(job.width) * job.height;
-                    f32 *cr = job.color + rowBase;
-                    f32 *cg = cr + plane;
-                    f32 *cb = cg + plane;
-                    for (u32 x = x0; x < x1; ++x) {
-                        cr[x] = job.sky.x;
-                        cg[x] = job.sky.y;
-                        cb[x] = job.sky.z;
-                    }
-                }
-                if (job.debugView == static_cast<u32>(DebugView::Overdraw) &&
-                    job.overdraw != nullptr) {
-                    std::memset(job.overdraw + rowBase + x0, 0,
-                                static_cast<usize>(x1 - x0) * sizeof(u16));
-                }
                 // No drawn span on this row yet.
-                rowMinX_[static_cast<usize>(y)] = static_cast<i32>(x1);
+                rowMinX_[static_cast<usize>(y)] = clearX1;
                 rowMaxX_[static_cast<usize>(y)] = -1;
             }
             break;
@@ -4973,36 +5718,10 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
     const Mat4 mvp = *reinterpret_cast<const Mat4 *>(command.mvp);
     const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
 
-    Surface surface;
-    // Material tints are 8-bit sRGB colours: decode them to linear light.
-    surface.base = Vec3(decodeSrgb((command.color >> 16) & 0xFFu),
-                        decodeSrgb((command.color >> 8) & 0xFFu),
-                        decodeSrgb(command.color & 0xFFu));
-    surface.camera = job.camera;
-    surface.emissive = Vec3(command.emissiveR, command.emissiveG, command.emissiveB);
-    surface.roughness = command.roughness;
-    surface.metallic = command.metallic;
-    const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
-    // APEX_NORMALMAP=0 turns tangent-space normal mapping off for comparison.
-    static const bool normalMapsEnabled = [] {
-        const char *value = std::getenv("APEX_NORMALMAP");
-        return value == nullptr || std::atoi(value) != 0;
-    }();
-    surface.normalStrength = normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
-    surface.uvMeters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
-    surface.mipBias = renderer::materialMipBias(texId);
-    // Per-material polygon offset, carried by the command. APEX_NOBIAS=1 turns
-    // it off to compare a coplanar test scene with and without the offset.
-    static const bool offsetEnabled = std::getenv("APEX_NOBIAS") == nullptr;
-    surface.polygonOffsetFactor = offsetEnabled ? command.polygonOffsetFactor : 0.0f;
-    surface.polygonOffsetUnits = offsetEnabled ? command.polygonOffsetUnits : 0.0f;
-
-    // A baked closed mesh starts at vertex 0; a cached patch points at its own
-    // slice and must stay two-sided. APEX_NOCULL turns the cull off: a scene that
-    // loses faces with it on has a winding problem, not a culling problem.
-    static const bool cullEnabled = std::getenv("APEX_NOCULL") == nullptr;
-    const bool cull = cullEnabled && command.firstVertex == 0u &&
-                      closedSolid(static_cast<renderer::MeshId>(command.mesh));
+    PreparedDraw draw;
+    prepareDraw(job, command, draw);
+    const Surface &surface = draw.surface;
+    const bool cull = draw.cull;
 
     for (u32 i = 0; i + 2 < command.indexCount; i += 3) {
         // Base vertex: baked meshes store absolute indices (base 0), a cached
@@ -5223,7 +5942,11 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
                 out.tz = src[k]->tz * invW;
                 out.tangentSign = src[k]->tangentSign;
             }
-            rasterizeTriangle(sv, command.texture, job, surface, bandTop, bandBottom, band);
+            bandPixels_[band] += rasterizeTriangle(sv, draw, job, std::numeric_limits<i32>::min(),
+                                                   std::numeric_limits<i32>::max(),
+                                                   static_cast<i32>(bandTop),
+                                                   static_cast<i32>(bandBottom) - 1,
+                                                   rowMinX_, rowMaxX_, 0);
             if (band == 0u) {
                 ++bandTriangles_[0]; // the scene, counted once, not once per band
             }
@@ -5231,21 +5954,24 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
     }
 }
 
-void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
-                                  const Surface &surface, u32 bandTop, u32 bandBottom,
-                                  u32 band) noexcept
+u64 CpuRaster::rasterizeTriangle(const ScreenVertex in[3], const PreparedDraw &draw,
+                                 const Job &job, i32 clipPxMin, i32 clipPxMax, i32 clipPyMin,
+                                 i32 clipPyMax, i32 *rowMinBase, i32 *rowMaxBase,
+                                 i32 rowYBase) noexcept
 {
     const Vec3 skyColor = job.sky;
-    i32 x0 = static_cast<i32>(sv[0].x * static_cast<f32>(kSubPixelScale));
-    i32 y0 = static_cast<i32>(sv[0].y * static_cast<f32>(kSubPixelScale));
-    i32 x1 = static_cast<i32>(sv[1].x * static_cast<f32>(kSubPixelScale));
-    i32 y1 = static_cast<i32>(sv[1].y * static_cast<f32>(kSubPixelScale));
-    i32 x2 = static_cast<i32>(sv[2].x * static_cast<f32>(kSubPixelScale));
-    i32 y2 = static_cast<i32>(sv[2].y * static_cast<f32>(kSubPixelScale));
+    const Surface &surface = draw.surface;
+    const ScreenVertex *v[3] = {&in[0], &in[1], &in[2]};
+    i32 x0 = static_cast<i32>(in[0].x * static_cast<f32>(kSubPixelScale));
+    i32 y0 = static_cast<i32>(in[0].y * static_cast<f32>(kSubPixelScale));
+    i32 x1 = static_cast<i32>(in[1].x * static_cast<f32>(kSubPixelScale));
+    i32 y1 = static_cast<i32>(in[1].y * static_cast<f32>(kSubPixelScale));
+    i32 x2 = static_cast<i32>(in[2].x * static_cast<f32>(kSubPixelScale));
+    i32 y2 = static_cast<i32>(in[2].y * static_cast<f32>(kSubPixelScale));
 
     i64 area = edgeFunction(x0, y0, x1, y1, x2, y2);
     if (area == 0) {
-        return;
+        return 0u;
     }
     if (area < 0) {
         // Two-sided rasterization: swap the winding instead of culling, so a
@@ -5256,9 +5982,9 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
         y1 = y2;
         x2 = tx;
         y2 = ty;
-        ScreenVertex tv = sv[1];
-        sv[1] = sv[2];
-        sv[2] = tv;
+        const ScreenVertex *tv = v[1];
+        v[1] = v[2];
+        v[2] = tv;
         area = -area;
     }
 
@@ -5272,8 +5998,6 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     i32 pxMax = (maxX >> kSubPixelBits) >= static_cast<i32>(job.width)
                     ? static_cast<i32>(job.width) - 1
                     : (maxX >> kSubPixelBits);
-    const i32 bandLow = static_cast<i32>(bandTop);
-    const i32 bandHigh = static_cast<i32>(bandBottom) - 1;
     i32 pyMin = (minY >> kSubPixelBits) < 0 ? 0 : (minY >> kSubPixelBits);
     i32 pyMax = (maxY >> kSubPixelBits) >= static_cast<i32>(job.height)
                     ? static_cast<i32>(job.height) - 1
@@ -5291,21 +6015,27 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     if (pyMax > scissorY_ + scissorHeight_ - 1) {
         pyMax = scissorY_ + scissorHeight_ - 1;
     }
-    // Keep the scan inside the strip owned by this thread.
-    if (pyMin < bandLow) {
-        pyMin = bandLow;
+    // Keep the scan inside the tile (or band) owned by this thread.
+    if (pxMin < clipPxMin) {
+        pxMin = clipPxMin;
     }
-    if (pyMax > bandHigh) {
-        pyMax = bandHigh;
+    if (pxMax > clipPxMax) {
+        pxMax = clipPxMax;
+    }
+    if (pyMin < clipPyMin) {
+        pyMin = clipPyMin;
+    }
+    if (pyMax > clipPyMax) {
+        pyMax = clipPyMax;
     }
     if (pxMin > pxMax || pyMin > pyMax) {
-        return;
+        return 0u;
     }
-    // Widen the drawn bounds of every row this triangle can touch. The band
-    // owns its rows, so the resolve pass can trust these bounds without a lock.
+    // Widen the drawn bounds of every row this triangle can touch. The row
+    // range belongs to this tile (or band), so no lock is needed.
     for (i32 y = pyMin; y <= pyMax; ++y) {
-        i32 &lo = rowMinX_[static_cast<usize>(y)];
-        i32 &hi = rowMaxX_[static_cast<usize>(y)];
+        i32 &lo = rowMinBase[static_cast<usize>(y - rowYBase)];
+        i32 &hi = rowMaxBase[static_cast<usize>(y - rowYBase)];
         if (pxMin < lo) {
             lo = pxMin;
         }
@@ -5324,27 +6054,27 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     // ---- Scan setup. Flat faces (ground, walls, boxes, quads) take the integer
     // shade and carry most of the screen; curved faces pay for per-pixel Phong.
     // Both walk plane equations, so the pixel loop only adds.
-    const f32 areaF = (sv[1].x - sv[0].x) * (sv[2].y - sv[0].y) -
-                      (sv[2].x - sv[0].x) * (sv[1].y - sv[0].y);
+    const f32 areaF = (v[1]->x - v[0]->x) * (v[2]->y - v[0]->y) -
+                      (v[2]->x - v[0]->x) * (v[1]->y - v[0]->y);
     if (std::fabs(areaF) < 1e-6f) {
-        return;
+        return 0u;
     }
     const f32 invAreaF = fastRecip(areaF);
     // Gradient of each barycentric weight over one step of x and of y.
-    const f32 kx0 = (sv[1].y - sv[2].y) * invAreaF;
-    const f32 kx1 = (sv[2].y - sv[0].y) * invAreaF;
+    const f32 kx0 = (v[1]->y - v[2]->y) * invAreaF;
+    const f32 kx1 = (v[2]->y - v[0]->y) * invAreaF;
     const f32 kx2 = -(kx0 + kx1);
-    const f32 ky0 = (sv[2].x - sv[1].x) * invAreaF;
-    const f32 ky1 = (sv[0].x - sv[2].x) * invAreaF;
+    const f32 ky0 = (v[2]->x - v[1]->x) * invAreaF;
+    const f32 ky1 = (v[0]->x - v[2]->x) * invAreaF;
     const f32 ky2 = -(ky0 + ky1);
 
     // Barycentric weights at the centre of the first pixel of the span.
     const f32 firstX = static_cast<f32>(pxMin) + 0.5f;
     const f32 firstY = static_cast<f32>(pyMin) + 0.5f;
-    const f32 l0 = ((sv[1].x - firstX) * (sv[2].y - firstY) -
-                    (sv[2].x - firstX) * (sv[1].y - firstY)) * invAreaF;
-    const f32 l1 = ((sv[2].x - firstX) * (sv[0].y - firstY) -
-                    (sv[0].x - firstX) * (sv[2].y - firstY)) * invAreaF;
+    const f32 l0 = ((v[1]->x - firstX) * (v[2]->y - firstY) -
+                    (v[2]->x - firstX) * (v[1]->y - firstY)) * invAreaF;
+    const f32 l1 = ((v[2]->x - firstX) * (v[0]->y - firstY) -
+                    (v[0]->x - firstX) * (v[2]->y - firstY)) * invAreaF;
     const f32 l2 = 1.0f - l0 - l1;
 
     Span span;
@@ -5375,7 +6105,7 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.roughness = surface.roughness;
     span.metallic = surface.metallic;
     span.normalStrength = surface.normalStrength;
-    span.tangentSign = sv[0].tangentSign;
+    span.tangentSign = v[0]->tangentSign;
     span.lights = job.lights;
     span.shadow = job.shadow;
     span.skyLinear = skyColor;
@@ -5405,46 +6135,46 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
         }
         return (1.0f / invW - 70.0f) * (0.85f / 130.0f);
     };
-    span.fogT = fogAt(sv[0].invW);
-    span.fogVaries = span.fogT != fogAt(sv[1].invW) || span.fogT != fogAt(sv[2].invW);
+    span.fogT = fogAt(v[0]->invW);
+    span.fogVaries = span.fogT != fogAt(v[1]->invW) || span.fogT != fogAt(v[2]->invW);
 
-    span.iw = l0 * sv[0].invW + l1 * sv[1].invW + l2 * sv[2].invW;
-    span.u = l0 * sv[0].u + l1 * sv[1].u + l2 * sv[2].u;
-    span.v = l0 * sv[0].v + l1 * sv[1].v + l2 * sv[2].v;
-    span.nx = l0 * sv[0].nx + l1 * sv[1].nx + l2 * sv[2].nx;
-    span.ny = l0 * sv[0].ny + l1 * sv[1].ny + l2 * sv[2].ny;
-    span.nz = l0 * sv[0].nz + l1 * sv[1].nz + l2 * sv[2].nz;
-    span.wx = l0 * sv[0].wx + l1 * sv[1].wx + l2 * sv[2].wx;
-    span.wy = l0 * sv[0].wy + l1 * sv[1].wy + l2 * sv[2].wy;
-    span.wz = l0 * sv[0].wz + l1 * sv[1].wz + l2 * sv[2].wz;
-    span.tx = l0 * sv[0].tx + l1 * sv[1].tx + l2 * sv[2].tx;
-    span.ty = l0 * sv[0].ty + l1 * sv[1].ty + l2 * sv[2].ty;
-    span.tz = l0 * sv[0].tz + l1 * sv[1].tz + l2 * sv[2].tz;
+    span.iw = l0 * v[0]->invW + l1 * v[1]->invW + l2 * v[2]->invW;
+    span.u = l0 * v[0]->u + l1 * v[1]->u + l2 * v[2]->u;
+    span.v = l0 * v[0]->v + l1 * v[1]->v + l2 * v[2]->v;
+    span.nx = l0 * v[0]->nx + l1 * v[1]->nx + l2 * v[2]->nx;
+    span.ny = l0 * v[0]->ny + l1 * v[1]->ny + l2 * v[2]->ny;
+    span.nz = l0 * v[0]->nz + l1 * v[1]->nz + l2 * v[2]->nz;
+    span.wx = l0 * v[0]->wx + l1 * v[1]->wx + l2 * v[2]->wx;
+    span.wy = l0 * v[0]->wy + l1 * v[1]->wy + l2 * v[2]->wy;
+    span.wz = l0 * v[0]->wz + l1 * v[1]->wz + l2 * v[2]->wz;
+    span.tx = l0 * v[0]->tx + l1 * v[1]->tx + l2 * v[2]->tx;
+    span.ty = l0 * v[0]->ty + l1 * v[1]->ty + l2 * v[2]->ty;
+    span.tz = l0 * v[0]->tz + l1 * v[1]->tz + l2 * v[2]->tz;
 
-    span.diwX = sv[0].invW * kx0 + sv[1].invW * kx1 + sv[2].invW * kx2;
-    span.diwY = sv[0].invW * ky0 + sv[1].invW * ky1 + sv[2].invW * ky2;
-    span.duX = sv[0].u * kx0 + sv[1].u * kx1 + sv[2].u * kx2;
-    span.duY = sv[0].u * ky0 + sv[1].u * ky1 + sv[2].u * ky2;
-    span.dvX = sv[0].v * kx0 + sv[1].v * kx1 + sv[2].v * kx2;
-    span.dvY = sv[0].v * ky0 + sv[1].v * ky1 + sv[2].v * ky2;
-    span.dnxX = sv[0].nx * kx0 + sv[1].nx * kx1 + sv[2].nx * kx2;
-    span.dnxY = sv[0].nx * ky0 + sv[1].nx * ky1 + sv[2].nx * ky2;
-    span.dnyX = sv[0].ny * kx0 + sv[1].ny * kx1 + sv[2].ny * kx2;
-    span.dnyY = sv[0].ny * ky0 + sv[1].ny * ky1 + sv[2].ny * ky2;
-    span.dnzX = sv[0].nz * kx0 + sv[1].nz * kx1 + sv[2].nz * kx2;
-    span.dnzY = sv[0].nz * ky0 + sv[1].nz * ky1 + sv[2].nz * ky2;
-    span.dwxX = sv[0].wx * kx0 + sv[1].wx * kx1 + sv[2].wx * kx2;
-    span.dwxY = sv[0].wx * ky0 + sv[1].wx * ky1 + sv[2].wx * ky2;
-    span.dwyX = sv[0].wy * kx0 + sv[1].wy * kx1 + sv[2].wy * kx2;
-    span.dwyY = sv[0].wy * ky0 + sv[1].wy * ky1 + sv[2].wy * ky2;
-    span.dwzX = sv[0].wz * kx0 + sv[1].wz * kx1 + sv[2].wz * kx2;
-    span.dwzY = sv[0].wz * ky0 + sv[1].wz * ky1 + sv[2].wz * ky2;
-    span.dtxX = sv[0].tx * kx0 + sv[1].tx * kx1 + sv[2].tx * kx2;
-    span.dtxY = sv[0].tx * ky0 + sv[1].tx * ky1 + sv[2].tx * ky2;
-    span.dtyX = sv[0].ty * kx0 + sv[1].ty * kx1 + sv[2].ty * kx2;
-    span.dtyY = sv[0].ty * ky0 + sv[1].ty * ky1 + sv[2].ty * ky2;
-    span.dtzX = sv[0].tz * kx0 + sv[1].tz * kx1 + sv[2].tz * kx2;
-    span.dtzY = sv[0].tz * ky0 + sv[1].tz * ky1 + sv[2].tz * ky2;
+    span.diwX = v[0]->invW * kx0 + v[1]->invW * kx1 + v[2]->invW * kx2;
+    span.diwY = v[0]->invW * ky0 + v[1]->invW * ky1 + v[2]->invW * ky2;
+    span.duX = v[0]->u * kx0 + v[1]->u * kx1 + v[2]->u * kx2;
+    span.duY = v[0]->u * ky0 + v[1]->u * ky1 + v[2]->u * ky2;
+    span.dvX = v[0]->v * kx0 + v[1]->v * kx1 + v[2]->v * kx2;
+    span.dvY = v[0]->v * ky0 + v[1]->v * ky1 + v[2]->v * ky2;
+    span.dnxX = v[0]->nx * kx0 + v[1]->nx * kx1 + v[2]->nx * kx2;
+    span.dnxY = v[0]->nx * ky0 + v[1]->nx * ky1 + v[2]->nx * ky2;
+    span.dnyX = v[0]->ny * kx0 + v[1]->ny * kx1 + v[2]->ny * kx2;
+    span.dnyY = v[0]->ny * ky0 + v[1]->ny * ky1 + v[2]->ny * ky2;
+    span.dnzX = v[0]->nz * kx0 + v[1]->nz * kx1 + v[2]->nz * kx2;
+    span.dnzY = v[0]->nz * ky0 + v[1]->nz * ky1 + v[2]->nz * ky2;
+    span.dwxX = v[0]->wx * kx0 + v[1]->wx * kx1 + v[2]->wx * kx2;
+    span.dwxY = v[0]->wx * ky0 + v[1]->wx * ky1 + v[2]->wx * ky2;
+    span.dwyX = v[0]->wy * kx0 + v[1]->wy * kx1 + v[2]->wy * kx2;
+    span.dwyY = v[0]->wy * ky0 + v[1]->wy * ky1 + v[2]->wy * ky2;
+    span.dwzX = v[0]->wz * kx0 + v[1]->wz * kx1 + v[2]->wz * kx2;
+    span.dwzY = v[0]->wz * ky0 + v[1]->wz * ky1 + v[2]->wz * ky2;
+    span.dtxX = v[0]->tx * kx0 + v[1]->tx * kx1 + v[2]->tx * kx2;
+    span.dtxY = v[0]->tx * ky0 + v[1]->tx * ky1 + v[2]->tx * ky2;
+    span.dtyX = v[0]->ty * kx0 + v[1]->ty * kx1 + v[2]->ty * kx2;
+    span.dtyY = v[0]->ty * ky0 + v[1]->ty * ky1 + v[2]->ty * ky2;
+    span.dtzX = v[0]->tz * kx0 + v[1]->tz * kx1 + v[2]->tz * kx2;
+    span.dtzY = v[0]->tz * ky0 + v[1]->tz * ky1 + v[2]->tz * ky2;
     span.duv4[0] = span.duX;
     span.duv4[1] = span.dvX;
     span.duv4[2] = span.duY;
@@ -5454,39 +6184,10 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.diw4[2] = span.diwY;
     span.diw4[3] = span.diwY;
 
-    // Prepare all mip levels of this texture's tile once per triangle: the
-    // pixel loop only picks a level from the UV derivatives.
-    for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
-        const u32 levelAtlasSize = renderer::kAtlasSize >> level;
-        const u32 levelTileSize = renderer::kTileSize >> level;
-        MipLevel &mip = span.mips[level];
-        const usize tileBase = static_cast<usize>((texture / 4u) * levelTileSize) *
-                                   levelAtlasSize +
-                               (texture % 4u) * levelTileSize;
-        mip.base = job.atlas->pixels +
-                   (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
-        mip.rowStride = levelAtlasSize * 4u;
-        mip.mask = levelTileSize - 1u;
-        mip.ts = static_cast<f32>(levelTileSize);
-    }
-    // Same mip levels for the tangent-space normal atlas when this material
-    // uses normal mapping.
-    span.normalMap = surface.normalStrength > 0.0f && job.atlas->normalPixels != nullptr;
-    if (span.normalMap) {
-        for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
-            const u32 levelAtlasSize = renderer::kAtlasSize >> level;
-            const u32 levelTileSize = renderer::kTileSize >> level;
-            MipLevel &mip = span.normalMips[level];
-            const usize tileBase =
-                static_cast<usize>((texture / 4u) * levelTileSize) * levelAtlasSize +
-                (texture % 4u) * levelTileSize;
-            mip.base = job.atlas->normalPixels +
-                       (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
-            mip.rowStride = levelAtlasSize * 4u;
-            mip.mask = levelTileSize - 1u;
-            mip.ts = static_cast<f32>(levelTileSize);
-        }
-    }
+    // The mip levels were prepared once per command by prepareDraw.
+    span.mips = draw.mips;
+    span.normalMips = draw.normalMips;
+    span.normalMap = draw.normalMap;
 
     const i32 sampleX = pxMin * kSubPixelScale + sampleOffset;
     const i32 sampleY = pyMin * kSubPixelScale + sampleOffset;
@@ -5529,12 +6230,11 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.pyMax = pyMax;
 
     if (job.samples > 1u) {
-        bandPixels_[band] += job.depth16 ? rasterizeSpan<true, true>(span)
-                                         : rasterizeSpan<false, true>(span);
-    } else {
-        bandPixels_[band] += job.depth16 ? rasterizeSpan<true, false>(span)
-                                         : rasterizeSpan<false, false>(span);
+        return job.depth16 ? rasterizeSpan<true, true>(span)
+                           : rasterizeSpan<false, true>(span);
     }
+    return job.depth16 ? rasterizeSpan<true, false>(span)
+                       : rasterizeSpan<false, false>(span);
 }
 
 } // namespace apex::backend
