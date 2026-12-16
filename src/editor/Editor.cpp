@@ -1,4 +1,4 @@
-// ApexCore Editor: scenes are text, and so is the game code.
+// Renderbud Editor: scenes are text, and so is the game code.
 //
 // The window is split into an entity list, a 3D viewport rendered by the
 // engine, and a code panel. The panel holds several files at once: a scene
@@ -32,7 +32,7 @@
 #include <cstring>
 #include <thread>
 
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 #include "editor/SceneParser.h"
 
 namespace {
@@ -1380,7 +1380,7 @@ void Editor::drawPanels(apex::Engine &engine) noexcept
     engine.fillRect(0, 0, width, kTopBarHeight, toColor(kBarColor));
     engine.fillRect(0, kTopBarHeight - 2, width, 2, toColor(0x2f2f3d));
     engine.fillRect(14, 9, 12, 12, toColor(kAccent));
-    engine.drawText(34, 7, toColor(kTextColor), "ApexCore Editor", 15, true);
+    engine.drawText(34, 7, toColor(kTextColor), "Renderbud Editor", 15, true);
     engine.drawText(190, 9, toColor(kDimColor), "|  scene + code C++  |  rendu CPU", 13,
                     false);
 
@@ -1485,7 +1485,7 @@ void Editor::onShutdown(apex::Engine &engine) noexcept
 int main(int argc, char **argv)
 {
     apex::Config config;
-    config.title = "ApexCore Editor";
+    config.title = "Renderbud Editor";
     config.width = 1280;
     config.height = 720;
     // The overlay is GDI text on the back buffer: draw 1:1 with the window so
