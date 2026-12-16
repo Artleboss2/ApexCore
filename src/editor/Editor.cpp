@@ -1493,7 +1493,11 @@ int main(int argc, char **argv)
     config.renderWidth = 1280;
     config.renderHeight = 720;
     config.entityCapacity = 512;
-    config.arenaBytes = 6u * 1024u * 1024u;
+    // 1280x720: about 8 MiB of geometry, colour/normal atlases, commands and
+    // world, then colour 11 MiB + f32 depth 3.7 MiB + tiny FXAA row scratch
+    // (~22 MiB total), or 4 colour + 4 depth samples (~36 MiB) in MSAA 4x.
+    // 48 MiB leaves a safe margin for both.
+    config.arenaBytes = 48u * 1024u * 1024u;
 
     apex::Engine engine;
     if (!engine.init(config)) {
