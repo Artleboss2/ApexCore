@@ -42,7 +42,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: apexcore-linux
+          name: renderbud-linux
           path: |
             build/*.deb
             build/*.tar.gz
@@ -74,12 +74,12 @@ jobs:
 
       - name: DMG
         run: |
-          hdiutil create -volname ApexCore -srcfolder dist -ov -format UDZO \
-            "build/apexcore-${GITHUB_REF_NAME:-dev}-macOS.dmg"
+          hdiutil create -volname Renderbud -srcfolder dist -ov -format UDZO \
+            "build/renderbud-${GITHUB_REF_NAME:-dev}-macOS.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: apexcore-macos
+          name: renderbud-macos
           path: |
             build/*.dmg
             build/*.zip
