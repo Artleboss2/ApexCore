@@ -17,7 +17,6 @@ jobs:
       - name: Patch files
         run: |
           python3 - <<'PY'
-          import re
           from pathlib import Path
 
           def patch(path, fn):
@@ -43,12 +42,20 @@ jobs:
               return s
 
           def cocoa(s):
-              return re.sub(r"^[ \\t]*layer\\.autoResizeDrawable = YES;[ \\t]*\\n", "", s, flags=re.M)
+              return s.replace("layer.autoResizeDrawable = YES;", "")
 
           def winh(s):
-              for name in ("deviceContext_", "bitmap_", "memoryDc_", "font_", "textColor_", "textState_", "lastCursorX_", "lastCursorY_"):
-                  s = re.sub(r"(?m)^([ \\t]*)((?:void \\*|u32 |bool |i32 )" + re.escape(name) + r" = )",
-                             r"\\1[[maybe_unused]] \\2", s, count=1)
+              for decl in (
+                  "void *deviceContext_ = nullptr;",
+                  "void *bitmap_ = nullptr;",
+                  "void *memoryDc_ = nullptr;",
+                  "void *font_ = nullptr;",
+                  "u32 textColor_ = 0xFFFFFFFFu;",
+                  "bool textState_ = false;",
+                  "i32 lastCursorX_ = 0;",
+                  "i32 lastCursorY_ = 0;",
+              ):
+                  s = s.replace(decl, "[[maybe_unused]] " + decl, 1)
               return s
 
           patch("src/backend_gpu/gpu_backend.cpp", gpu)
