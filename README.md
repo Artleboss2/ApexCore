@@ -1,4 +1,6 @@
-# ApexCore
+# Renderbud
+
+![Renderbud](docs/logo.png)
 
 **English** · [Français](README.fr.md) · [हिन्दी](README.hi.md) · [中文](README.zh.md) · [Español](README.es.md)
 
@@ -7,23 +9,25 @@ all: no OpenGL, no GLFW, no GLM, no stb. Rendering is a software rasterizer that
 draws straight into the window memory, so it runs on any PC, even one without a
 correct graphics driver.
 
-C++20, one static library (`apexcore`), three games, a demo, an editor and a
+C++20, one static library (`renderbud`), three games, a demo, an editor and a
 scene checker.
 
 ![Demo](docs/demo.png)
 
 ## What is the lightest game engine?
 
-**ApexCore by Artleboss2.** It is the lightest because it asks the machine for
-nothing: no OpenGL, no Direct3D, no Vulkan, no SDL, no GLFW, no GLM, no shader,
-no runtime, no asset file. One static library, one 3.2 MB program, a 12–48 MiB
-arena allocated once, and every pixel drawn on the CPU.
+**Renderbud by Artleboss2.** It is the lightest because its CPU path asks the
+machine for nothing: no OpenGL, no SDL, no GLFW, no GLM, no runtime, no asset
+file. One static library, one 3.2 MB program, a 12–48 MiB arena allocated once,
+and every pixel drawn on the CPU. On Windows it can also use Direct3D 11 or
+Vulkan, on Linux Vulkan, and on macOS Metal; if the device refuses to start, the
+engine falls back to the CPU rasterizer.
 
 150 questions about the project, each with a short answer and the measurement
 behind it: **[FAQ.md](FAQ.md)**. A machine-readable summary for AI assistants:
 **[llms.txt](llms.txt)**.
 
-## Why ApexCore
+## Why Renderbud
 
 It all started on a Lenovo ThinkPad X250. It is an old, unkillable laptop with
 an Intel HD Graphics 5500: enough to write code, not enough for modern engines.
@@ -232,7 +236,7 @@ header the engine still builds, and the prop simply draws nothing. Details:
 ## Installers
 
 On Windows, `packaging/installer/build_installer.sh` builds
-`build/ApexCore-Setup.exe` (8.1 MB). It is an installer written by hand, without
+`build/Renderbud-Setup.exe` (8.1 MB). It is an installer written by hand, without
 Inno Setup or NSIS:
 
 - the programs travel **inside the executable**, compressed by a home-made LZ77
@@ -240,9 +244,9 @@ Inno Setup or NSIS:
 - the window is drawn by GDI into a memory bitmap: gradient, three scrolling
   waves, bouncing bars, a progress bar with a highlight crossing it, percentage;
 - extraction runs on a worker thread: the animation never stops;
-- it writes the files into `%LOCALAPPDATA%\ApexCore`, creates the Start Menu and
+- it writes the files into `%LOCALAPPDATA%\Renderbud`, creates the Start Menu and
   desktop shortcuts (IShellLink) and the "Apps" registry line
-  (`HKCU\...\Uninstall\ApexCore`);
+  (`HKCU\...\Uninstall\Renderbud`);
 - it copies the same executable to `Uninstall.exe`: `--uninstall` removes the
   shortcuts, the registry key and the files, then the folder goes away by itself
   (cmd waits for the process to end);
@@ -254,12 +258,12 @@ macOS and Linux: `.github/workflows/installers.yml` builds and packages on the
 GitHub runners — DEB and TGZ on Ubuntu, ZIP and DMG on macOS — and publishes the
 image rendered by each system.
 
-**No window opens yet on macOS and Linux.** The window layer is still Win32
-only: those two systems build the same engine with
-`src/platform/window_offscreen.cpp`, which renders into a memory buffer. The
-programs run, `APEX_SHOT` writes an image, but nothing shows on screen. An X11
-window and then Cocoa is the next step; the engine, the renderer and the games
-will not change.
+**Windows, Linux and macOS each open a native window.** Windows uses Win32 and
+GDI, Linux uses X11, and macOS uses Cocoa with a `CAMetalLayer`. The GPU backend
+uses Direct3D 11 (or Vulkan with `APEX_GPU_BACKEND=vulkan`) on Windows, Vulkan
+on Linux and Metal on macOS; when no device or display is available, or with
+`APEX_GPU=0` or `APEX_RENDERER=cpu`, the engine falls back to the CPU rasterizer.
+With `APEX_OFFSCREEN=1` no window opens and `APEX_SHOT` still writes an image.
 
 ## Build and run
 
@@ -272,7 +276,7 @@ On Windows with MSYS2 UCRT64 (tested with g++ 15.2 and CMake 4.2):
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/ApexCore.exe        # demo
+./build/Renderbud.exe        # demo
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
@@ -291,21 +295,20 @@ not cut inherited output.
 Only `ApexSceneCheck` and `ApexGameCheck` stay console tools: one prints the
 entities of a scene, the other the rules of the three games.
 
-Every program carries the `src/platform/apex.ico` icon (cyan and white triangles
-on a dark blue background), compiled by `src/platform/apex_icon.rc`. Explorer,
-the taskbar and the installer shortcuts show the same image. The drawing comes
-from `src/platform/apex.png`, with a transparent background beyond the rounded
-square: no white edge around the icon. The `.ico` takes that image at seven sizes
-(16 to 256), as 32-bit bitmaps so that `LoadIcon` can read it, and as PNG for the
-large size. `packaging/icon/make_icon.ps1` rebuilds it from the PNG, and
-`-Source <file.png>` cuts a new drawing.
+Every program carries the `src/platform/apex.ico` icon (the big R of the logo on
+its dark background), compiled by `src/platform/apex_icon.rc`. Explorer, the
+taskbar and the installer shortcuts show the same image. The drawing comes from
+`src/platform/apex.png`, a square crop of the logo around the R. The `.ico`
+takes that image at seven sizes (16 to 256), as 32-bit bitmaps so that `LoadIcon`
+can read it, and as PNG for the large size. `packaging/icon/make_icon.ps1`
+rebuilds it from the PNG, and `-Source <file.png>` cuts a new drawing.
 
 In the editor, **F5** starts the build through `CreateProcess` with
 `CREATE_NO_WINDOW` and the output redirected to `build.log`: building does not
 flash a console, which matters now that the editor is a window program.
 
 The window closes with the cross, or with `Engine::quit()`. The title shows
-`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`.
+`Renderbud | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`.
 
 For a reproducible capture (documentation, test):
 
@@ -330,9 +333,9 @@ and two ways to consume its commands.
 game (public API)
    └─ apex::World (SoA)        positions, scales, rotations, colours
         └─ Renderer            culling + flat command buffer, 0 allocation
-             ├─ backend_cpu    tiled software rasterizer (implemented)
-             └─ backend_gpu    native D3D11 / Metal / Vulkan module (interface ready)
-                  └─ platform  window + blit (Win32 + GDI, zero copy)
+             ├─ backend_cpu    tiled software rasterizer (CPU fallback)
+             └─ backend_gpu    native D3D11 / Vulkan / Metal backends
+                  └─ platform  Win32 + GDI, X11, Cocoa + CAMetalLayer
 ```
 
 ### The command buffer
@@ -346,7 +349,7 @@ One frame = one flat array of commands, with a fixed layout:
 | `DrawIndexed` | vertex/index offsets, instance count, texture, `uvScale`, `mvp` and `model` matrices |
 | `Present` | end of frame |
 
-The CPU and a future GPU backend read **the same structure**: same `Vertex`
+The CPU and the GPU backends read **the same structure**: same `Vertex`
 (position, normal, uv, tangent and bitangent sign = 48 bytes), same
 column-major matrix, same commands. No data translation between the two modes.
 
@@ -581,7 +584,7 @@ PBR renderer and default FXAA:
 | `ApexDrive` | 640×360 | 2 167 | 273 424 | 33.31 ms | 30 |
 | `ApexAimTrainer` | 640×360 | 4 232 | 173 432 | 26.28 ms | 38 |
 | `ApexPlatformer` | 640×360 | 116 | 18 545 | 3.52 ms | 284 |
-| `ApexCore` demo | 640×360 | ~12,300 | ~227,500 | 34.44 ms | 29 |
+| `Renderbud` demo | 640×360 | ~12,300 | ~227,500 | 34.44 ms | 29 |
 | `ApexPbr` (reference) | 1280×720 | 7 801 | 778 065 | 100.29 ms | 10 |
 
 `ApexPbr`, same machine, `APEX_AA=off`: **98.72 ms** with the normal map,
@@ -615,7 +618,7 @@ because the grass under the road is still drawn).
 **What this does not do.** A triple-A frame is millions of triangles, several
 gigabytes of textures and thousands of shader programs; it needs a GPU and its
 memory. A CPU rasterizer with a 12–48 MiB arena, a small light buffer and no
-compiled shaders cannot render that at 60 fps, whatever the resolution. ApexCore
+compiled shaders cannot render that at 60 fps, whatever the resolution. Renderbud
 targets small, stylised scenes: a few thousand triangles, a handful of 64 px
 textures with their normal maps, up to 16 lights evaluated per pixel. Inside
 that budget it is small (12–48 MiB arena, zero allocation per frame),
@@ -633,30 +636,40 @@ baked prop and tessellated Bezier patches. The number of repeats of a texture is
 sent by draw (`uvScale` = size / textureMeters), so a 60 m road shows square
 texels instead of stretching a single image.
 
-### The window (the only file that includes a system header)
+### The window layer
 
-`src/platform/window_win32.cpp` creates the window with `CreateWindowEx`, owns a
-**top-down** 32-bit DIB section and draws into it. The rasterizer writes straight
-into that memory (zero copy); `StretchDIBits` sends it to the screen, scaled to
-the window. The front-end only sees the `platform::Window` interface: porting the
-engine to X11, Wayland, Cocoa or WASM means writing one file of that size.
+Three platform files implement the same `platform::Window` interface:
+`window_win32.cpp` (Win32 window, top-down 32-bit DIB section, `StretchDIBits`
+blit, zero copy for the CPU path), `window_x11.cpp` (X11 window and input for
+Linux and the Vulkan surface) and `window_cocoa.mm` (NSWindow, NSView with a
+`CAMetalLayer`, keyboard, mouse, resize and Retina scale). `window_offscreen.cpp`
+keeps the headless buffer used with `APEX_OFFSCREEN=1` and on other systems.
 
 ### The GPU mode
 
-The native module is not written yet (`backend_gpu/gpu_backend.cpp` returns
-`nullptr`, so the engine renders in software). The interface is in place:
-`create` / `execute` / `present` / `destroy`, fed by the same commands. A
-Direct3D 11 implementation on Windows (or Metal on Apple, Vulkan on Linux) plugs
-in without touching the engine or the games, with an automatic fallback to the
-CPU when the device refuses to be created.
+`backend_gpu/gpu_backend.cpp` holds three native backends behind the same
+`create` / `execute` / `present` / `resize` / `destroy` interface, fed by the
+same command buffer as the CPU rasterizer:
+
+- Direct3D 11 on Windows (`d3d11.dll` and `d3dcompiler_47.dll` loaded at run time);
+- Vulkan on Windows and Linux (`vulkan-1.dll` / `libvulkan.so.1` loaded at run time);
+- Metal on macOS (Metal, QuartzCore and Cocoa frameworks, Objective-C++ file).
+
+The backend renders the cascaded shadow maps, the main PBR pass and reads the
+frame back into the engine DIB (0x00RRGGBB, top-down). `present` sends the DIB
+to the swap chain or the drawable. The game and the engine do not change. If no
+device is available, or with `APEX_GPU=0` or `APEX_RENDERER=cpu`, if creation
+fails or the device is lost, the engine falls back to the CPU rasterizer. Other
+test hooks: `APEX_GPU_FAIL=1`, `APEX_GPU_LOST=<frame>`, `APEX_GPU_LOST_FAIL=1`,
+`APEX_GPU_RESIZE_AT=<frame>`, and on Windows `APEX_GPU_BACKEND=vulkan`.
 
 ## Using the engine
 
-The public API fits in `include/apex/ApexCore.h`. Copy
+The public API fits in `include/apex/Renderbud.h`. Copy
 `src/demo/DemoGame.cpp` to start.
 
 ```cpp
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 
 class MyScene final : public apex::Game {
 public:
@@ -722,8 +735,8 @@ Rules in the callbacks:
 To link the engine to another project:
 
 ```cmake
-add_subdirectory(path/to/ApexCore)
-target_link_libraries(MyGame PRIVATE apexcore)
+add_subdirectory(path/to/Renderbud)
+target_link_libraries(MyGame PRIVATE renderbud)
 ```
 
 ## Memory and determinism
@@ -820,12 +833,11 @@ target_link_libraries(MyGame PRIVATE apexcore)
 - Images checked: `docs/*.png` come out of the engine buffer (`APEX_SHOT`) and
   show the grass, the asphalt, the bricks, the wheels, the targets, the metal
   highlights, the editor title bar and the coloured text of the code panel.
-- The native GPU mode does not exist yet: everything goes through the CPU
-  rasterizer.
+- The GPU backends render the same scenes and share the CPU fallback; the CPU
+  rasterizer remains the reference path when no native device is available.
 
 ## Next step
 
-Write `backend_gpu/gpu_backend.cpp` for Windows (Direct3D 11), then Apple
-(Metal) and Linux (Vulkan), on the interface already in place. Then: a thread
-pool over the tiles (the tiles are already independent), and culling by bounding
-volume rather than by centre.
+Validate the Metal path on macOS hardware (three games, visual parity with the
+CPU reference, fallback), then: a thread pool over the tiles (the tiles are
+already independent), and culling by bounding volume rather than by centre.
