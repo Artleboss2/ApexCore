@@ -90,14 +90,15 @@ public:
     }
 
 private:
-    void *handle_ = nullptr;      // HWND
-    [[maybe_unused]] void *deviceContext_ = nullptr; // HDC
-    [[maybe_unused]] void *bitmap_ = nullptr;      // HBITMAP
-    [[maybe_unused]] void *memoryDc_ = nullptr;    // HDC holding the DIB, for overlay drawing
-    u32 *bits_ = nullptr;         // DIB pixels
+    void *handle_ = nullptr; // HWND on Windows, X11 Window on Linux
+    [[maybe_unused]] void *deviceContext_ = nullptr; // HDC (Win32 only)
+    [[maybe_unused]] void *bitmap_ = nullptr;        // HBITMAP (Win32 only)
+    [[maybe_unused]] void *memoryDc_ = nullptr;      // memory HDC (Win32 only)
+    u32 *bits_ = nullptr; // top-down 0x00RRGGBB back buffer
 
     // Overlay state: the GDI objects stay selected between calls, because
     // selecting a font for every string costs more than the string itself.
+    // Win32 only; the X11 and Cocoa windows keep their state in module globals.
     [[maybe_unused]] void *font_ = nullptr;
     [[maybe_unused]] u32 textColor_ = 0xFFFFFFFFu;
     [[maybe_unused]] bool textState_ = false;
