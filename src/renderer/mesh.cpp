@@ -36,6 +36,74 @@ struct Builder {
         return vertexCount++;
     }
 
+    // Generates the tangent frame of every baked vertex from the triangle UV
+    // derivatives (load-time bake, as required for normal mapping). The
+    // bitangent handedness is stored as a sign so cross(N, T) * sign follows
+    // the direction of increasing UV v.
+    void generateTangents(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
+    {
+        Vec3 *tanAcc = arena.allocateArray<Vec3>(geometry.vertexCount);
+        Vec3 *bitAcc = arena.allocateArray<Vec3>(geometry.vertexCount);
+        if (tanAcc == nullptr || bitAcc == nullptr) {
+            return;
+        }
+        for (u32 i = 0; i < geometry.vertexCount; ++i) {
+            tanAcc[i] = Vec3(0.0f, 0.0f, 0.0f);
+            bitAcc[i] = Vec3(0.0f, 0.0f, 0.0f);
+        }
+        for (u32 mesh = 0; mesh < kMeshCount; ++mesh) {
+            const MeshRange &range = geometry.meshes[mesh];
+            for (u32 i = 0; i + 2 < range.indexCount; i += 3) {
+                const u32 i0 = geometry.indices[range.firstIndex + i];
+                const u32 i1 = geometry.indices[range.firstIndex + i + 1];
+                const u32 i2 = geometry.indices[range.firstIndex + i + 2];
+                const Vertex &v0 = geometry.vertices[i0];
+                const Vertex &v1 = geometry.vertices[i1];
+                const Vertex &v2 = geometry.vertices[i2];
+                const Vec3 e1 = v1.position - v0.position;
+                const Vec3 e2 = v2.position - v0.position;
+                const f32 du1 = v1.uv.x - v0.uv.x;
+                const f32 dv1 = v1.uv.y - v0.uv.y;
+                const f32 du2 = v2.uv.x - v0.uv.x;
+                const f32 dv2 = v2.uv.y - v0.uv.y;
+                const f32 det = du1 * dv2 - du2 * dv1;
+                if (std::fabs(det) < 1e-12f) {
+                    continue;
+                }
+                const f32 inv = 1.0f / det;
+                const Vec3 t = (e1 * dv2 - e2 * dv1) * inv;
+                const Vec3 b = (e2 * du1 - e1 * du2) * inv;
+                tanAcc[i0] += t;
+                tanAcc[i1] += t;
+                tanAcc[i2] += t;
+                bitAcc[i0] += b;
+                bitAcc[i1] += b;
+                bitAcc[i2] += b;
+            }
+        }
+        for (u32 i = 0; i < geometry.vertexCount; ++i) {
+            Vertex &vertex = geometry.vertices[i];
+            const f32 nLen = std::sqrt(vertex.normal.x * vertex.normal.x +
+                                       vertex.normal.y * vertex.normal.y +
+                                       vertex.normal.z * vertex.normal.z);
+            const Vec3 n = nLen > 1e-6f ? vertex.normal / nLen
+                                         : Vec3(0.0f, 1.0f, 0.0f);
+            Vec3 t = tanAcc[i] - n * dot(n, tanAcc[i]);
+            const f32 tLen = std::sqrt(t.x * t.x + t.y * t.y + t.z * t.z);
+            if (tLen > 1e-5f) {
+                t = t / tLen;
+            } else {
+                // Degenerate UVs (sphere poles): any tangent perpendicular to N.
+                const Vec3 axis = std::fabs(n.y) < 0.9f ? Vec3(0.0f, 1.0f, 0.0f)
+                                                         : Vec3(1.0f, 0.0f, 0.0f);
+                t = normalize(cross(axis, n));
+            }
+            vertex.normal = n;
+            vertex.tangent = t;
+            vertex.tangentSign = dot(cross(n, t), bitAcc[i]) < 0.0f ? -1.0f : 1.0f;
+        }
+    }
+
     void addTriangle(u32 a, u32 b, u32 c) noexcept
     {
         indices[indexCount++] = a;
@@ -92,8 +160,10 @@ void buildSphere(Builder &b, MeshRange &range) noexcept
     range.firstVertex = b.vertexCount;
     range.firstIndex = b.indexCount;
 
-    constexpr u32 kSegments = 20;
-    constexpr u32 kRings = 12;
+    // 24x16: smooth silhouette and interpolated normals close enough to an
+    // analytic sphere for the PBR roughness sweep and reference comparison.
+    constexpr u32 kSegments = 24;
+    constexpr u32 kRings = 16;
 
     for (u32 ring = 0; ring <= kRings; ++ring) {
         const f32 v = static_cast<f32>(ring) / static_cast<f32>(kRings);
@@ -526,6 +596,102 @@ f32 textureMeters(TextureId texture) noexcept
     }
 }
 
+f32 materialMipBias(TextureId texture) noexcept
+{
+    switch (texture) {
+    // Crisp surfaces: brick and checker lines stay readable at 2 m and 40 m.
+    case TextureId::Brick:
+        return -0.20f;
+    case TextureId::Checker:
+        return -0.35f;
+    case TextureId::Target:
+        return -0.25f;
+    // Matte noise: a little softer, so a distant lawn or road does not sparkle.
+    case TextureId::Grass:
+        return 0.30f;
+    case TextureId::Asphalt:
+        return 0.20f;
+    case TextureId::Wood:
+    case TextureId::Metal:
+    case TextureId::White:
+    default:
+        return 0.0f;
+    }
+}
+
+void materialPolygonOffset(TextureId texture, f32 &factor, f32 &units) noexcept
+{
+    factor = 0.0f;
+    units = 0.0f;
+    switch (texture) {
+    // Road laid on grass, and white markers/kerbs laid on other faces: pulled
+    // toward the eye by one depth slope plus one depth step.
+    case TextureId::Asphalt:
+    case TextureId::White:
+        factor = -1.0f;
+        units = -1.0f;
+        break;
+    default:
+        break;
+    }
+}
+
+f32 materialRoughness(TextureId texture) noexcept
+{
+    switch (texture) {
+    case TextureId::Metal:
+        return 0.25f;
+    case TextureId::White:
+        return 0.45f;
+    case TextureId::Checker:
+        return 0.70f;
+    case TextureId::Brick:
+        return 0.85f;
+    case TextureId::Grass:
+        return 0.95f;
+    case TextureId::Asphalt:
+        return 0.90f;
+    case TextureId::Target:
+        return 0.60f;
+    case TextureId::Wood:
+    default:
+        return 0.70f;
+    }
+}
+
+f32 materialMetallic(TextureId texture) noexcept
+{
+    return texture == TextureId::Metal ? 1.0f : 0.0f;
+}
+
+Vec3 materialEmissive(TextureId) noexcept
+{
+    return Vec3(0.0f, 0.0f, 0.0f);
+}
+
+f32 materialNormalStrength(TextureId texture) noexcept
+{
+    switch (texture) {
+    case TextureId::Brick:
+        return 1.10f;
+    case TextureId::Wood:
+        return 0.80f;
+    case TextureId::Asphalt:
+        return 0.65f;
+    case TextureId::Grass:
+        return 0.55f;
+    case TextureId::Target:
+        return 0.35f;
+    case TextureId::Metal:
+        return 0.30f;
+    case TextureId::Checker:
+        return 0.18f;
+    case TextureId::White:
+    default:
+        return 0.0f;
+    }
+}
+
 bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
 {
     geometry.vertices = arena.allocateArray<Vertex>(kMaxVertices);
@@ -569,6 +735,9 @@ bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
 
     geometry.vertexCount = b.vertexCount;
     geometry.indexCount = b.indexCount;
+
+    // Tangent frames are generated once at load from the triangle UVs.
+    b.generateTangents(arena, geometry);
 
     for (u32 mesh = 0; mesh < kMeshCount; ++mesh) {
         const MeshRange &range = geometry.meshes[mesh];
