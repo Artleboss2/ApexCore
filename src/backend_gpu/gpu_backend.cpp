@@ -5533,8 +5533,12 @@ bool VulkanBackend::create(void *nativeWindow, u32 width, u32 height) noexcept
     const bool forceOffscreen = off != nullptr && std::atoi(off) != 0;
     const char *x11 = std::getenv("APEX_X11_WINDOW");
     const bool wantX11 = !forceOffscreen && x11 != nullptr && std::atoi(x11) != 0;
-    if (wantX11 && platform::x11CreateWindow("Renderbud", renderWidth_, renderHeight_)) {
-        ownsX11Window_ = true;
+    // The native window layer opens the X11 window first. Reuse it when it is
+    // there, and only take ownership when the backend had to create it itself.
+    const bool windowAlreadyOpen = platform::x11ActiveWindowHandle() != nullptr;
+    if (!forceOffscreen && (wantX11 || windowAlreadyOpen) &&
+        platform::x11CreateWindow("Renderbud", renderWidth_, renderHeight_)) {
+        ownsX11Window_ = !windowAlreadyOpen;
         offscreen_ = false;
     }
 #endif
