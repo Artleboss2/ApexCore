@@ -3999,8 +3999,8 @@ bool VulkanBackend::createSamplers() noexcept
     sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.minLod = 0.0f;
-    sci.maxLod = 6.0f;
+    sci.lodMinClamp = 0.0f;
+    sci.lodMaxClamp = 6.0f;
     sci.anisotropyEnable = anisotropy_ ? VK_TRUE : VK_FALSE;
     sci.maxAnisotropy = anisotropy_ ? maxAnisotropy_ : 1.0f;
     if (api_.CreateSampler(device_, &sci, nullptr, &sampler_) != VK_SUCCESS) {
@@ -4014,8 +4014,8 @@ bool VulkanBackend::createSamplers() noexcept
     ssi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     ssi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     ssi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    ssi.minLod = 0.0f;
-    ssi.maxLod = 0.0f;
+    ssi.lodMinClamp = 0.0f;
+    ssi.lodMaxClamp = 0.0f;
     return api_.CreateSampler(device_, &ssi, nullptr, &shadowSampler_) == VK_SUCCESS;
 }
 
@@ -6617,8 +6617,8 @@ private:
     __strong id<MTLSamplerState> sampler_ = nil;
     __strong id<MTLSamplerState> shadowSampler_ = nil;
     __strong id<MTLSamplerState> blitSampler_ = nil;
-    __strong id<MTLVertexDescriptor> mainVertexDesc_ = nil;
-    __strong id<MTLVertexDescriptor> shadowVertexDesc_ = nil;
+    __strong MTLVertexDescriptor * mainVertexDesc_ = nil;
+    __strong MTLVertexDescriptor * shadowVertexDesc_ = nil;
 
     __strong id<MTLTexture> sceneColor_ = nil;
     __strong id<MTLTexture> sceneDepth_ = nil;
@@ -6755,8 +6755,8 @@ bool MetalBackend::createSamplers() noexcept
     desc.tAddressMode = MTLSamplerAddressModeRepeat;
     desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
     desc.maxAnisotropy = 16;
-    desc.minLod = 0.0f;
-    desc.maxLod = 6.0f;
+    desc.lodMinClamp = 0.0f;
+    desc.lodMaxClamp = 6.0f;
     sampler_ = [device_ newSamplerStateWithDescriptor:desc];
     if (sampler_ == nil) {
         return false;
@@ -6770,8 +6770,8 @@ bool MetalBackend::createSamplers() noexcept
     shadow.tAddressMode = MTLSamplerAddressModeClampToEdge;
     shadow.rAddressMode = MTLSamplerAddressModeClampToEdge;
     shadow.maxAnisotropy = 1;
-    shadow.minLod = 0.0f;
-    shadow.maxLod = 0.0f;
+    shadow.lodMinClamp = 0.0f;
+    shadow.lodMaxClamp = 0.0f;
     shadowSampler_ = [device_ newSamplerStateWithDescriptor:shadow];
     if (shadowSampler_ == nil) {
         return false;
@@ -6785,8 +6785,8 @@ bool MetalBackend::createSamplers() noexcept
     blit.tAddressMode = MTLSamplerAddressModeClampToEdge;
     blit.rAddressMode = MTLSamplerAddressModeClampToEdge;
     blit.maxAnisotropy = 1;
-    blit.minLod = 0.0f;
-    blit.maxLod = 0.0f;
+    blit.lodMinClamp = 0.0f;
+    blit.lodMaxClamp = 0.0f;
     blitSampler_ = [device_ newSamplerStateWithDescriptor:blit];
     return blitSampler_ != nil;
 }
