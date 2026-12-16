@@ -2925,6 +2925,10 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height,
     if (const char *setting = std::getenv("APEX_DEPTH16")) {
         depth16_ = std::atoi(setting) != 0;
     }
+    occlusionEnabled_ = true;
+    if (const char *setting = std::getenv("APEX_OCCLUSION")) {
+        occlusionEnabled_ = std::atoi(setting) != 0;
+    }
     // Shadow maps: allocate four planes at the requested resolution so the
     // cascade count can change at run time without reallocating. Quality Off
     // skips the allocation entirely.
@@ -3443,6 +3447,8 @@ CpuRaster::FrameStats CpuRaster::frameStats() const noexcept
         stats.triangles += bandTriangles_[i];
         stats.pixels += bandPixels_[i];
     }
+    stats.culledTriangles = occlusionStats_.culledTriangles;
+    stats.culledDraws = occlusionStats_.culledDraws;
     return stats;
 }
 
@@ -3552,6 +3558,16 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
     job.height = height_;
     job.exposure = exposure_;
     job.debugView = static_cast<u32>(debugView_);
+    // APEX_DEBUG_VIEW=occlusion (or APEX_OCCLUSION_DEBUG=1) selects the
+    // occlusion debug overlay without touching the engine front-end.
+    static const bool occlusionDebugEnv = []() noexcept {
+        const char *viewEnv = std::getenv("APEX_DEBUG_VIEW");
+        return (viewEnv != nullptr && std::strcmp(viewEnv, "occlusion") == 0) ||
+               std::getenv("APEX_OCCLUSION_DEBUG") != nullptr;
+    }();
+    if (occlusionDebugEnv) {
+        job.debugView = static_cast<u32>(DebugView::Occlusion);
+    }
     job.maxAniso = maxAniso_;
     job.toneLut = toneLut_;
     job.view = &view;
@@ -3663,6 +3679,35 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
         }
     } else if (shadowActive && !shadowStaticBake_) {
         shadowMapsValid_ = false;
+    }
+
+    // Software occlusion culling: rasterize the largest draws into a low-res
+    // depth buffer, build its Hi-Z pyramid and mark the draw commands whose
+    // boxes are entirely behind it. Culled commands are skipped by both the
+    // tiled geometry pass and the band fallback; the shadow pass still sees
+    // every command so shadows do not change.
+    job.culledDraws = nullptr;
+    if (occlusionEnabled_) {
+        occlusionCuller_.cull(job.commands, job.count, geometry, view, width_, height_);
+        if (occlusionCuller_.boxCount() == job.count) {
+            job.culledDraws = occlusionCuller_.culled();
+            occlusionStats_ = occlusionCuller_.stats();
+        } else {
+            occlusionStats_ = OcclusionStats{};
+        }
+    } else {
+        occlusionCuller_.reset();
+        occlusionStats_ = OcclusionStats{};
+    }
+    if (std::getenv("APEX_OCCLUSION_STATS") != nullptr) {
+        const OcclusionStats &oc = occlusionStats_;
+        std::fprintf(stderr,
+                     "[occlusion] occluders %u (%u tris) | tested %u (%llu tris) | "
+                     "culled %u (%llu tris) | kept %u | hiz %ux%u %u levels\n",
+                     oc.occluderDraws, oc.occluderTriangles, oc.testedDraws,
+                     static_cast<unsigned long long>(oc.testedTriangles), oc.culledDraws,
+                     static_cast<unsigned long long>(oc.culledTriangles), oc.keptDraws,
+                     oc.hiZWidth, oc.hiZHeight, oc.hiZLevels);
     }
 
     // Geometry pass: prepare the projected triangles and bin them into the
@@ -3791,6 +3836,65 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
             }
         }
     }
+    }
+    // Occlusion debug view: keep the scene, then outline every tested box.
+    // Blue = occluder, green = kept occludee, red = culled occludee.
+    if (job.debugView == static_cast<u32>(DebugView::Occlusion) && job.target != nullptr &&
+        occlusionCuller_.boxCount() == job.count) {
+        const OcclusionBox *boxes = occlusionCuller_.boxes();
+        const i32 w = static_cast<i32>(job.width);
+        const i32 h = static_cast<i32>(job.height);
+        auto plot = [&](i32 x, i32 y, u32 color) noexcept {
+            if (x >= 0 && y >= 0 && x < w && y < h) {
+                job.target[static_cast<usize>(y) * job.width + static_cast<usize>(x)] = color;
+            }
+        };
+        // Culled boxes first, then occluders, then kept occludees on top so
+        // the visible objects and the active occluders stay readable.
+        for (u32 pass = 0; pass < 3u; ++pass) {
+            const u8 wanted = pass == 0u ? 3u : (pass == 1u ? 1u : 2u);
+            const u32 color = wanted == 1u ? 0x3F8CFFu
+                              : (wanted == 3u ? 0xFF4545u : 0x4FE07Au);
+            for (u32 ci = 0; ci < job.count; ++ci) {
+                const OcclusionBox &box = boxes[ci];
+                if (box.state != wanted || box.x1 < box.x0 || box.y1 < box.y0) {
+                    continue;
+                }
+                const i32 x0 = box.x0 < 0 ? 0 : box.x0;
+                const i32 y0 = box.y0 < 0 ? 0 : box.y0;
+                const i32 x1 = box.x1 >= w ? w - 1 : box.x1;
+                const i32 y1 = box.y1 >= h ? h - 1 : box.y1;
+                if (x0 > x1 || y0 > y1) {
+                    continue;
+                }
+                for (i32 t = 0; t < 2; ++t) {
+                    const i32 yt = y0 + t;
+                    const i32 yb = y1 - t;
+                    const i32 xl = x0 + t;
+                    const i32 xr = x1 - t;
+                    if (yt <= y1 - t) {
+                        for (i32 x = x0; x <= x1; ++x) {
+                            plot(x, yt, color);
+                        }
+                    }
+                    if (yb >= y0 + t) {
+                        for (i32 x = x0; x <= x1; ++x) {
+                            plot(x, yb, color);
+                        }
+                    }
+                    if (xl <= x1 - t) {
+                        for (i32 y = y0; y <= y1; ++y) {
+                            plot(xl, y, color);
+                        }
+                    }
+                    if (xr >= x0 + t) {
+                        for (i32 y = y0; y <= y1; ++y) {
+                            plot(xr, y, color);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4602,6 +4706,11 @@ bool CpuRaster::buildTileBins(Job &job) noexcept
         case renderer::CommandType::DrawIndexed: {
             hasDraw = true;
             PreparedDraw &draw = preparedDraws_[ci];
+            if (job.culledDraws != nullptr && job.culledDraws[ci] != 0u) {
+                draw.triStart = totalTris;
+                draw.triEnd = totalTris;
+                break;
+            }
             const renderer::MeshRange &range = job.geometry->meshes[command.mesh];
             if (range.indexCount == 0u) {
                 draw.triStart = totalTris;
@@ -4941,6 +5050,9 @@ void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
             break;
         }
         case renderer::CommandType::DrawIndexed:
+            if (job.culledDraws != nullptr && job.culledDraws[i] != 0u) {
+                break;
+            }
             drawIndexed(job, command, top, bottom, band);
             break;
         case renderer::CommandType::SetPipeline:
