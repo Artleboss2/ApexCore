@@ -12,7 +12,7 @@
 #include <cmath>
 #include <cstdio>
 
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 #include "games/game_logic.h"
 
 namespace {
@@ -361,7 +361,7 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 int main()
 {
     apex::Config config;
-    config.title = "ApexCore | Drive";
+    config.title = "Renderbud | Drive";
     config.width = 960;
     config.height = 540;
     config.renderWidth = 640;
