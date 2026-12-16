@@ -180,7 +180,7 @@ bool x11CreateWindow(const char *title, u32 width, u32 height) noexcept
         g_x11.display = nullptr;
         return false;
     }
-    g_x11.storeName(g_x11.display, g_x11.window, title != nullptr ? title : "ApexCore");
+    g_x11.storeName(g_x11.display, g_x11.window, title != nullptr ? title : "Renderbud");
     const long mask = (1L << 0) | (1L << 1) | (1L << 2) | (1L << 3) | (1L << 6) | (1L << 15) |
                       (1L << 17);
     g_x11.selectInput(g_x11.display, g_x11.window, mask);
