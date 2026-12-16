@@ -1,14 +1,16 @@
-// Direct3D 11 (Windows) and Vulkan (Windows/Linux) backends.
+// Direct3D 11 (Windows), Vulkan (Windows/Linux) and Metal (macOS) backends.
 //
-// Both backends consume the same command buffer as the CPU rasterizer. They
+// All backends consume the same command buffer as the CPU rasterizer. They
 // upload the shared geometry and the linear atlas once per frame, render the
 // cascaded shadow maps, draw the indexed commands with a PBR shader and
 // resolve the result into the engine DIB (0x00RRGGBB, top-down). A windowed
-// run blits the DIB to the swap chain; a headless run stays offscreen.
+// run blits the DIB to the swap chain or drawable; a headless run stays
+// offscreen.
 //
 // Only the system API is used: d3d11.dll, d3dcompiler_47.dll and vulkan-1.dll
 // (libvulkan.so.1 on Linux) are loaded at run time, so no import library is
-// needed and a machine without them simply falls back to the CPU rasterizer.
+// needed, and on macOS the Metal and QuartzCore frameworks are linked direct-
+// ly. A machine without them simply falls back to the CPU rasterizer.
 
 #include "backend_gpu/gpu_backend.h"
 
@@ -29,13 +31,19 @@
 #include <vulkan/vulkan.h>
 #endif
 
+#if defined(__APPLE__)
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#endif
+
 #if defined(_WIN32)
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #endif
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 namespace apex::backend {
 namespace {
 
@@ -735,7 +743,7 @@ bool D3D11Backend::compileShader(const char *source, const char *entry, const ch
                                 &errors);
     if (FAILED(hr) || blob == nullptr) {
         if (errors != nullptr) {
-            std::fprintf(stderr, "[ApexCore] shader %s failed: %s\n", entry,
+            std::fprintf(stderr, "[Renderbud] shader %s failed: %s\n", entry,
                          static_cast<const char *>(errors->GetBufferPointer()));
             errors->Release();
         }
@@ -3611,9 +3619,9 @@ bool VulkanBackend::createInstance() noexcept
 
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "ApexCore";
+    app.pApplicationName = "Renderbud";
     app.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    app.pEngineName = "ApexCore";
+    app.pEngineName = "Renderbud";
     app.engineVersion = VK_MAKE_VERSION(1, 0, 0);
     app.apiVersion = VK_API_VERSION_1_0;
     VkInstanceCreateInfo ici{};
@@ -5525,7 +5533,7 @@ bool VulkanBackend::create(void *nativeWindow, u32 width, u32 height) noexcept
     const bool forceOffscreen = off != nullptr && std::atoi(off) != 0;
     const char *x11 = std::getenv("APEX_X11_WINDOW");
     const bool wantX11 = !forceOffscreen && x11 != nullptr && std::atoi(x11) != 0;
-    if (wantX11 && platform::x11CreateWindow("ApexCore", renderWidth_, renderHeight_)) {
+    if (wantX11 && platform::x11CreateWindow("Renderbud", renderWidth_, renderHeight_)) {
         ownsX11Window_ = true;
         offscreen_ = false;
     }
@@ -6148,6 +6156,1642 @@ const GpuBackend *vulkanBackend() noexcept
 
 #endif
 
+#if defined(__APPLE__)
+
+namespace apex::platform {
+void *cocoaActiveMetalLayer() noexcept;
+void cocoaSetMetalLayerSize(u32 width, u32 height) noexcept;
+} // namespace apex::platform
+
+namespace apex::backend {
+
+namespace {
+
+constexpr u32 kMetalShadowLayers = 4u;
+
+const char *kMetalShaderSource = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct DrawConstants {
+    float4x4 mvp;
+    float4x4 model;
+    float4 baseColor;
+    float4 material;
+    float4 emissive;
+    float4 uv;
+    float4 misc;
+};
+
+struct GpuLight {
+    float4 typePos;
+    float4 dirRange;
+    float4 colorIntensity;
+    float4 spot;
+};
+
+struct FrameConstants {
+    float4 cameraPos;
+    float4 cameraFwd;
+    float4 sky;
+    float4 shadow;
+    float4x4 cascade[4];
+    float4 cascadeParams[4];
+    GpuLight lights[16];
+    float4 lightCount;
+};
+
+struct VertexIn {
+    float3 position [[attribute(0)]];
+    float3 normal [[attribute(1)]];
+    float2 uv [[attribute(2)]];
+    float3 tangent [[attribute(3)]];
+    float tangentSign [[attribute(4)]];
+};
+
+struct VertexOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float3 normal;
+    float3 tangent;
+    float3 localRot;
+    float2 uv;
+    float tangentSign;
+};
+
+vertex VertexOut vsMain(VertexIn i [[stage_in]], constant DrawConstants &draw [[buffer(0)]])
+{
+    VertexOut o;
+    float4 clip = draw.mvp * float4(i.position, 1.0);
+    o.position = float4(clip.x, clip.y, clip.z * 0.5 + clip.w * 0.5, clip.w);
+    o.worldPos = (draw.model * float4(i.position, 1.0)).xyz;
+    float3x3 m3 = float3x3(draw.model[0].xyz, draw.model[1].xyz, draw.model[2].xyz);
+    float3 wn = m3 * i.normal;
+    float nl = length(wn);
+    o.normal = float3(0.0, 1.0, 0.0);
+    if (nl > 1e-6) {
+        o.normal = wn / nl;
+    }
+    float3 wt = m3 * i.tangent;
+    float tl = length(wt);
+    o.tangent = float3(1.0, 0.0, 0.0);
+    if (tl > 1e-6) {
+        o.tangent = wt / tl;
+    }
+    o.localRot = m3 * i.position;
+    o.uv = i.uv * float2(draw.uv.x, draw.uv.y);
+    o.tangentSign = i.tangentSign;
+    return o;
+}
+
+struct ShadowVertexIn {
+    float3 position [[attribute(0)]];
+};
+
+struct ShadowOut {
+    float4 position [[position]];
+};
+
+vertex ShadowOut vsShadow(ShadowVertexIn i [[stage_in]], constant float4x4 &mvp [[buffer(0)]])
+{
+    ShadowOut o;
+    float4 clip = mvp * float4(i.position, 1.0);
+    o.position = float4(clip.x, clip.y, clip.z * 0.5 + 0.5, 1.0);
+    return o;
+}
+
+float distributionGGX(float nDotH, float alpha2)
+{
+    float d = nDotH * nDotH * (alpha2 - 1.0) + 1.0;
+    return alpha2 / (3.14159265 * d * d + 1e-7);
+}
+
+float geometrySmith(float nDotV, float nDotL, float alpha)
+{
+    float a2 = alpha * alpha;
+    float gv = 2.0 * nDotV / (nDotV + sqrt(a2 + (1.0 - a2) * nDotV * nDotV) + 1e-7);
+    float gl = 2.0 * nDotL / (nDotL + sqrt(a2 + (1.0 - a2) * nDotL * nDotL) + 1e-7);
+    return gv * gl;
+}
+
+float fresnelSchlick(float cosTheta, float f0)
+{
+    float c = 1.0 - clamp(cosTheta, 0.0, 1.0);
+    float c2 = c * c;
+    return f0 + (1.0 - f0) * c2 * c2 * c;
+}
+
+float shadowVisibility(float3 p, float3 gn, float3 l,
+                       constant FrameConstants &frame,
+                       texture2d_array<float> shadowMap,
+                       sampler shadowSamp)
+{
+    int count = (int)(frame.shadow.w + 0.5);
+    if (count <= 0) {
+        return 1.0;
+    }
+    float nDotL = dot(gn, l);
+    if (nDotL <= 0.0) {
+        return 1.0;
+    }
+    float viewDepth = dot(p - frame.cameraPos.xyz, frame.cameraFwd.xyz);
+    if (viewDepth < 0.0) {
+        return 1.0;
+    }
+    int ci = 0;
+    while (ci + 1 < count && viewDepth > frame.cascadeParams[ci].z) {
+        ++ci;
+    }
+    if (viewDepth > frame.cascadeParams[ci].z) {
+        return 1.0;
+    }
+    float ndl = clamp(nDotL, 0.05, 1.0);
+    float sinTheta = sqrt(max(0.0, 1.0 - ndl * ndl));
+    float tanTheta = sinTheta / ndl;
+    float texel = frame.cascadeParams[ci].x;
+    float zRange = frame.cascadeParams[ci].y;
+    float normalOffset = texel * (1.0 + 0.5 * (1.0 - ndl));
+    float biasWorld = texel * clamp(0.35 + 0.75 * tanTheta, 0.35, 3.0);
+    float4 clip = frame.cascade[ci] * float4(p + gn * normalOffset, 1.0);
+    float u = clip.x * 0.5 + 0.5;
+    float v = 0.5 - clip.y * 0.5;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return 1.0;
+    }
+    float receiver = clip.z * 0.5 + 0.5 - biasWorld / zRange;
+    if (receiver <= 0.0) {
+        return 1.0;
+    }
+    int res = (int)(frame.shadow.x + 0.5);
+    int cx = (int)(u * (float)res);
+    int cy = (int)(v * (float)res);
+    int radius = frame.shadow.y >= 4.5 ? 2 : 1;
+    int x0 = max(cx - radius, 0);
+    int y0 = max(cy - radius, 0);
+    int x1 = min(cx + radius, res - 1);
+    int y1 = min(cy + radius, res - 1);
+    if (x0 > x1 || y0 > y1) {
+        return 1.0;
+    }
+    float invRes = 1.0 / (float)res;
+    uint lit = 0;
+    uint total = 0;
+    for (int yy = y0; yy <= y1; ++yy) {
+        for (int xx = x0; xx <= x1; ++xx) {
+            float su = ((float)xx + 0.5) * invRes;
+            float sv = ((float)yy + 0.5) * invRes;
+            float d = shadowMap.sample(shadowSamp, float2(su, sv), uint(ci)).r;
+            lit += receiver <= d ? 1u : 0u;
+            ++total;
+        }
+    }
+    return (float)lit / (float)total;
+}
+
+float3 addLight(float3 n, float3 V, float nDotV, float alpha, float alpha2,
+                float3 f0, float3 diffuse, float3 l, float3 lc)
+{
+    float nDotL = dot(n, l);
+    if (nDotL <= 0.0) {
+        return float3(0.0);
+    }
+    float3 h = l + V;
+    float hLen2 = dot(h, h);
+    if (hLen2 < 1e-8) {
+        return float3(0.0);
+    }
+    h = h * rsqrt(hLen2);
+    float nDotH = clamp(dot(n, h), 0.0, 1.0);
+    float vDotH = clamp(dot(V, h), 0.0, 1.0);
+    float D = distributionGGX(nDotH, alpha2);
+    float G = geometrySmith(nDotV, nDotL, alpha);
+    float k = D * G / (4.0 * nDotV * nDotL + 1e-6);
+    float3 f = float3(fresnelSchlick(vDotH, f0.x), fresnelSchlick(vDotH, f0.y),
+                      fresnelSchlick(vDotH, f0.z));
+    return (diffuse * (1.0 / 3.14159265) + f * k) * lc * nDotL;
+}
+
+float3 encodeSrgb(float3 c)
+{
+    c = clamp(c, float3(0.0), float3(1.0));
+    float3 lo = c * 12.92;
+    float3 hi = float3(1.055) * pow(c, float3(1.0 / 2.4)) - float3(0.055);
+    return lo + (hi - lo) * step(float3(0.0031308), c);
+}
+
+float3 acesToneMap(float3 x)
+{
+    x = max(x, float3(0.0));
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14),
+                 float3(0.0), float3(1.0));
+}
+
+fragment float4 psMain(VertexOut in [[stage_in]],
+                       constant DrawConstants &draw [[buffer(0)]],
+                       constant FrameConstants &frame [[buffer(1)]],
+                       texture2d_array<float> atlasTex [[texture(0)]],
+                       texture2d_array<float> shadowMap [[texture(1)]],
+                       texture2d_array<float> normalAtlas [[texture(2)]],
+                       sampler samp [[sampler(0)]],
+                       sampler shadowSamp [[sampler(1)]])
+{
+    float3 gn = normalize(in.normal);
+    float3 dnx = dfdx(in.normal);
+    float3 dny = dfdy(in.normal);
+    bool flat = max(length(dnx), length(dny)) < 1e-3;
+    float2 uv = in.uv;
+    if (flat) {
+        float3 an = abs(gn);
+        float invMeters = 1.0 / max(draw.uv.z, 0.01);
+        if (an.x >= an.y && an.x >= an.z) {
+            uv = float2(in.localRot.z, in.localRot.y) * invMeters;
+        } else if (an.y >= an.z) {
+            uv = float2(in.localRot.x, in.localRot.z) * invMeters;
+        } else {
+            uv = float2(in.localRot.x, in.localRot.y) * invMeters;
+        }
+    }
+
+    float mipScale = draw.material.w;
+    float2 dx = dfdx(uv) * mipScale;
+    float2 dy = dfdy(uv) * mipScale;
+    uint slice = uint(draw.uv.w + 0.5);
+    float4 tex = atlasTex.sample(samp, uv, slice, gradient2d(dx, dy));
+    float3 albedo = draw.baseColor.rgb * tex.rgb;
+    float metallic = clamp(draw.material.y, 0.0, 1.0);
+    float rough = clamp(draw.material.x, 0.045, 1.0);
+    int debugView = (int)(draw.misc.x + 0.5);
+    float exposure = draw.misc.y;
+
+    if (debugView == 3) {
+        return float4(encodeSrgb(albedo * exposure), 1.0);
+    }
+    if (debugView == 6) {
+        return float4(encodeSrgb(float3(rough, rough, rough) * exposure), 1.0);
+    }
+
+    float3 n = gn;
+    if (draw.emissive.w > 0.5) {
+        float4 nm = normalAtlas.sample(samp, uv, slice, gradient2d(dx, dy));
+        float3 mrgb = nm.rgb;
+        float3 t = normalize(in.tangent);
+        t = t - n * dot(t, n);
+        float tl = length(t);
+        if (tl < 1e-5) {
+            float ax = abs(n.y) < 0.9 ? 0.0 : 1.0;
+            float ay = abs(n.y) < 0.9 ? 1.0 : 0.0;
+            t = float3(ay * n.z, -ax * n.z, ax * n.y - ay * n.x);
+            tl = length(t);
+        }
+        if (tl > 1e-6) {
+            t = t / tl;
+        } else {
+            t = float3(0.0);
+        }
+        float sign = in.tangentSign >= 0.0 ? 1.0 : -1.0;
+        float3 b = cross(n, t) * sign;
+        mrgb.x *= draw.material.z;
+        mrgb.y *= draw.material.z;
+        float3 mn = t * mrgb.x + b * mrgb.y + n * mrgb.z;
+        float ml = length(mn);
+        if (ml > 1e-6) {
+            n = mn / ml;
+        }
+    }
+
+    if (debugView == 4) {
+        return float4(encodeSrgb((n * 0.5 + 0.5) * exposure), 1.0);
+    }
+
+    float alpha = rough * rough;
+    float alpha2 = alpha * alpha;
+    float3 f0 = float3(0.04) + (albedo - float3(0.04)) * metallic;
+    float3 diffuse = albedo * (1.0 - metallic);
+    float3 V = normalize(frame.cameraPos.xyz - in.worldPos);
+    float nDotV = max(dot(n, V), 1e-4);
+    float3 Lo = float3(0.0, 0.0, 0.0);
+
+    int lightCount = (int)(frame.lightCount.x + 0.5);
+    if (lightCount > 0) {
+        int shadowLight = (int)(frame.shadow.z + 0.5);
+        for (int li = 0; li < lightCount && li < 16; ++li) {
+            GpuLight L = frame.lights[li];
+            int type = (int)(L.typePos.x + 0.5);
+            float3 lc = L.colorIntensity.rgb * L.colorIntensity.w;
+            float3 l = float3(0.0, 1.0, 0.0);
+            if (type == 0) {
+                l = -L.dirRange.xyz;
+                if (li == shadowLight && frame.shadow.w > 0.5) {
+                    float vis = shadowVisibility(in.worldPos, gn, l, frame, shadowMap, shadowSamp);
+                    if (vis <= 0.0) {
+                        continue;
+                    }
+                    lc = lc * vis;
+                }
+            } else {
+                float3 to = L.typePos.yzw - in.worldPos;
+                float d2 = dot(to, to);
+                if (d2 < 1e-8) {
+                    continue;
+                }
+                float dist = sqrt(d2);
+                float range = L.dirRange.w;
+                if (dist >= range) {
+                    continue;
+                }
+                float ratio = dist / range;
+                float r2 = ratio * ratio;
+                float win = 1.0 - r2 * r2;
+                float att = (win > 0.0 ? win * win : 0.0) / (d2 > 0.01 ? d2 : 0.01);
+                l = to / dist;
+                if (type == 2) {
+                    float cosA = -dot(L.dirRange.xyz, l);
+                    float denom = L.spot.x - L.spot.y;
+                    float t = denom > 1e-5 ? clamp((cosA - L.spot.y) / denom, 0.0, 1.0)
+                                           : (cosA >= L.spot.x ? 1.0 : 0.0);
+                    float cone = t * t * (3.0 - 2.0 * t);
+                    if (cone <= 0.0) {
+                        continue;
+                    }
+                    lc = lc * (att * cone);
+                } else {
+                    lc = lc * att;
+                }
+            }
+            Lo = Lo + addLight(n, V, nDotV, alpha, alpha2, f0, diffuse, l, lc);
+        }
+    } else {
+        float3 l = normalize(float3(0.40, 0.82, 0.41));
+        Lo = Lo + addLight(n, V, nDotV, alpha, alpha2, f0, diffuse, l,
+                           float3(2.2, 2.134, 2.046));
+    }
+
+    float3 skyAmb = float3(0.30, 0.33, 0.38);
+    float3 groundAmb = float3(0.09, 0.08, 0.07);
+    float up = clamp(0.5 + 0.5 * n.y, 0.0, 1.0);
+    float3 hemi = groundAmb + (skyAmb - groundAmb) * up;
+    float ao = 0.55 + 0.45 * up;
+    float ambSpec = (1.0 - 0.55 * rough) * ao;
+    float3 color = Lo + diffuse * hemi * ao + f0 * hemi * ambSpec + draw.emissive.rgb;
+
+    if (debugView <= 2) {
+        float viewDepth = dot(in.worldPos - frame.cameraPos.xyz, frame.cameraFwd.xyz);
+        float fog = frame.cameraFwd.w > 0.5 ? 0.0 : clamp((viewDepth - 70.0) * (1.0 / 130.0), 0.0, 0.85);
+        color = color + (frame.sky.rgb - color) * fog;
+    }
+    if (debugView == 1) {
+        return float4(encodeSrgb(color * exposure), 1.0);
+    }
+    return float4(encodeSrgb(acesToneMap(color * exposure)), 1.0);
+}
+
+struct PresentOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PresentOut vsPresent(uint vid [[vertex_id]])
+{
+    float2 p = float2(vid == 1 ? 3.0 : -1.0, vid == 2 ? 3.0 : -1.0);
+    PresentOut o;
+    o.position = float4(p, 0.0, 1.0);
+    o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return o;
+}
+
+fragment float4 psPresent(PresentOut in [[stage_in]],
+                          texture2d<float> presentTex [[texture(0)]],
+                          sampler samp [[sampler(0)]])
+{
+    float3 c = presentTex.sample(samp, in.uv).rgb;
+    return float4(c, 1.0);
+}
+)MSL";
+
+const char *metalErrorText(NSError *error) noexcept
+{
+    if (error == nil) {
+        return "(no message)";
+    }
+    NSString *message = error.localizedDescription;
+    if (message == nil) {
+        return "(no message)";
+    }
+    const char *text = [message UTF8String];
+    return text != nullptr ? text : "(no message)";
+}
+
+class MetalBackend {
+public:
+    bool create(void *nativeWindow, u32 width, u32 height) noexcept;
+    bool execute(const GpuFrame &frame) noexcept;
+    bool present() noexcept;
+    bool resize(u32 width, u32 height) noexcept;
+    void destroy() noexcept;
+    void stats(GpuStats &out) const noexcept;
+
+private:
+    bool initDevice(u32 width, u32 height) noexcept;
+    void releaseAll() noexcept;
+    bool recreateDevice() noexcept;
+    bool createSamplers() noexcept;
+    bool createPipelines() noexcept;
+    bool createSizeResources(u32 width, u32 height) noexcept;
+    void destroySizeResources() noexcept;
+    bool ensureShadowMap(u32 resolution) noexcept;
+    void destroyShadowMap() noexcept;
+    bool uploadAtlas(const renderer::LinearAtlas *atlas) noexcept;
+    void destroyAtlas() noexcept;
+    bool ensureGeometryBuffers(const renderer::Geometry &geometry) noexcept;
+    void destroyGeometryBuffers() noexcept;
+    void buildCascades(const GpuFrame &frame, u32 &outCount, u32 &outPcf,
+                       u32 &outLightIndex) noexcept;
+
+    __strong id<MTLDevice> device_ = nil;
+    __strong id<MTLCommandQueue> queue_ = nil;
+    __strong CAMetalLayer *layer_ = nil;
+    __strong id<MTLRenderPipelineState> mainPipeline_ = nil;
+    __strong id<MTLRenderPipelineState> shadowPipeline_ = nil;
+    __strong id<MTLRenderPipelineState> presentPipeline_ = nil;
+    __strong id<MTLDepthStencilState> depthState_ = nil;
+    __strong id<MTLSamplerState> sampler_ = nil;
+    __strong id<MTLSamplerState> shadowSampler_ = nil;
+    __strong id<MTLSamplerState> blitSampler_ = nil;
+    __strong id<MTLVertexDescriptor> mainVertexDesc_ = nil;
+    __strong id<MTLVertexDescriptor> shadowVertexDesc_ = nil;
+
+    __strong id<MTLTexture> sceneColor_ = nil;
+    __strong id<MTLTexture> sceneDepth_ = nil;
+    __strong id<MTLTexture> presentTexture_ = nil;
+    __strong id<MTLBuffer> readbackBuffer_ = nil;
+    __strong id<MTLTexture> shadowTexture_ = nil;
+    u32 shadowRes_ = 0;
+
+    __strong id<MTLTexture> atlasTexture_ = nil;
+    __strong id<MTLTexture> normalTexture_ = nil;
+    __strong id<MTLBuffer> atlasStaging_ = nil;
+    const renderer::LinearAtlas *lastAtlas_ = nullptr;
+    bool atlasDirty_ = true;
+    bool atlasUploadPending_ = false;
+    bool atlasUploadNormal_ = false;
+
+    __strong id<MTLBuffer> vertexBuffer_ = nil;
+    __strong id<MTLBuffer> indexBuffer_ = nil;
+    u32 vertexCapacity_ = 0;
+    u32 indexCapacity_ = 0;
+
+    u32 renderWidth_ = 0;
+    u32 renderHeight_ = 0;
+    u32 clientWidth_ = 0;
+    u32 clientHeight_ = 0;
+    u32 *lastTarget_ = nullptr;
+    bool initialized_ = false;
+    bool offscreen_ = false;
+
+    u32 frameCounter_ = 0;
+    u32 lostFrame_ = 0;
+    bool lostFail_ = false;
+    u32 resizeFrame_ = 0;
+    u32 resizeBackFrame_ = 0;
+    u32 resizeRestoreW_ = 0;
+    u32 resizeRestoreH_ = 0;
+    Mat4 cascadeMat_[4]{};
+    f32 cascadeParams_[4][4]{};
+    GpuStats stats_{};
+};
+
+bool MetalBackend::initDevice(u32 width, u32 height) noexcept
+{
+    @autoreleasepool {
+        device_ = MTLCreateSystemDefaultDevice();
+        if (device_ == nil) {
+            std::fprintf(stderr, "[Metal] no Metal device\n");
+            return false;
+        }
+        queue_ = [device_ newCommandQueue];
+        if (queue_ == nil) {
+            std::fprintf(stderr, "[Metal] command queue creation failed\n");
+            return false;
+        }
+        if (layer_ != nil) {
+            layer_.device = device_;
+            layer_.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            layer_.framebufferOnly = YES;
+        }
+        if (!createSamplers()) {
+            std::fprintf(stderr, "[Metal] sampler creation failed\n");
+            return false;
+        }
+        if (!createPipelines()) {
+            std::fprintf(stderr, "[Metal] pipeline creation failed\n");
+            return false;
+        }
+        if (!createSizeResources(width, height)) {
+            std::fprintf(stderr, "[Metal] render target creation failed\n");
+            return false;
+        }
+        if (!ensureShadowMap(1024u)) {
+            std::fprintf(stderr, "[Metal] shadow map creation failed\n");
+            return false;
+        }
+        return true;
+    }
+}
+
+void MetalBackend::releaseAll() noexcept
+{
+    destroyGeometryBuffers();
+    destroyAtlas();
+    destroyShadowMap();
+    destroySizeResources();
+    presentPipeline_ = nil;
+    shadowPipeline_ = nil;
+    mainPipeline_ = nil;
+    depthState_ = nil;
+    sampler_ = nil;
+    shadowSampler_ = nil;
+    blitSampler_ = nil;
+    mainVertexDesc_ = nil;
+    shadowVertexDesc_ = nil;
+    queue_ = nil;
+    device_ = nil;
+    layer_ = nil;
+    lastTarget_ = nullptr;
+}
+
+bool MetalBackend::recreateDevice() noexcept
+{
+    const u32 rw = renderWidth_;
+    const u32 rh = renderHeight_;
+    const u32 cw = clientWidth_;
+    const u32 ch = clientHeight_;
+    const bool off = offscreen_;
+    __strong CAMetalLayer *layer = layer_;
+    const GpuStats saved = stats_;
+    const u32 frameCounter = frameCounter_;
+    releaseAll();
+    layer_ = layer;
+    offscreen_ = off;
+    clientWidth_ = cw;
+    clientHeight_ = ch;
+    if (!initDevice(rw, rh)) {
+        releaseAll();
+        return false;
+    }
+    initialized_ = true;
+    stats_ = saved;
+    stats_.resets += 1u;
+    frameCounter_ = frameCounter;
+    return true;
+}
+
+bool MetalBackend::createSamplers() noexcept
+{
+    MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
+    desc.minFilter = MTLSamplerMinMagFilterLinear;
+    desc.magFilter = MTLSamplerMinMagFilterLinear;
+    desc.mipFilter = MTLSamplerMipFilterLinear;
+    desc.sAddressMode = MTLSamplerAddressModeRepeat;
+    desc.tAddressMode = MTLSamplerAddressModeRepeat;
+    desc.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    desc.maxAnisotropy = 16;
+    desc.minLod = 0.0f;
+    desc.maxLod = 6.0f;
+    sampler_ = [device_ newSamplerStateWithDescriptor:desc];
+    if (sampler_ == nil) {
+        return false;
+    }
+
+    MTLSamplerDescriptor *shadow = [[MTLSamplerDescriptor alloc] init];
+    shadow.minFilter = MTLSamplerMinMagFilterNearest;
+    shadow.magFilter = MTLSamplerMinMagFilterNearest;
+    shadow.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    shadow.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    shadow.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    shadow.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    shadow.maxAnisotropy = 1;
+    shadow.minLod = 0.0f;
+    shadow.maxLod = 0.0f;
+    shadowSampler_ = [device_ newSamplerStateWithDescriptor:shadow];
+    if (shadowSampler_ == nil) {
+        return false;
+    }
+
+    MTLSamplerDescriptor *blit = [[MTLSamplerDescriptor alloc] init];
+    blit.minFilter = MTLSamplerMinMagFilterLinear;
+    blit.magFilter = MTLSamplerMinMagFilterLinear;
+    blit.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    blit.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    blit.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    blit.rAddressMode = MTLSamplerAddressModeClampToEdge;
+    blit.maxAnisotropy = 1;
+    blit.minLod = 0.0f;
+    blit.maxLod = 0.0f;
+    blitSampler_ = [device_ newSamplerStateWithDescriptor:blit];
+    return blitSampler_ != nil;
+}
+
+bool MetalBackend::createPipelines() noexcept
+{
+    NSError *error = nil;
+    NSString *source = [NSString stringWithUTF8String:kMetalShaderSource];
+    id<MTLLibrary> library = [device_ newLibraryWithSource:source options:nil error:&error];
+    if (library == nil) {
+        std::fprintf(stderr, "[Metal] shader compilation failed: %s\n", metalErrorText(error));
+        return false;
+    }
+    id<MTLFunction> vsMain = [library newFunctionWithName:@"vsMain"];
+    id<MTLFunction> fsMain = [library newFunctionWithName:@"psMain"];
+    id<MTLFunction> vsShadow = [library newFunctionWithName:@"vsShadow"];
+    id<MTLFunction> vsPresent = [library newFunctionWithName:@"vsPresent"];
+    id<MTLFunction> fsPresent = [library newFunctionWithName:@"psPresent"];
+    if (vsMain == nil || fsMain == nil || vsShadow == nil || vsPresent == nil ||
+        fsPresent == nil) {
+        std::fprintf(stderr, "[Metal] shader function missing\n");
+        return false;
+    }
+
+    mainVertexDesc_ = [MTLVertexDescriptor vertexDescriptor];
+    mainVertexDesc_.attributes[0].format = MTLVertexFormatFloat3;
+    mainVertexDesc_.attributes[0].offset = 0;
+    mainVertexDesc_.attributes[0].bufferIndex = 1;
+    mainVertexDesc_.attributes[1].format = MTLVertexFormatFloat3;
+    mainVertexDesc_.attributes[1].offset = 12;
+    mainVertexDesc_.attributes[1].bufferIndex = 1;
+    mainVertexDesc_.attributes[2].format = MTLVertexFormatFloat2;
+    mainVertexDesc_.attributes[2].offset = 24;
+    mainVertexDesc_.attributes[2].bufferIndex = 1;
+    mainVertexDesc_.attributes[3].format = MTLVertexFormatFloat3;
+    mainVertexDesc_.attributes[3].offset = 32;
+    mainVertexDesc_.attributes[3].bufferIndex = 1;
+    mainVertexDesc_.attributes[4].format = MTLVertexFormatFloat;
+    mainVertexDesc_.attributes[4].offset = 44;
+    mainVertexDesc_.attributes[4].bufferIndex = 1;
+    mainVertexDesc_.layouts[1].stride = sizeof(renderer::Vertex);
+    mainVertexDesc_.layouts[1].stepFunction = MTLVertexStepFunctionPerVertex;
+    mainVertexDesc_.layouts[1].stepRate = 1;
+
+    shadowVertexDesc_ = [MTLVertexDescriptor vertexDescriptor];
+    shadowVertexDesc_.attributes[0].format = MTLVertexFormatFloat3;
+    shadowVertexDesc_.attributes[0].offset = 0;
+    shadowVertexDesc_.attributes[0].bufferIndex = 1;
+    shadowVertexDesc_.layouts[1].stride = sizeof(renderer::Vertex);
+    shadowVertexDesc_.layouts[1].stepFunction = MTLVertexStepFunctionPerVertex;
+    shadowVertexDesc_.layouts[1].stepRate = 1;
+
+    MTLRenderPipelineDescriptor *mainDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    mainDesc.vertexFunction = vsMain;
+    mainDesc.fragmentFunction = fsMain;
+    mainDesc.vertexDescriptor = mainVertexDesc_;
+    mainDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    mainDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    mainDesc.rasterSampleCount = 1;
+    mainPipeline_ = [device_ newRenderPipelineStateWithDescriptor:mainDesc error:&error];
+    if (mainPipeline_ == nil) {
+        std::fprintf(stderr, "[Metal] main pipeline failed: %s\n", metalErrorText(error));
+        return false;
+    }
+
+    MTLRenderPipelineDescriptor *shadowDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    shadowDesc.vertexFunction = vsShadow;
+    shadowDesc.fragmentFunction = nil;
+    shadowDesc.vertexDescriptor = shadowVertexDesc_;
+    shadowDesc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    shadowDesc.rasterSampleCount = 1;
+    shadowPipeline_ = [device_ newRenderPipelineStateWithDescriptor:shadowDesc error:&error];
+    if (shadowPipeline_ == nil) {
+        std::fprintf(stderr, "[Metal] shadow pipeline failed: %s\n", metalErrorText(error));
+        return false;
+    }
+
+    MTLRenderPipelineDescriptor *presentDesc = [[MTLRenderPipelineDescriptor alloc] init];
+    presentDesc.vertexFunction = vsPresent;
+    presentDesc.fragmentFunction = fsPresent;
+    presentDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    presentDesc.rasterSampleCount = 1;
+    presentPipeline_ = [device_ newRenderPipelineStateWithDescriptor:presentDesc error:&error];
+    if (presentPipeline_ == nil) {
+        std::fprintf(stderr, "[Metal] present pipeline failed: %s\n", metalErrorText(error));
+        return false;
+    }
+
+    MTLDepthStencilDescriptor *depthDesc = [[MTLDepthStencilDescriptor alloc] init];
+    depthDesc.depthCompareFunction = MTLCompareFunctionLess;
+    depthDesc.depthWriteEnabled = YES;
+    depthState_ = [device_ newDepthStencilStateWithDescriptor:depthDesc];
+    return depthState_ != nil;
+}
+
+bool MetalBackend::createSizeResources(u32 width, u32 height) noexcept
+{
+    destroySizeResources();
+    renderWidth_ = width > 0 ? width : 1;
+    renderHeight_ = height > 0 ? height : 1;
+    const NSUInteger w = renderWidth_;
+    const NSUInteger h = renderHeight_;
+
+    MTLTextureDescriptor *colorDesc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                     width:w
+                                    height:h
+                                 mipmapped:NO];
+    colorDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    colorDesc.storageMode = MTLStorageModePrivate;
+    sceneColor_ = [device_ newTextureWithDescriptor:colorDesc];
+    if (sceneColor_ == nil) {
+        destroySizeResources();
+        return false;
+    }
+
+    MTLTextureDescriptor *depthDesc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                     width:w
+                                    height:h
+                                 mipmapped:NO];
+    depthDesc.usage = MTLTextureUsageRenderTarget;
+    depthDesc.storageMode = MTLStorageModePrivate;
+    sceneDepth_ = [device_ newTextureWithDescriptor:depthDesc];
+    if (sceneDepth_ == nil) {
+        destroySizeResources();
+        return false;
+    }
+
+    MTLTextureDescriptor *presentDesc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                     width:w
+                                    height:h
+                                 mipmapped:NO];
+    presentDesc.usage = MTLTextureUsageShaderRead;
+    presentTexture_ = [device_ newTextureWithDescriptor:presentDesc];
+    if (presentTexture_ == nil) {
+        destroySizeResources();
+        return false;
+    }
+
+    readbackBuffer_ = [device_ newBufferWithLength:static_cast<NSUInteger>(w * h * 4u)
+                                           options:MTLResourceStorageModeShared];
+    if (readbackBuffer_ == nil) {
+        destroySizeResources();
+        return false;
+    }
+    return true;
+}
+
+void MetalBackend::destroySizeResources() noexcept
+{
+    sceneColor_ = nil;
+    sceneDepth_ = nil;
+    presentTexture_ = nil;
+    readbackBuffer_ = nil;
+}
+
+bool MetalBackend::ensureShadowMap(u32 resolution) noexcept
+{
+    u32 res = resolution;
+    if (res < 256u) {
+        res = 256u;
+    }
+    if (res > 2048u) {
+        res = 2048u;
+    }
+    if (shadowTexture_ != nil && shadowRes_ == res) {
+        return true;
+    }
+    destroyShadowMap();
+    MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+    td.textureType = MTLTextureType2DArray;
+    td.pixelFormat = MTLPixelFormatDepth32Float;
+    td.width = res;
+    td.height = res;
+    td.arrayLength = kMetalShadowLayers;
+    td.mipmapLevelCount = 1;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    shadowTexture_ = [device_ newTextureWithDescriptor:td];
+    if (shadowTexture_ == nil) {
+        destroyShadowMap();
+        return false;
+    }
+    shadowRes_ = res;
+    return true;
+}
+
+void MetalBackend::destroyShadowMap() noexcept
+{
+    shadowTexture_ = nil;
+    shadowRes_ = 0;
+}
+
+bool MetalBackend::uploadAtlas(const renderer::LinearAtlas *atlas) noexcept
+{
+    if (atlas == nullptr || atlas->pixels == nullptr) {
+        return false;
+    }
+    if (!atlasDirty_ && lastAtlas_ == atlas && atlasTexture_ != nil) {
+        return true;
+    }
+    destroyAtlas();
+    const bool hasNormal = atlas->normalPixels != nullptr;
+    u32 levelOffsets[renderer::kAtlasMipCount]{};
+    u32 levelSizes[renderer::kAtlasMipCount]{};
+    u32 sliceBytes = 0;
+    for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+        const u32 levelSize = renderer::kTileSize >> level;
+        levelSizes[level] = levelSize;
+        levelOffsets[level] = sliceBytes;
+        sliceBytes += levelSize * levelSize * 4u * static_cast<u32>(sizeof(f32));
+    }
+    const u32 totalBytes = sliceBytes * renderer::kTextureCount;
+    const NSUInteger stagingSize =
+        static_cast<NSUInteger>(totalBytes) * (hasNormal ? 2u : 1u);
+    atlasStaging_ = [device_ newBufferWithLength:stagingSize
+                                        options:MTLResourceStorageModeShared];
+    if (atlasStaging_ == nil || [atlasStaging_ contents] == nullptr) {
+        destroyAtlas();
+        return false;
+    }
+    u8 *base = static_cast<u8 *>([atlasStaging_ contents]);
+    for (u32 slice = 0; slice < renderer::kTextureCount; ++slice) {
+        for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+            const u32 levelSize = levelSizes[level];
+            const u32 atlasSize = renderer::kAtlasSize >> level;
+            const usize tileBase = static_cast<usize>((slice / 4u) * levelSize) * atlasSize +
+                                   static_cast<usize>(slice % 4u) * levelSize;
+            const usize srcOffset = (static_cast<usize>(atlas->levelOffset[level]) + tileBase) * 4u;
+            const f32 *src = atlas->pixels + srcOffset;
+            u8 *dst = base + static_cast<usize>(slice) * sliceBytes + levelOffsets[level];
+            for (u32 y = 0; y < levelSize; ++y) {
+                std::memcpy(dst + static_cast<usize>(y) * levelSize * 4u * sizeof(f32),
+                            src + static_cast<usize>(y) * atlasSize * 4u,
+                            static_cast<usize>(levelSize) * 4u * sizeof(f32));
+            }
+            if (hasNormal) {
+                const f32 *nsrc = atlas->normalPixels + srcOffset;
+                u8 *ndst = base + static_cast<usize>(totalBytes) +
+                           static_cast<usize>(slice) * sliceBytes + levelOffsets[level];
+                for (u32 y = 0; y < levelSize; ++y) {
+                    std::memcpy(ndst + static_cast<usize>(y) * levelSize * 4u * sizeof(f32),
+                                nsrc + static_cast<usize>(y) * atlasSize * 4u,
+                                static_cast<usize>(levelSize) * 4u * sizeof(f32));
+                }
+            }
+        }
+    }
+
+    MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+    td.textureType = MTLTextureType2DArray;
+    td.pixelFormat = MTLPixelFormatRGBA32Float;
+    td.width = renderer::kTileSize;
+    td.height = renderer::kTileSize;
+    td.arrayLength = renderer::kTextureCount;
+    td.mipmapLevelCount = renderer::kAtlasMipCount;
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    atlasTexture_ = [device_ newTextureWithDescriptor:td];
+    if (atlasTexture_ == nil) {
+        destroyAtlas();
+        return false;
+    }
+    if (hasNormal) {
+        normalTexture_ = [device_ newTextureWithDescriptor:td];
+        if (normalTexture_ == nil) {
+            destroyAtlas();
+            return false;
+        }
+    }
+    lastAtlas_ = atlas;
+    atlasDirty_ = false;
+    atlasUploadPending_ = true;
+    atlasUploadNormal_ = hasNormal;
+    return true;
+}
+
+void MetalBackend::destroyAtlas() noexcept
+{
+    atlasTexture_ = nil;
+    normalTexture_ = nil;
+    atlasStaging_ = nil;
+    lastAtlas_ = nullptr;
+    atlasDirty_ = true;
+    atlasUploadPending_ = false;
+    atlasUploadNormal_ = false;
+}
+
+bool MetalBackend::ensureGeometryBuffers(const renderer::Geometry &geometry) noexcept
+{
+    if (geometry.vertices == nullptr || geometry.indices == nullptr ||
+        geometry.vertexCapacity == 0u || geometry.indexCapacity == 0u) {
+        return false;
+    }
+    if (vertexBuffer_ != nil && vertexCapacity_ == geometry.vertexCapacity &&
+        indexBuffer_ != nil && indexCapacity_ == geometry.indexCapacity) {
+        return true;
+    }
+    destroyGeometryBuffers();
+    vertexBuffer_ = [device_ newBufferWithLength:
+        static_cast<NSUInteger>(geometry.vertexCapacity) * sizeof(renderer::Vertex)
+                                           options:MTLResourceStorageModeShared];
+    if (vertexBuffer_ == nil) {
+        destroyGeometryBuffers();
+        return false;
+    }
+    indexBuffer_ = [device_ newBufferWithLength:
+        static_cast<NSUInteger>(geometry.indexCapacity) * sizeof(u32)
+                                          options:MTLResourceStorageModeShared];
+    if (indexBuffer_ == nil) {
+        destroyGeometryBuffers();
+        return false;
+    }
+    vertexCapacity_ = geometry.vertexCapacity;
+    indexCapacity_ = geometry.indexCapacity;
+    return true;
+}
+
+void MetalBackend::destroyGeometryBuffers() noexcept
+{
+    vertexBuffer_ = nil;
+    indexBuffer_ = nil;
+    vertexCapacity_ = 0;
+    indexCapacity_ = 0;
+}
+
+void MetalBackend::buildCascades(const GpuFrame &frame, u32 &outCount, u32 &outPcf,
+                                 u32 &outLightIndex) noexcept
+{
+    outCount = 0;
+    outPcf = 3;
+    outLightIndex = 0;
+    if (frame.shadowQuality == 0u || frame.shadowResolution == 0u || frame.lights == nullptr ||
+        frame.lights->count == 0u) {
+        return;
+    }
+    u32 count = 0;
+    switch (frame.shadowQuality) {
+    case 1u:
+        count = 2u;
+        break;
+    case 2u:
+        count = 3u;
+        break;
+    case 3u:
+        count = 4u;
+        break;
+    default:
+        return;
+    }
+    u32 lightIndex = 0;
+    bool found = false;
+    for (u32 i = 0; i < frame.lights->count && i < renderer::kMaxLights; ++i) {
+        if (frame.lights->lights[i].type == renderer::LightType::Directional) {
+            lightIndex = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return;
+    }
+    const renderer::Light &light = frame.lights->lights[lightIndex];
+    const ViewInfo &view = frame.view;
+    Vec3 dir = normalize(light.direction);
+    if (dot(dir, dir) < 1e-8f) {
+        dir = Vec3(0.0f, -1.0f, 0.0f);
+    }
+    Vec3 upRef(0.0f, 1.0f, 0.0f);
+    if (std::fabs(dir.y) > 0.95f) {
+        upRef = Vec3(0.0f, 0.0f, 1.0f);
+    }
+    Vec3 s = normalize(cross(dir, upRef));
+    if (dot(s, s) < 1e-8f) {
+        s = Vec3(1.0f, 0.0f, 0.0f);
+    }
+    const Vec3 u = cross(s, dir);
+    const Vec3 fwd = normalize(view.forward);
+    const Vec3 right = normalize(view.right);
+    const Vec3 up = normalize(view.up);
+    const f32 tanHalf = std::tan(view.fovY * 0.5f);
+    auto sliceCorners = [&](f32 n, f32 farDist, Vec3 out[8]) noexcept {
+        const f32 hhN = view.orthographic ? view.orthoHalfHeight : tanHalf * n;
+        const f32 hhF = view.orthographic ? view.orthoHalfHeight : tanHalf * farDist;
+        const f32 hwN = hhN * view.aspect;
+        const f32 hwF = hhF * view.aspect;
+        const Vec3 cN = view.position + fwd * n;
+        const Vec3 cF = view.position + fwd * farDist;
+        out[0] = cN - right * hwN - up * hhN;
+        out[1] = cN + right * hwN - up * hhN;
+        out[2] = cN + right * hwN + up * hhN;
+        out[3] = cN - right * hwN + up * hhN;
+        out[4] = cF - right * hwF - up * hhF;
+        out[5] = cF + right * hwF - up * hhF;
+        out[6] = cF + right * hwF + up * hhF;
+        out[7] = cF - right * hwF + up * hhF;
+    };
+    const f32 camNear = std::fmax(view.nearPlane, 0.05f);
+    const f32 camFar = std::fmin(view.farPlane, 160.0f);
+    const f32 safeFar = camFar > camNear + 0.5f ? camFar : camNear + 0.5f;
+    const f32 lambda = 0.80f;
+    const f32 resF = static_cast<f32>(frame.shadowResolution);
+    f32 previous = camNear;
+    for (u32 i = 0; i < count; ++i) {
+        const f32 p = static_cast<f32>(i + 1u) / static_cast<f32>(count);
+        f32 split = lambda * camNear * std::pow(safeFar / camNear, p) +
+                    (1.0f - lambda) * (camNear + (safeFar - camNear) * p);
+        if (i + 1u == count) {
+            split = safeFar;
+        }
+        Vec3 corners[8];
+        sliceCorners(previous, split, corners);
+        const Vec3 nearCentre = view.position + fwd * previous;
+        const Vec3 farCentre = view.position + fwd * split;
+        const Vec3 centre = (nearCentre + farCentre) * 0.5f;
+        f32 radius = 0.0f;
+        for (u32 k = 0; k < 8u; ++k) {
+            const Vec3 d = corners[k] - centre;
+            radius = std::fmax(radius, std::sqrt(dot(d, d)));
+        }
+        const f32 halfExtent = radius * 1.20f + 0.5f;
+        const f32 texel = 2.0f * halfExtent / resF;
+        const f32 cx = std::floor(dot(s, centre) / texel + 0.5f) * texel;
+        const f32 cy = std::floor(dot(u, centre) / texel + 0.5f) * texel;
+        f32 minD = 1e30f;
+        f32 maxD = -1e30f;
+        for (u32 k = 0; k < 8u; ++k) {
+            const f32 d = dot(dir, corners[k]);
+            minD = std::fmin(minD, d);
+            maxD = std::fmax(maxD, d);
+        }
+        const f32 zMin = minD - (110.0f + radius * 1.5f);
+        const f32 zMax = maxD + (20.0f + radius * 0.5f);
+        const f32 zRange = std::fmax(zMax - zMin, 1.0f);
+        const f32 invExtent = 1.0f / halfExtent;
+        const f32 zScale = 2.0f / zRange;
+        Mat4 m{};
+        m.m[0] = s.x * invExtent;
+        m.m[4] = s.y * invExtent;
+        m.m[8] = s.z * invExtent;
+        m.m[12] = -cx * invExtent;
+        m.m[1] = u.x * invExtent;
+        m.m[5] = u.y * invExtent;
+        m.m[9] = u.z * invExtent;
+        m.m[13] = -cy * invExtent;
+        m.m[2] = dir.x * zScale;
+        m.m[6] = dir.y * zScale;
+        m.m[10] = dir.z * zScale;
+        m.m[14] = -zMin * zScale - 1.0f;
+        m.m[15] = 1.0f;
+        cascadeMat_[i] = m;
+        cascadeParams_[i][0] = texel;
+        cascadeParams_[i][1] = zRange;
+        cascadeParams_[i][2] = split;
+        cascadeParams_[i][3] = 0.0f;
+        previous = split;
+    }
+    outCount = count;
+    outPcf = frame.shadowQuality == 3u ? 5u : 3u;
+    outLightIndex = lightIndex;
+}
+
+bool MetalBackend::execute(const GpuFrame &frame) noexcept
+{
+    if (!initialized_ || device_ == nil || queue_ == nil) {
+        return false;
+    }
+    if (frame.commands == nullptr || frame.geometry == nullptr || frame.atlas == nullptr ||
+        frame.target == nullptr || frame.width == 0 || frame.height == 0) {
+        return false;
+    }
+
+    @autoreleasepool {
+        ++frameCounter_;
+        if (lostFrame_ > 0u && frameCounter_ == lostFrame_) {
+            if (lostFail_) {
+                destroy();
+                return false;
+            }
+            if (!recreateDevice()) {
+                destroy();
+                return false;
+            }
+        }
+        if (resizeFrame_ > 0u && frameCounter_ == resizeFrame_) {
+            resizeRestoreW_ = clientWidth_;
+            resizeRestoreH_ = clientHeight_;
+            if (!resize(clientWidth_ + 64u, clientHeight_ + 36u)) {
+                destroy();
+                return false;
+            }
+            resizeBackFrame_ = frameCounter_ + 1u;
+        } else if (resizeBackFrame_ > 0u && frameCounter_ == resizeBackFrame_) {
+            resizeBackFrame_ = 0u;
+            if (!resize(resizeRestoreW_, resizeRestoreH_)) {
+                destroy();
+                return false;
+            }
+        }
+        if (frame.width != renderWidth_ || frame.height != renderHeight_) {
+            if (!createSizeResources(frame.width, frame.height)) {
+                return false;
+            }
+        }
+        if (!ensureGeometryBuffers(*frame.geometry)) {
+            return false;
+        }
+        if (!uploadAtlas(frame.atlas)) {
+            return false;
+        }
+        if (frame.shadowQuality != 0u && frame.shadowResolution != 0u) {
+            if (!ensureShadowMap(frame.shadowResolution)) {
+                return false;
+            }
+        }
+        if (vertexBuffer_ == nil || indexBuffer_ == nil || sceneColor_ == nil ||
+            sceneDepth_ == nil || presentTexture_ == nil || readbackBuffer_ == nil ||
+            atlasTexture_ == nil || shadowTexture_ == nil) {
+            return false;
+        }
+
+        std::memcpy([vertexBuffer_ contents], frame.geometry->vertices,
+                    static_cast<usize>(vertexCapacity_) * sizeof(renderer::Vertex));
+        std::memcpy([indexBuffer_ contents], frame.geometry->indices,
+                    static_cast<usize>(indexCapacity_) * sizeof(u32));
+
+        u32 cascadeCount = 0;
+        u32 pcfTaps = 3;
+        u32 lightIndex = 0;
+        buildCascades(frame, cascadeCount, pcfTaps, lightIndex);
+
+        FrameConstants fc{};
+        fc.cameraPos[0] = frame.view.position.x;
+        fc.cameraPos[1] = frame.view.position.y;
+        fc.cameraPos[2] = frame.view.position.z;
+        fc.cameraPos[3] = 0.0f;
+        fc.cameraFwd[0] = frame.view.forward.x;
+        fc.cameraFwd[1] = frame.view.forward.y;
+        fc.cameraFwd[2] = frame.view.forward.z;
+        fc.cameraFwd[3] = frame.view.orthographic ? 1.0f : 0.0f;
+        fc.sky[0] = frame.skyColor.x;
+        fc.sky[1] = frame.skyColor.y;
+        fc.sky[2] = frame.skyColor.z;
+        fc.sky[3] = 0.0f;
+        fc.shadow[0] = static_cast<f32>(shadowRes_);
+        fc.shadow[1] = static_cast<f32>(pcfTaps);
+        fc.shadow[2] = static_cast<f32>(lightIndex);
+        fc.shadow[3] = static_cast<f32>(cascadeCount);
+        for (u32 i = 0; i < 4u; ++i) {
+            std::memcpy(fc.cascade[i], cascadeMat_[i].m, sizeof(fc.cascade[i]));
+            std::memcpy(fc.cascadeParams[i], cascadeParams_[i], sizeof(fc.cascadeParams[i]));
+        }
+        u32 lightCount = 0;
+        if (frame.lights != nullptr) {
+            lightCount = frame.lights->count < renderer::kMaxLights ? frame.lights->count
+                                                                   : renderer::kMaxLights;
+            for (u32 i = 0; i < lightCount; ++i) {
+                const renderer::Light &l = frame.lights->lights[i];
+                GpuLightData &dst = fc.lights[i];
+                dst.typePos[0] = static_cast<f32>(static_cast<u32>(l.type));
+                dst.typePos[1] = l.position.x;
+                dst.typePos[2] = l.position.y;
+                dst.typePos[3] = l.position.z;
+                dst.dirRange[0] = l.direction.x;
+                dst.dirRange[1] = l.direction.y;
+                dst.dirRange[2] = l.direction.z;
+                dst.dirRange[3] = l.range;
+                dst.colorIntensity[0] = l.color.x;
+                dst.colorIntensity[1] = l.color.y;
+                dst.colorIntensity[2] = l.color.z;
+                dst.colorIntensity[3] = l.intensity;
+                dst.spot[0] = l.innerCos;
+                dst.spot[1] = l.outerCos;
+                dst.spot[2] = 0.0f;
+                dst.spot[3] = 0.0f;
+            }
+        }
+        fc.lightCount[0] = static_cast<f32>(lightCount);
+
+        f32 sky[4];
+        clearColorFor(frame.skyColor, frame.exposure, frame.debugView, sky);
+
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        if (cb == nil) {
+            return false;
+        }
+
+        if (atlasUploadPending_ && atlasStaging_ != nil) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (blit == nil) {
+                return false;
+            }
+            u32 levelSizes[renderer::kAtlasMipCount]{};
+            u32 levelOffsets[renderer::kAtlasMipCount]{};
+            u32 sliceBytes = 0;
+            for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+                const u32 levelSize = renderer::kTileSize >> level;
+                levelSizes[level] = levelSize;
+                levelOffsets[level] = sliceBytes;
+                sliceBytes += levelSize * levelSize * 4u * static_cast<u32>(sizeof(f32));
+            }
+            const u32 totalBytes = sliceBytes * renderer::kTextureCount;
+            const u32 uploadCount = (atlasUploadNormal_ && normalTexture_ != nil) ? 2u : 1u;
+            for (u32 which = 0; which < uploadCount; ++which) {
+                __strong id<MTLTexture> texture = which == 0 ? atlasTexture_ : normalTexture_;
+                if (texture == nil) {
+                    continue;
+                }
+                const u32 baseBytes = which == 0 ? 0u : totalBytes;
+                for (u32 slice = 0; slice < renderer::kTextureCount; ++slice) {
+                    for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+                        const u32 levelSize = levelSizes[level];
+                        const NSUInteger offset =
+                            static_cast<NSUInteger>(baseBytes) +
+                            static_cast<NSUInteger>(slice) * sliceBytes + levelOffsets[level];
+                        [blit copyFromBuffer:atlasStaging_
+                                sourceOffset:offset
+                           sourceBytesPerRow:static_cast<NSUInteger>(levelSize) * 4u * sizeof(f32)
+                         sourceBytesPerImage:static_cast<NSUInteger>(levelSize) * levelSize * 4u *
+                                             sizeof(f32)
+                                  sourceSize:MTLSizeMake(levelSize, levelSize, 1)
+                                   toTexture:texture
+                            destinationSlice:slice
+                            destinationLevel:level
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    }
+                }
+            }
+            [blit endEncoding];
+        }
+
+        if (cascadeCount > 0u && shadowTexture_ != nil && shadowPipeline_ != nil) {
+            for (u32 cascade = 0; cascade < cascadeCount && cascade < kMetalShadowLayers; ++cascade) {
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.depthAttachment.texture = shadowTexture_;
+                rp.depthAttachment.slice = cascade;
+                rp.depthAttachment.loadAction = MTLLoadActionClear;
+                rp.depthAttachment.storeAction = MTLStoreActionStore;
+                rp.depthAttachment.clearDepth = 1.0;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                if (enc == nil) {
+                    return false;
+                }
+                [enc setRenderPipelineState:shadowPipeline_];
+                [enc setDepthStencilState:depthState_];
+                [enc setCullMode:MTLCullModeNone];
+                MTLViewport vp = {0.0, 0.0, static_cast<double>(shadowRes_),
+                                  static_cast<double>(shadowRes_), 0.0, 1.0};
+                [enc setViewport:vp];
+                [enc setVertexBuffer:vertexBuffer_ offset:0 atIndex:1];
+                for (u32 ci = 0; ci < frame.count; ++ci) {
+                    const renderer::RenderCommand &command = frame.commands[ci];
+                    if (static_cast<renderer::CommandType>(command.type) !=
+                        renderer::CommandType::DrawIndexed) {
+                        continue;
+                    }
+                    if (command.mesh >= renderer::kMeshCount || command.indexCount == 0u) {
+                        continue;
+                    }
+                    if (frame.geometry->meshes[command.mesh].indexCount == 0u) {
+                        continue;
+                    }
+                    const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
+                    const Mat4 mvp = multiply(cascadeMat_[cascade], model);
+                    [enc setVertexBytes:mvp.m length:sizeof(mvp.m) atIndex:0];
+                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                     indexCount:command.indexCount
+                                      indexType:MTLIndexTypeUInt32
+                                   indexBuffer:indexBuffer_
+                             indexBufferOffset:static_cast<NSUInteger>(command.firstIndex) *
+                                               sizeof(u32)
+                                 instanceCount:1
+                                    baseVertex:command.firstVertex
+                                  baseInstance:0];
+                }
+                [enc endEncoding];
+            }
+        }
+
+        {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = sceneColor_;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(sky[0], sky[1], sky[2], 1.0);
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.depthAttachment.texture = sceneDepth_;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.clearDepth = 1.0;
+            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (enc == nil) {
+                return false;
+            }
+            [enc setRenderPipelineState:mainPipeline_];
+            [enc setDepthStencilState:depthState_];
+            [enc setCullMode:MTLCullModeNone];
+            MTLViewport vp = {0.0, 0.0, static_cast<double>(renderWidth_),
+                              static_cast<double>(renderHeight_), 0.0, 1.0};
+            [enc setViewport:vp];
+            [enc setVertexBuffer:vertexBuffer_ offset:0 atIndex:1];
+            [enc setFragmentTexture:atlasTexture_ atIndex:0];
+            [enc setFragmentTexture:shadowTexture_ atIndex:1];
+            __strong id<MTLTexture> normalBound =
+                normalTexture_ != nil ? normalTexture_ : atlasTexture_;
+            [enc setFragmentTexture:normalBound atIndex:2];
+            [enc setFragmentSamplerState:sampler_ atIndex:0];
+            [enc setFragmentSamplerState:shadowSampler_ atIndex:1];
+            [enc setFragmentBytes:&fc length:sizeof(fc) atIndex:1];
+
+            const bool normalMapsEnabled = [] {
+                const char *value = std::getenv("APEX_NORMALMAP");
+                return value == nullptr || std::atoi(value) != 0;
+            }();
+            for (u32 ci = 0; ci < frame.count; ++ci) {
+                const renderer::RenderCommand &command = frame.commands[ci];
+                if (static_cast<renderer::CommandType>(command.type) !=
+                    renderer::CommandType::DrawIndexed) {
+                    continue;
+                }
+                if (command.indexCount == 0u) {
+                    continue;
+                }
+                DrawConstants dc{};
+                std::memcpy(dc.mvp, command.mvp, sizeof(dc.mvp));
+                std::memcpy(dc.model, command.model, sizeof(dc.model));
+                dc.baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
+                dc.baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
+                dc.baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
+                dc.baseColor[3] = 1.0f;
+                const renderer::TextureId texId =
+                    static_cast<renderer::TextureId>(command.texture);
+                const f32 normalStrength =
+                    normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
+                dc.material[0] = command.roughness;
+                dc.material[1] = command.metallic;
+                dc.material[2] = normalStrength;
+                dc.material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
+                dc.emissive[0] = command.emissiveR;
+                dc.emissive[1] = command.emissiveG;
+                dc.emissive[2] = command.emissiveB;
+                dc.emissive[3] =
+                    (normalStrength > 0.0f && normalTexture_ != nil) ? 1.0f : 0.0f;
+                dc.uv[0] = command.uvScaleX;
+                dc.uv[1] = command.uvScaleY;
+                dc.uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
+                dc.uv[3] = static_cast<f32>(command.texture);
+                dc.misc[0] = static_cast<f32>(frame.debugView);
+                dc.misc[1] = frame.exposure;
+                dc.misc[2] = 0.0f;
+                dc.misc[3] = 0.0f;
+                [enc setVertexBytes:&dc length:sizeof(dc) atIndex:0];
+                [enc setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexCount:command.indexCount
+                                  indexType:MTLIndexTypeUInt32
+                               indexBuffer:indexBuffer_
+                         indexBufferOffset:static_cast<NSUInteger>(command.firstIndex) *
+                                           sizeof(u32)
+                             instanceCount:1
+                                baseVertex:command.firstVertex
+                              baseInstance:0];
+                ++stats_.drawCalls;
+                stats_.triangles += command.indexCount / 3u;
+            }
+            [enc endEncoding];
+        }
+
+        id<MTLBlitCommandEncoder> readBlit = [cb blitCommandEncoder];
+        if (readBlit == nil) {
+            return false;
+        }
+        [readBlit copyFromTexture:sceneColor_
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(renderWidth_, renderHeight_, 1)
+                         toBuffer:readbackBuffer_
+                destinationOffset:0
+           destinationBytesPerRow:static_cast<NSUInteger>(renderWidth_) * 4u
+         destinationBytesPerImage:static_cast<NSUInteger>(renderWidth_) * renderHeight_ * 4u];
+        [readBlit endEncoding];
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "[Metal] command buffer failed: %s\n", metalErrorText(cb.error));
+            return false;
+        }
+        if (atlasUploadPending_) {
+            atlasUploadPending_ = false;
+            atlasStaging_ = nil;
+        }
+
+        const u32 *src = static_cast<const u32 *>([readbackBuffer_ contents]);
+        u32 *dst = frame.target;
+        const usize pixels = static_cast<usize>(renderWidth_) * renderHeight_;
+        for (usize i = 0; i < pixels; ++i) {
+            dst[i] = src[i] & 0x00FFFFFFu;
+        }
+        lastTarget_ = frame.target;
+        ++stats_.frames;
+        stats_.pixels += static_cast<u64>(renderWidth_) * renderHeight_;
+        stats_.width = renderWidth_;
+        stats_.height = renderHeight_;
+        return true;
+    }
+}
+
+bool MetalBackend::present() noexcept
+{
+    if (!initialized_ || offscreen_ || layer_ == nil || lastTarget_ == nullptr) {
+        return true;
+    }
+    @autoreleasepool {
+        if (presentTexture_ == nil || presentPipeline_ == nil || blitSampler_ == nil ||
+            renderWidth_ == 0 || renderHeight_ == 0) {
+            return true;
+        }
+        [presentTexture_ replaceRegion:MTLRegionMake2D(0, 0, renderWidth_, renderHeight_)
+                           mipmapLevel:0
+                             withBytes:lastTarget_
+                           bytesPerRow:static_cast<NSUInteger>(renderWidth_) * 4u];
+        id<CAMetalDrawable> drawable = [layer_ nextDrawable];
+        if (drawable == nil) {
+            return true;
+        }
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+        if (cb == nil) {
+            return false;
+        }
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (enc == nil) {
+            return false;
+        }
+        [enc setRenderPipelineState:presentPipeline_];
+        MTLViewport vp = {0.0, 0.0, static_cast<double>(drawable.texture.width),
+                          static_cast<double>(drawable.texture.height), 0.0, 1.0};
+        [enc setViewport:vp];
+        [enc setFragmentTexture:presentTexture_ atIndex:0];
+        [enc setFragmentSamplerState:blitSampler_ atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb presentDrawable:drawable];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "[Metal] present failed: %s\n", metalErrorText(cb.error));
+            return false;
+        }
+        return true;
+    }
+}
+
+bool MetalBackend::resize(u32 width, u32 height) noexcept
+{
+    if (!initialized_) {
+        return false;
+    }
+    if (width == 0 || height == 0) {
+        return true;
+    }
+    if (offscreen_ || layer_ == nil) {
+        clientWidth_ = width;
+        clientHeight_ = height;
+        return true;
+    }
+    if (width == clientWidth_ && height == clientHeight_) {
+        return true;
+    }
+    clientWidth_ = width;
+    clientHeight_ = height;
+    platform::cocoaSetMetalLayerSize(width, height);
+    ++stats_.resizes;
+    return true;
+}
+
+bool MetalBackend::create(void *nativeWindow, u32 width, u32 height) noexcept
+{
+    (void)nativeWindow;
+    if (initialized_) {
+        return true;
+    }
+    if (const char *fail = std::getenv("APEX_GPU_FAIL")) {
+        if (std::atoi(fail) != 0) {
+            return false;
+        }
+    }
+    if (const char *gpu = std::getenv("APEX_GPU")) {
+        if (std::atoi(gpu) == 0) {
+            return false;
+        }
+    }
+    if (const char *renderer = std::getenv("APEX_RENDERER")) {
+        if (std::strcmp(renderer, "cpu") == 0) {
+            return false;
+        }
+    }
+    renderWidth_ = width > 0 ? width : 1;
+    renderHeight_ = height > 0 ? height : 1;
+    layer_ = (__bridge CAMetalLayer *)platform::cocoaActiveMetalLayer();
+    offscreen_ = layer_ == nil;
+    if (offscreen_) {
+        clientWidth_ = renderWidth_;
+        clientHeight_ = renderHeight_;
+    } else {
+        const CGRect bounds = layer_.bounds;
+        clientWidth_ = bounds.size.width > 0.0 ? static_cast<u32>(bounds.size.width) : renderWidth_;
+        clientHeight_ =
+            bounds.size.height > 0.0 ? static_cast<u32>(bounds.size.height) : renderHeight_;
+    }
+    if (const char *lost = std::getenv("APEX_GPU_LOST")) {
+        const int parsed = std::atoi(lost);
+        if (parsed > 0) {
+            lostFrame_ = static_cast<u32>(parsed);
+        }
+    }
+    if (const char *lostFail = std::getenv("APEX_GPU_LOST_FAIL")) {
+        lostFail_ = std::atoi(lostFail) != 0;
+    }
+    if (const char *resizeAt = std::getenv("APEX_GPU_RESIZE_AT")) {
+        const int parsed = std::atoi(resizeAt);
+        if (parsed > 0) {
+            resizeFrame_ = static_cast<u32>(parsed);
+        }
+    }
+    if (!initDevice(renderWidth_, renderHeight_)) {
+        releaseAll();
+        offscreen_ = false;
+        return false;
+    }
+    initialized_ = true;
+    stats_ = GpuStats{};
+    stats_.width = renderWidth_;
+    stats_.height = renderHeight_;
+    return true;
+}
+
+void MetalBackend::destroy() noexcept
+{
+    @autoreleasepool {
+        releaseAll();
+    }
+    initialized_ = false;
+    offscreen_ = false;
+    lastTarget_ = nullptr;
+    frameCounter_ = 0;
+    lostFrame_ = 0;
+    lostFail_ = false;
+    resizeFrame_ = 0;
+    resizeBackFrame_ = 0;
+}
+
+void MetalBackend::stats(GpuStats &out) const noexcept
+{
+    out = stats_;
+}
+
+MetalBackend g_metalBackend;
+
+bool metalCreate(void *nativeWindow, u32 width, u32 height) noexcept
+{
+    return g_metalBackend.create(nativeWindow, width, height);
+}
+
+bool metalExecute(const GpuFrame &frame) noexcept
+{
+    return g_metalBackend.execute(frame);
+}
+
+bool metalPresent() noexcept
+{
+    return g_metalBackend.present();
+}
+
+bool metalResize(u32 width, u32 height) noexcept
+{
+    return g_metalBackend.resize(width, height);
+}
+
+void metalDestroy() noexcept
+{
+    g_metalBackend.destroy();
+}
+
+void metalStats(GpuStats &out) noexcept
+{
+    g_metalBackend.stats(out);
+}
+
+const GpuBackend *metalBackend() noexcept
+{
+    static const GpuBackend backend{"Metal", metalCreate, metalExecute, metalPresent,
+                                    metalResize, metalDestroy, metalStats};
+    return &backend;
+}
+} // namespace
+} // namespace apex::backend
+#endif
+
 namespace apex::backend {
 
 const GpuBackend *gpuBackend() noexcept
@@ -6161,6 +7805,8 @@ const GpuBackend *gpuBackend() noexcept
     return d3d11Backend();
 #elif defined(__linux__)
     return vulkanBackend();
+#elif defined(__APPLE__)
+    return metalBackend();
 #else
     return nullptr;
 #endif
