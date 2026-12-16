@@ -485,9 +485,17 @@ inline __m128 toneEncode4(const f32 *lut, __m128 v, f32 exposure) noexcept
 // C++ truncates toward zero.
 inline i64 floorDiv(i64 a, i64 b) noexcept
 {
-    i64 q = a / b;
-    if (a < 0 && a % b != 0) {
+    // b > 0. The edge-equation operands fit well inside 53 bits, so the double
+    // quotient is within one of the exact result; the remainder correction
+    // makes it bit-exact with the integer division while avoiding the slow
+    // 64-bit idiv on every scan line.
+    const f64 qd = static_cast<f64>(a) / static_cast<f64>(b);
+    i64 q = static_cast<i64>(qd);
+    const i64 r = a - q * b;
+    if (r < 0) {
         --q;
+    } else if (r >= b) {
+        ++q;
     }
     return q;
 }
@@ -555,6 +563,7 @@ struct Span {
     f32 *colorB = nullptr;
     u16 *overdraw = nullptr;
     u32 width = 0;
+    bool simd = false;
 
     // PBR surface and the sorted light buffer of the frame.
     Vec3 base{1.0f, 1.0f, 1.0f};
@@ -758,6 +767,433 @@ inline void sampleFiltered(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 &ou
                            f32 &outG, f32 &outB) noexcept
 {
     sampleMipChain(s, s.mips, viewDepth, ru, rv, outR, outG, outB);
+}
+
+// ---- Quad texture filtering ------------------------------------------------
+// The four lanes of a quad sample different texels. Each lane loads its own
+// bilinear corners, the four RGBA loads are transposed into R/G/B vectors, and
+// the blend weights run across the lanes in Vec4f. Formula order is the same
+// as sampleBilinear(), so a lane stays within 1 ULP of the scalar path.
+
+[[maybe_unused]] inline void fetchTexels4(const MipLevel &m, const u32 xs[4],
+                                          const u32 ys[4], Vec4f &r, Vec4f &g,
+                                          Vec4f &b) noexcept
+{
+#if defined(__SSE2__)
+    __m128 t0 = fetchTexel4(m, xs[0], ys[0]);
+    __m128 t1 = fetchTexel4(m, xs[1], ys[1]);
+    __m128 t2 = fetchTexel4(m, xs[2], ys[2]);
+    __m128 t3 = fetchTexel4(m, xs[3], ys[3]);
+    _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
+    r.m = t0;
+    g.m = t1;
+    b.m = t2;
+#else
+    alignas(16) f32 rv[4];
+    alignas(16) f32 gv[4];
+    alignas(16) f32 bv[4];
+    for (u32 k = 0; k < 4u; ++k) {
+        const f32 *p = m.base + static_cast<usize>(ys[k]) * m.rowStride + xs[k] * 4u;
+        rv[k] = p[0];
+        gv[k] = p[1];
+        bv[k] = p[2];
+    }
+    r = Vec4f::loadu(rv);
+    g = Vec4f::loadu(gv);
+    b = Vec4f::loadu(bv);
+#endif
+}
+
+inline void sampleBilinearQuad(const MipLevel &m, const Vec4f &u4, const Vec4f &v4,
+                               Vec4f &outR, Vec4f &outG, Vec4f &outB) noexcept
+{
+    const f32 ts = m.ts;
+    // Same +256 wrap trick as sampleBilinear(): the shifted coordinate stays
+    // positive so truncation is floor, and the tile mask wraps both signs.
+    const Vec4f tU = (u4 + 256.0f) * ts - 0.5f;
+    const Vec4f tV = (v4 + 256.0f) * ts - 0.5f;
+    const u32 mask = m.mask;
+    alignas(16) u32 x0[4];
+    alignas(16) u32 x1[4];
+    alignas(16) u32 y0[4];
+    alignas(16) u32 y1[4];
+    alignas(16) f32 fxa[4];
+    alignas(16) f32 fya[4];
+#if defined(__SSE2__)
+    const __m128i fiU = _mm_cvttps_epi32(tU.m);
+    const __m128i fiV = _mm_cvttps_epi32(tV.m);
+    _mm_store_ps(fxa, _mm_sub_ps(tU.m, _mm_cvtepi32_ps(fiU)));
+    _mm_store_ps(fya, _mm_sub_ps(tV.m, _mm_cvtepi32_ps(fiV)));
+    const __m128i maskI = _mm_set1_epi32(static_cast<i32>(mask));
+    const __m128i oneI = _mm_set1_epi32(1);
+    const __m128i x0v = _mm_and_si128(fiU, maskI);
+    const __m128i y0v = _mm_and_si128(fiV, maskI);
+    const __m128i x1v = _mm_and_si128(_mm_add_epi32(x0v, oneI), maskI);
+    const __m128i y1v = _mm_and_si128(_mm_add_epi32(y0v, oneI), maskI);
+    _mm_store_si128(reinterpret_cast<__m128i *>(x0), x0v);
+    _mm_store_si128(reinterpret_cast<__m128i *>(y0), y0v);
+    _mm_store_si128(reinterpret_cast<__m128i *>(x1), x1v);
+    _mm_store_si128(reinterpret_cast<__m128i *>(y1), y1v);
+#else
+    alignas(16) f32 tu[4];
+    alignas(16) f32 tv[4];
+    tU.store(tu);
+    tV.store(tv);
+    for (u32 k = 0; k < 4u; ++k) {
+        const i32 ix = static_cast<i32>(tu[k]);
+        const i32 iy = static_cast<i32>(tv[k]);
+        fxa[k] = tu[k] - static_cast<f32>(ix);
+        fya[k] = tv[k] - static_cast<f32>(iy);
+        x0[k] = static_cast<u32>(ix) & mask;
+        y0[k] = static_cast<u32>(iy) & mask;
+        x1[k] = (x0[k] + 1u) & mask;
+        y1[k] = (y0[k] + 1u) & mask;
+    }
+#endif
+#if defined(__SSE2__)
+    // Pixel-major blend: each pixel's four RGBA corners are blended directly
+    // with broadcast weights, then a single 4x4 transpose turns the four RGBA
+    // results into the R/G/B lane vectors. Same multiply/add order as the
+    // scalar sampleBilinear(), so each lane stays bit-identical.
+    __m128 outs[4];
+    const __m128 oneP = _mm_set1_ps(1.0f);
+    for (u32 k = 0; k < 4u; ++k) {
+        const __m128 t00 = fetchTexel4(m, x0[k], y0[k]);
+        const __m128 t10 = fetchTexel4(m, x1[k], y0[k]);
+        const __m128 t01 = fetchTexel4(m, x0[k], y1[k]);
+        const __m128 t11 = fetchTexel4(m, x1[k], y1[k]);
+        const __m128 wx1 = _mm_set1_ps(fxa[k]);
+        const __m128 wx0 = _mm_sub_ps(oneP, wx1);
+        const __m128 wy1 = _mm_set1_ps(fya[k]);
+        const __m128 wy0 = _mm_sub_ps(oneP, wy1);
+        const __m128 top =
+            _mm_add_ps(_mm_mul_ps(t00, wx0), _mm_mul_ps(t10, wx1));
+        const __m128 bot =
+            _mm_add_ps(_mm_mul_ps(t01, wx0), _mm_mul_ps(t11, wx1));
+        outs[k] = _mm_add_ps(_mm_mul_ps(top, wy0), _mm_mul_ps(bot, wy1));
+    }
+    _MM_TRANSPOSE4_PS(outs[0], outs[1], outs[2], outs[3]);
+    outR.m = outs[0];
+    outG.m = outs[1];
+    outB.m = outs[2];
+#else
+    Vec4f r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+    fetchTexels4(m, x0, y0, r00, g00, b00);
+    fetchTexels4(m, x1, y0, r10, g10, b10);
+    fetchTexels4(m, x0, y1, r01, g01, b01);
+    fetchTexels4(m, x1, y1, r11, g11, b11);
+    const Vec4f fx = Vec4f::loadu(fxa);
+    const Vec4f fy = Vec4f::loadu(fya);
+    const Vec4f wx0 = Vec4f::set1(1.0f) - fx;
+    const Vec4f wx1 = fx;
+    const Vec4f wy0 = Vec4f::set1(1.0f) - fy;
+    const Vec4f wy1 = fy;
+    const Vec4f topR = r00 * wx0 + r10 * wx1;
+    const Vec4f topG = g00 * wx0 + g10 * wx1;
+    const Vec4f topB = b00 * wx0 + b10 * wx1;
+    const Vec4f botR = r01 * wx0 + r11 * wx1;
+    const Vec4f botG = g01 * wx0 + g11 * wx1;
+    const Vec4f botB = b01 * wx0 + b11 * wx1;
+    outR = topR * wy0 + botR * wy1;
+    outG = topG * wy0 + botG * wy1;
+    outB = topB * wy0 + botB * wy1;
+#endif
+}
+
+struct QuadLodLane {
+    bool iso = true;
+    u32 l0 = 0;
+    f32 frac = 0.0f;
+    u32 mip = 0;
+    u32 taps = 1;
+    f32 invTaps = 1.0f;
+    f32 duMajor = 0.0f;
+    f32 dvMajor = 0.0f;
+};
+
+// Vectorised sampleMipChain for the four pixels of a quad: same derivative,
+// LOD and footprint rules. When the four lanes share a mip the bilinear,
+// trilinear and anisotropic taps run in Vec4f; mixed footprints or mips within
+// one quad fall back to the scalar sampleMipChain per lane.
+inline void sampleMipChainQuad(const Span &s, const MipLevel *mips, const Vec4f &viewDepth,
+                               const Vec4f &ru, const Vec4f &rv, Vec4f &outR,
+                               Vec4f &outG, Vec4f &outB) noexcept
+{
+    const Vec4f uvU4 = ru * viewDepth;
+    const Vec4f uvV4 = rv * viewDepth;
+    const Vec4f dudx4 = (Vec4f::set1(s.duX) - uvU4 * Vec4f::set1(s.diwX)) * viewDepth;
+    const Vec4f dvdx4 = (Vec4f::set1(s.dvX) - uvV4 * Vec4f::set1(s.diwX)) * viewDepth;
+    const Vec4f dudy4 = (Vec4f::set1(s.duY) - uvU4 * Vec4f::set1(s.diwY)) * viewDepth;
+    const Vec4f dvdy4 = (Vec4f::set1(s.dvY) - uvV4 * Vec4f::set1(s.diwY)) * viewDepth;
+
+    constexpr i32 kMaxLodFix = static_cast<i32>(renderer::kAtlasMipCount - 1u) << 16;
+    QuadLodLane lanes[4];
+    bool allIso = true;
+    bool allAniso = true;
+#if defined(__SSE2__)
+    // Same pair sum, log2 bit-trick and clamps as sampleMipChain(), one lane
+    // per pixel in SSE2.
+    const __m128i zeroI = _mm_setzero_si128();
+    const __m128i maxLodI = _mm_set1_epi32(kMaxLodFix);
+    const __m128i oneI = _mm_set1_epi32(1);
+    auto selectI = [](const __m128i &mask, const __m128i &a, const __m128i &b) noexcept {
+        return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+    };
+    auto maxI = [&](const __m128i &a, const __m128i &b) noexcept {
+        return selectI(_mm_cmpgt_epi32(a, b), a, b);
+    };
+    auto minI = [&](const __m128i &a, const __m128i &b) noexcept {
+        return selectI(_mm_cmpgt_epi32(b, a), a, b);
+    };
+    auto clampLodI = [&](const __m128i &v) noexcept {
+        const __m128i neg = _mm_cmpgt_epi32(zeroI, v);
+        const __m128i lo = _mm_or_si128(_mm_and_si128(neg, zeroI), _mm_andnot_si128(neg, v));
+        const __m128i over = _mm_cmpgt_epi32(lo, maxLodI);
+        return _mm_or_si128(_mm_and_si128(over, maxLodI), _mm_andnot_si128(over, lo));
+    };
+    const __m128i biasI = _mm_set1_epi32(115 << 23);
+    const __m128i mipBiasI = _mm_set1_epi32(s.mipBiasFix);
+    const __m128 pairX = _mm_add_ps(_mm_mul_ps(dudx4.m, dudx4.m),
+                                    _mm_mul_ps(dvdx4.m, dvdx4.m));
+    const __m128 pairY = _mm_add_ps(_mm_mul_ps(dudy4.m, dudy4.m),
+                                    _mm_mul_ps(dvdy4.m, dvdy4.m));
+    const __m128i lodFixA = _mm_add_epi32(
+        _mm_srai_epi32(_mm_sub_epi32(_mm_castps_si128(pairX), biasI), 8), mipBiasI);
+    const __m128i lodFixB = _mm_add_epi32(
+        _mm_srai_epi32(_mm_sub_epi32(_mm_castps_si128(pairY), biasI), 8), mipBiasI);
+    const __m128i lodAc = clampLodI(lodFixA);
+    const __m128i lodBc = clampLodI(lodFixB);
+    const __m128i lodMaj = maxI(lodAc, lodBc);
+    const __m128i lodMin = minI(lodAc, lodBc);
+    const __m128i ratio = _mm_sub_epi32(lodMaj, lodMin);
+    const __m128i isoMask = _mm_cmplt_epi32(ratio, _mm_set1_epi32(49152));
+    const __m128i l0V = _mm_srli_epi32(lodMaj, 16);
+    const __m128 fracV = _mm_mul_ps(
+        _mm_cvtepi32_ps(_mm_and_si128(lodMaj, _mm_set1_epi32(0xFFFF))),
+        _mm_set1_ps(1.0f / 65536.0f));
+    const __m128i shiftRaw = _mm_srai_epi32(_mm_add_epi32(ratio, _mm_set1_epi32(16384)), 16);
+    const __m128i shiftV = minI(maxI(shiftRaw, oneI), _mm_set1_epi32(4));
+    const __m128i mipV = _mm_srai_epi32(_mm_add_epi32(lodMin, _mm_set1_epi32(32768)), 16);
+    const __m128 selB = _mm_castsi128_ps(_mm_cmpgt_epi32(lodBc, lodAc));
+    const __m128 duV = _mm_or_ps(_mm_and_ps(selB, dudy4.m), _mm_andnot_ps(selB, dudx4.m));
+    const __m128 dvV = _mm_or_ps(_mm_and_ps(selB, dvdy4.m), _mm_andnot_ps(selB, dvdx4.m));
+    alignas(16) i32 isoA[4];
+    alignas(16) i32 l0A[4];
+    alignas(16) i32 shiftA[4];
+    alignas(16) f32 fracA[4];
+    alignas(16) f32 duA[4];
+    alignas(16) f32 dvA[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(isoA), isoMask);
+    _mm_store_si128(reinterpret_cast<__m128i *>(l0A), l0V);
+    _mm_store_si128(reinterpret_cast<__m128i *>(shiftA), shiftV);
+    _mm_store_ps(fracA, fracV);
+    _mm_store_ps(duA, duV);
+    _mm_store_ps(dvA, dvV);
+    alignas(16) f32 invA[4];
+    alignas(16) i32 mipA[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(mipA), mipV);
+    alignas(16) f32 tapsF[4];
+    for (u32 k = 0; k < 4u; ++k) {
+        const bool iso = isoA[k] != 0;
+        QuadLodLane &lane = lanes[k];
+        lane.iso = iso;
+        if (iso) {
+            lane.l0 = static_cast<u32>(l0A[k]);
+            lane.frac = fracA[k];
+        } else {
+            u32 taps = 1u << static_cast<u32>(shiftA[k]);
+            if (taps > s.maxAniso) {
+                taps = s.maxAniso;
+            }
+            lane.taps = taps;
+            lane.mip = static_cast<u32>(mipA[k]);
+            lane.duMajor = duA[k];
+            lane.dvMajor = dvA[k];
+            tapsF[k] = static_cast<f32>(taps);
+        }
+        allIso = allIso && iso;
+        allAniso = allAniso && !iso;
+    }
+    if (allAniso) {
+        const Vec4f taps4 = Vec4f::loadu(tapsF);
+        (Vec4f::set1(1.0f) / taps4).store(invA);
+        for (u32 k = 0; k < 4u; ++k) {
+            lanes[k].invTaps = invA[k];
+        }
+    }
+#else
+    alignas(16) f32 dudxA[4];
+    alignas(16) f32 dvdxA[4];
+    alignas(16) f32 dudyA[4];
+    alignas(16) f32 dvdyA[4];
+    dudx4.store(dudxA);
+    dvdx4.store(dvdxA);
+    dudy4.store(dudyA);
+    dvdy4.store(dvdyA);
+    for (u32 k = 0; k < 4u; ++k) {
+        const f32 pairX = dudxA[k] * dudxA[k] + dvdxA[k] * dvdxA[k];
+        const f32 pairY = dudyA[k] * dudyA[k] + dvdyA[k] * dvdyA[k];
+        const i32 lodFixA = ((std::bit_cast<i32>(pairX) - (115 << 23)) >> 8) + s.mipBiasFix;
+        const i32 lodFixB = ((std::bit_cast<i32>(pairY) - (115 << 23)) >> 8) + s.mipBiasFix;
+        const i32 lodAc = lodFixA < 0 ? 0 : (lodFixA > kMaxLodFix ? kMaxLodFix : lodFixA);
+        const i32 lodBc = lodFixB < 0 ? 0 : (lodFixB > kMaxLodFix ? kMaxLodFix : lodFixB);
+        const i32 lodMajFix = lodAc > lodBc ? lodAc : lodBc;
+        const i32 lodMinFix = lodAc > lodBc ? lodBc : lodAc;
+        const i32 ratioFix = lodMajFix - lodMinFix;
+        QuadLodLane &lane = lanes[k];
+        if (ratioFix < 49152) {
+            lane.iso = true;
+            lane.l0 = static_cast<u32>(lodMajFix >> 16);
+            lane.frac = static_cast<f32>(lodMajFix & 0xFFFF) * (1.0f / 65536.0f);
+        } else {
+            lane.iso = false;
+            i32 shift = (ratioFix + 16384) >> 16;
+            shift = shift < 1 ? 1 : (shift > 4 ? 4 : shift);
+            u32 taps = 1u << static_cast<u32>(shift);
+            if (taps > s.maxAniso) {
+                taps = s.maxAniso;
+            }
+            lane.taps = taps;
+            lane.mip = static_cast<u32>((lodMinFix + 32768) >> 16);
+            lane.invTaps = 1.0f / static_cast<f32>(taps);
+            lane.duMajor = lodBc > lodAc ? dudyA[k] : dudxA[k];
+            lane.dvMajor = lodBc > lodAc ? dvdyA[k] : dvdxA[k];
+        }
+        allIso = allIso && lane.iso;
+        allAniso = allAniso && !lane.iso;
+    }
+#endif
+
+    bool sameIndex = true;
+    if (allIso) {
+        for (u32 k = 1; k < 4u; ++k) {
+            if (lanes[k].l0 != lanes[0].l0) {
+                sameIndex = false;
+            }
+        }
+    } else if (allAniso) {
+        for (u32 k = 1; k < 4u; ++k) {
+            if (lanes[k].mip != lanes[0].mip) {
+                sameIndex = false;
+            }
+        }
+    } else {
+        sameIndex = false;
+    }
+
+    if (allIso && sameIndex) {
+        const u32 l0 = lanes[0].l0;
+        alignas(16) f32 fracA[4];
+        bool allSingle = true;
+        for (u32 k = 0; k < 4u; ++k) {
+            if (lanes[k].frac < 0.02f || l0 + 1u >= renderer::kAtlasMipCount) {
+                fracA[k] = 0.0f;
+            } else {
+                fracA[k] = lanes[k].frac;
+                allSingle = false;
+            }
+        }
+        Vec4f loR, loG, loB;
+        sampleBilinearQuad(mips[l0], uvU4, uvV4, loR, loG, loB);
+        if (allSingle) {
+            outR = loR;
+            outG = loG;
+            outB = loB;
+            return;
+        }
+        Vec4f hiR, hiG, hiB;
+        sampleBilinearQuad(mips[l0 + 1u], uvU4, uvV4, hiR, hiG, hiB);
+        const Vec4f frac4 = Vec4f::loadu(fracA);
+        outR = loR + (hiR - loR) * frac4;
+        outG = loG + (hiG - loG) * frac4;
+        outB = loB + (hiB - loB) * frac4;
+        return;
+    }
+
+    if (allAniso && sameIndex) {
+        const MipLevel &lv = mips[lanes[0].mip];
+        alignas(16) f32 invA[4];
+        alignas(16) f32 duA[4];
+        alignas(16) f32 dvA[4];
+        u32 maxTaps = 1;
+        for (u32 k = 0; k < 4u; ++k) {
+            invA[k] = lanes[k].invTaps;
+            duA[k] = lanes[k].duMajor;
+            dvA[k] = lanes[k].dvMajor;
+            if (lanes[k].taps > maxTaps) {
+                maxTaps = lanes[k].taps;
+            }
+        }
+        const Vec4f invTaps4 = Vec4f::loadu(invA);
+        const Vec4f du4 = Vec4f::loadu(duA);
+        const Vec4f dv4 = Vec4f::loadu(dvA);
+        Vec4f accR = Vec4f::zero();
+        Vec4f accG = Vec4f::zero();
+        Vec4f accB = Vec4f::zero();
+        bool sameTaps = true;
+        for (u32 k = 1; k < 4u; ++k) {
+            if (lanes[k].taps != lanes[0].taps) {
+                sameTaps = false;
+            }
+        }
+        if (sameTaps) {
+            // Common case: all four pixels use the same tap count, so every
+            // lane is active on every tap and no mask/select is needed.
+            const u32 taps = lanes[0].taps;
+            for (u32 i = 0; i < taps; ++i) {
+                const Vec4f off =
+                    Vec4f::set1(static_cast<f32>(i) + 0.5f) * invTaps4 - 0.5f;
+                Vec4f sr, sg, sb;
+                sampleBilinearQuad(lv, uvU4 + off * du4, uvV4 + off * dv4, sr, sg, sb);
+                accR += sr;
+                accG += sg;
+                accB += sb;
+            }
+        } else {
+            for (u32 i = 0; i < maxTaps; ++i) {
+                const Vec4f off =
+                    Vec4f::set1(static_cast<f32>(i) + 0.5f) * invTaps4 - 0.5f;
+                Vec4f sr, sg, sb;
+                sampleBilinearQuad(lv, uvU4 + off * du4, uvV4 + off * dv4, sr, sg, sb);
+                u32 bits = 0u;
+                for (u32 k = 0; k < 4u; ++k) {
+                    if (i < lanes[k].taps) {
+                        bits |= 1u << k;
+                    }
+                }
+                const Vec4Mask active = Vec4Mask::fromBits(bits);
+                accR += vecSelect(active, sr, Vec4f::zero());
+                accG += vecSelect(active, sg, Vec4f::zero());
+                accB += vecSelect(active, sb, Vec4f::zero());
+            }
+        }
+        outR = accR * invTaps4;
+        outG = accG * invTaps4;
+        outB = accB * invTaps4;
+        return;
+    }
+
+    alignas(16) f32 vda[4];
+    alignas(16) f32 rua[4];
+    alignas(16) f32 rva[4];
+    viewDepth.store(vda);
+    ru.store(rua);
+    rv.store(rva);
+    alignas(16) f32 rrA[4];
+    alignas(16) f32 rgA[4];
+    alignas(16) f32 rbA[4];
+    for (u32 k = 0; k < 4u; ++k) {
+        f32 r;
+        f32 g;
+        f32 b;
+        sampleMipChain(s, mips, vda[k], rua[k], rva[k], r, g, b);
+        rrA[k] = r;
+        rgA[k] = g;
+        rbA[k] = b;
+    }
+    outR = Vec4f::loadu(rrA);
+    outG = Vec4f::loadu(rgA);
+    outB = Vec4f::loadu(rbA);
 }
 
 // Cascaded shadow lookup for one receiver point: pick the cascade from the
@@ -1145,9 +1581,834 @@ inline void shadePbr(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 inNx, f32
     outB = Lo.z + diffuse.z * hemiB * ao + f0.z * hemiB * ambSpec + s.emissive.z;
 }
 
+// Quad version of shadowVisibility(): the light projection, normal offset,
+// bias, cascade lookup and PCF loop run for the four pixels at once. Adjacent
+// pixels nearly always land in the same cascade; a quad that straddles a split
+// falls back to the scalar lookup per lane. Every lane applies the same checks
+// and formula order as the scalar function, so the result stays within 1 ULP.
+inline Vec4f shadowVisibilityQuad(const ShadowFrame &sh, const Vec4f &px, const Vec4f &py,
+                                  const Vec4f &pz, const Vec4f &gnx, const Vec4f &gny,
+                                  const Vec4f &gnz, f32 lx, f32 ly, f32 lz) noexcept
+{
+    const Vec4f one = Vec4f::set1(1.0f);
+    if (!sh.active || sh.maps == nullptr || sh.cascades == nullptr || sh.count == 0u ||
+        sh.resolution == 0u) {
+        return one;
+    }
+    const Vec4f zero = Vec4f::zero();
+    const Vec4f nDotL = gnx * lx + gny * ly + gnz * lz;
+    Vec4Mask valid = nDotL.cmpGt(zero);
+    const Vec4f viewDepth = (px - Vec4f::set1(sh.cameraPosition.x)) *
+                                Vec4f::set1(sh.cameraForward.x) +
+                            (py - Vec4f::set1(sh.cameraPosition.y)) *
+                                Vec4f::set1(sh.cameraForward.y) +
+                            (pz - Vec4f::set1(sh.cameraPosition.z)) *
+                                Vec4f::set1(sh.cameraForward.z);
+    valid = valid & viewDepth.cmpGe(zero);
+
+    alignas(16) f32 vda[4];
+    viewDepth.store(vda);
+    // Scalar per-lane fallback: stores the receiver data only when a quad is
+    // split across cascades or touches the shadow map border.
+    auto scalarFallback = [&]() noexcept -> Vec4f {
+        alignas(16) f32 pxa[4];
+        alignas(16) f32 pya[4];
+        alignas(16) f32 pza[4];
+        alignas(16) f32 nxa[4];
+        alignas(16) f32 nya[4];
+        alignas(16) f32 nza[4];
+        px.store(pxa);
+        py.store(pya);
+        pz.store(pza);
+        gnx.store(nxa);
+        gny.store(nya);
+        gnz.store(nza);
+        alignas(16) f32 visA[4];
+        for (u32 k = 0; k < 4u; ++k) {
+            visA[k] = shadowVisibility(sh, pxa[k], pya[k], pza[k], nxa[k], nya[k], nza[k], lx,
+                                       ly, lz);
+        }
+        return Vec4f::loadu(visA);
+    };
+
+    u32 validBits = valid.bits();
+    u32 ciA[4] = {0u, 0u, 0u, 0u};
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((validBits & (1u << k)) == 0u) {
+            continue;
+        }
+        u32 ci = 0u;
+        while (ci + 1u < sh.count && vda[k] > sh.cascades[ci].splitEnd) {
+            ++ci;
+        }
+        ciA[k] = ci;
+        if (vda[k] > sh.cascades[ci].splitEnd) {
+            validBits &= ~(1u << k);
+        }
+    }
+    if (validBits == 0u) {
+        return one;
+    }
+
+    u32 cascadeIndex = 0u;
+    bool haveCascade = false;
+    bool sameCascade = true;
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((validBits & (1u << k)) == 0u) {
+            continue;
+        }
+        if (!haveCascade) {
+            cascadeIndex = ciA[k];
+            haveCascade = true;
+        } else if (ciA[k] != cascadeIndex) {
+            sameCascade = false;
+        }
+    }
+    if (!sameCascade) {
+        return scalarFallback();
+    }
+
+    const ShadowCascade &c = sh.cascades[cascadeIndex];
+    const Vec4f ndl = nDotL.clamped(0.05f, 1.0f);
+    const Vec4f sinTheta = (one - ndl * ndl).maxWith(zero).sqrt();
+    const Vec4f tanTheta = sinTheta / ndl;
+    const Vec4f normalOffset = Vec4f::set1(c.texelWorld) *
+                               (one + Vec4f::set1(0.5f) * (one - ndl));
+    const Vec4f biasWorld = Vec4f::set1(c.texelWorld) *
+                            (Vec4f::set1(0.35f) + Vec4f::set1(0.75f) * tanTheta)
+                                .clamped(0.35f, 3.0f);
+    const Vec4f qx = px + gnx * normalOffset;
+    const Vec4f qy = py + gny * normalOffset;
+    const Vec4f qz = pz + gnz * normalOffset;
+    const Vec4f cx4 = Vec4f::set1(c.lightClip.m[0]) * qx +
+                      Vec4f::set1(c.lightClip.m[4]) * qy +
+                      Vec4f::set1(c.lightClip.m[8]) * qz +
+                      Vec4f::set1(c.lightClip.m[12]);
+    const Vec4f cy4 = Vec4f::set1(c.lightClip.m[1]) * qx +
+                      Vec4f::set1(c.lightClip.m[5]) * qy +
+                      Vec4f::set1(c.lightClip.m[9]) * qz +
+                      Vec4f::set1(c.lightClip.m[13]);
+    const Vec4f cz4 = Vec4f::set1(c.lightClip.m[2]) * qx +
+                      Vec4f::set1(c.lightClip.m[6]) * qy +
+                      Vec4f::set1(c.lightClip.m[10]) * qz +
+                      Vec4f::set1(c.lightClip.m[14]);
+    const Vec4f u = cx4 * 0.5f + 0.5f;
+    const Vec4f v = Vec4f::set1(0.5f) - cy4 * 0.5f;
+    valid = valid & u.cmpGe(zero) & u.cmpLe(one) & v.cmpGe(zero) & v.cmpLe(one);
+    const Vec4f receiver = (cz4 * 0.5f + 0.5f) - biasWorld / Vec4f::set1(c.zRange);
+    valid = valid & receiver.cmpGt(zero);
+    if (!valid.any()) {
+        return one;
+    }
+
+    const Vec4f uSafe = vecSelect(valid, u, zero);
+    const Vec4f vSafe = vecSelect(valid, v, zero);
+    alignas(16) f32 ua[4];
+    alignas(16) f32 va[4];
+    alignas(16) f32 recA[4];
+    uSafe.store(ua);
+    vSafe.store(va);
+    receiver.store(recA);
+    const i32 res = static_cast<i32>(sh.resolution);
+    const f32 resF = static_cast<f32>(res);
+    const i32 radius = sh.pcfTaps >= 5u ? 2 : 1;
+    validBits = valid.bits();
+    i32 cxa[4];
+    i32 cya[4];
+    bool interior = true;
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((validBits & (1u << k)) == 0u) {
+            // Safe in-map address for the vectorised tap loop; the lane's
+            // visibility is forced to 1 below.
+            cxa[k] = radius;
+            cya[k] = radius;
+            continue;
+        }
+        cxa[k] = static_cast<i32>(ua[k] * resF);
+        cya[k] = static_cast<i32>(va[k] * resF);
+        if (cxa[k] < radius || cxa[k] + radius >= res || cya[k] < radius ||
+            cya[k] + radius >= res) {
+            interior = false;
+        }
+    }
+    if (!interior) {
+        // A tap grid clipped by the shadow map border: use the scalar lookup
+        // per lane so the clamped bounds and tap counts stay exact.
+        return scalarFallback();
+    }
+    if (validBits == 0u) {
+        return one;
+    }
+
+    const f32 *plane =
+        sh.maps + static_cast<usize>(cascadeIndex) * sh.resolution * sh.resolution;
+    const i32 span = radius * 2 + 1;
+    const f32 total = static_cast<f32>(span * span);
+    alignas(16) f32 visA[4];
+#if defined(__SSE2__)
+    // Interior kernel: load the four lanes' tap row from the map, compare all
+    // four receivers at once and accumulate the per-lane lit count in an
+    // integer vector. Same tap order and comparison as the scalar lookup, so
+    // the resulting fractions are identical.
+    const f32 *basePtr[4];
+    for (u32 k = 0; k < 4u; ++k) {
+        basePtr[k] = plane + static_cast<usize>(cya[k] - radius) * sh.resolution +
+                     static_cast<usize>(cxa[k] - radius);
+    }
+    __m128i lit = _mm_setzero_si128();
+    const __m128 rec4 = _mm_load_ps(recA);
+    auto tap = [&](usize off) noexcept {
+        const __m128 vals =
+            _mm_set_ps(basePtr[3][off], basePtr[2][off], basePtr[1][off], basePtr[0][off]);
+        const __m128 m = _mm_cmple_ps(rec4, vals);
+        lit = _mm_sub_epi32(lit, _mm_castps_si128(m));
+    };
+    if (radius == 1) {
+        const usize r = static_cast<usize>(sh.resolution);
+        tap(0u);
+        tap(1u);
+        tap(2u);
+        tap(r);
+        tap(r + 1u);
+        tap(r + 2u);
+        tap(2u * r);
+        tap(2u * r + 1u);
+        tap(2u * r + 2u);
+    } else {
+        for (i32 yy = 0; yy < span; ++yy) {
+            const usize roff = static_cast<usize>(yy) * sh.resolution;
+            for (i32 xx = 0; xx < span; ++xx) {
+                tap(roff + static_cast<usize>(xx));
+            }
+        }
+    }
+    alignas(16) f32 litF[4];
+    _mm_store_ps(litF, _mm_cvtepi32_ps(lit));
+    for (u32 k = 0; k < 4u; ++k) {
+        visA[k] = (validBits & (1u << k)) != 0u ? litF[k] / total : 1.0f;
+    }
+#else
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((validBits & (1u << k)) == 0u) {
+            visA[k] = 1.0f;
+            continue;
+        }
+        const f32 rec = recA[k];
+        const f32 *row = plane + static_cast<usize>(cya[k] - radius) * sh.resolution +
+                         static_cast<usize>(cxa[k] - radius);
+        u32 lit = 0u;
+        for (i32 yy = 0; yy < span; ++yy) {
+            const f32 *r = row + static_cast<usize>(yy) * sh.resolution;
+            for (i32 xx = 0; xx < span; ++xx) {
+                lit += rec <= r[xx] ? 1u : 0u;
+            }
+        }
+        visA[k] = static_cast<f32>(lit) / total;
+    }
+#endif
+    return Vec4f::loadu(visA);
+}
+
+// Same Cook-Torrance shading as shadePbr(), evaluated on the four pixels of a
+// quad at once. Every operation keeps the scalar expression order (same
+// multiplies, same adds, same divisions) so each lane stays within 1 ULP of
+// shadePbr(). Only the normal rendering view uses this path: debug views,
+// MSAA and wireframe stay on the scalar loop. Shadow map lookups keep their
+// PCF loop per lane because cascade selection and the tap grid are scalar.
+inline void shadePbrQuad(const Span &s, const Vec4f &viewDepth, const Vec4f &ru,
+                         const Vec4f &rv, const Vec4f &inNx, const Vec4f &inNy,
+                         const Vec4f &inNz, const Vec4f &inTx, const Vec4f &inTy,
+                         const Vec4f &inTz, const Vec4f &px, const Vec4f &py,
+                         const Vec4f &pz, const Vec4f &tr, const Vec4f &tg,
+                         const Vec4f &tb, Vec4f &outR, Vec4f &outG, Vec4f &outB) noexcept
+{
+    const Vec4f zero = Vec4f::zero();
+    const Vec4f one = Vec4f::set1(1.0f);
+
+    const Vec4f nLen = (inNx * inNx + inNy * inNy + inNz * inNz).sqrt();
+    const Vec4Mask nValid = nLen.cmpGt(Vec4f::set1(1e-6f));
+    const Vec4f invN = one / nLen;
+    Vec4f nx = vecSelect(nValid, inNx * invN, zero);
+    Vec4f ny = vecSelect(nValid, inNy * invN, one);
+    Vec4f nz = vecSelect(nValid, inNz * invN, zero);
+    const Vec4f gnx = nx;
+    const Vec4f gny = ny;
+    const Vec4f gnz = nz;
+
+    const Vec4f albR = Vec4f::set1(s.base.x) * tr;
+    const Vec4f albG = Vec4f::set1(s.base.y) * tg;
+    const Vec4f albB = Vec4f::set1(s.base.z) * tb;
+    const Vec4f metallic = Vec4f::set1(clampf(s.metallic, 0.0f, 1.0f));
+    const Vec4f rough = Vec4f::set1(clampf(s.roughness, 0.045f, 1.0f));
+
+    if (s.normalMap) {
+        Vec4f mr;
+        Vec4f mg;
+        Vec4f mb;
+        sampleMipChainQuad(s, s.normalMips, viewDepth, ru, rv, mr, mg, mb);
+        Vec4f tx = inTx;
+        Vec4f ty = inTy;
+        Vec4f tz = inTz;
+        const Vec4f tDotN = tx * nx + ty * ny + tz * nz;
+        tx = tx - nx * tDotN;
+        ty = ty - ny * tDotN;
+        tz = tz - nz * tDotN;
+        Vec4f tLen = (tx * tx + ty * ty + tz * tz).sqrt();
+        const Vec4Mask shortT = tLen.cmpLt(Vec4f::set1(1e-5f));
+        const Vec4Mask nySmall = ny.abs().cmpLt(Vec4f::set1(0.9f));
+        const Vec4f ax = vecSelect(nySmall, zero, one);
+        const Vec4f ay = vecSelect(nySmall, one, zero);
+        const Vec4f ftx = ay * nz - zero * ny;
+        const Vec4f fty = zero * nx - ax * nz;
+        const Vec4f ftz = ax * ny - ay * nx;
+        const Vec4f ftLen = (ftx * ftx + fty * fty + ftz * ftz).sqrt();
+        tx = vecSelect(shortT, ftx, tx);
+        ty = vecSelect(shortT, fty, ty);
+        tz = vecSelect(shortT, ftz, tz);
+        tLen = vecSelect(shortT, ftLen, tLen);
+        const Vec4f invT = vecSelect(tLen.cmpGt(Vec4f::set1(1e-6f)), one / tLen, zero);
+        tx = tx * invT;
+        ty = ty * invT;
+        tz = tz * invT;
+        const Vec4f sign = Vec4f::set1(s.tangentSign);
+        const Vec4f bx = (ny * tz - nz * ty) * sign;
+        const Vec4f by = (nz * tx - nx * tz) * sign;
+        const Vec4f bz = (nx * ty - ny * tx) * sign;
+        mr = mr * Vec4f::set1(s.normalStrength);
+        mg = mg * Vec4f::set1(s.normalStrength);
+        const Vec4f mnx = tx * mr + bx * mg + nx * mb;
+        const Vec4f mny = ty * mr + by * mg + ny * mb;
+        const Vec4f mnz = tz * mr + bz * mg + nz * mb;
+        const Vec4f mLen = (mnx * mnx + mny * mny + mnz * mnz).sqrt();
+        const Vec4Mask mValid = mLen.cmpGt(Vec4f::set1(1e-6f));
+        const Vec4f invM = one / mLen;
+        nx = vecSelect(mValid, mnx * invM, nx);
+        ny = vecSelect(mValid, mny * invM, ny);
+        nz = vecSelect(mValid, mnz * invM, nz);
+    }
+
+    const Vec4f alpha = rough * rough;
+    const Vec4f alpha2 = alpha * alpha;
+    const Vec4f f0R = Vec4f::set1(0.04f) + (albR - Vec4f::set1(0.04f)) * metallic;
+    const Vec4f f0G = Vec4f::set1(0.04f) + (albG - Vec4f::set1(0.04f)) * metallic;
+    const Vec4f f0B = Vec4f::set1(0.04f) + (albB - Vec4f::set1(0.04f)) * metallic;
+    const Vec4f diffuseR = albR * (one - metallic);
+    const Vec4f diffuseG = albG * (one - metallic);
+    const Vec4f diffuseB = albB * (one - metallic);
+
+    const Vec4f vx0 = Vec4f::set1(s.camera.x) - px;
+    const Vec4f vy0 = Vec4f::set1(s.camera.y) - py;
+    const Vec4f vz0 = Vec4f::set1(s.camera.z) - pz;
+    const Vec4f vLen = (vx0 * vx0 + vy0 * vy0 + vz0 * vz0).sqrt();
+    const Vec4f invV = vecSelect(vLen.cmpGt(Vec4f::set1(1e-6f)), one / vLen, zero);
+    const Vec4f vx = vx0 * invV;
+    const Vec4f vy = vy0 * invV;
+    const Vec4f vz = vz0 * invV;
+    const Vec4f nDotV = (nx * vx + ny * vy + nz * vz).maxWith(Vec4f::set1(1e-4f));
+
+    Vec4f LoR = zero;
+    Vec4f LoG = zero;
+    Vec4f LoB = zero;
+    auto addLight = [&](const Vec4f &lx, const Vec4f &ly, const Vec4f &lz,
+                        const Vec4f &rr, const Vec4f &rg, const Vec4f &rb) noexcept {
+        const Vec4f nDotL = nx * lx + ny * ly + nz * lz;
+        const Vec4Mask litMask = nDotL.cmpGt(zero);
+        if (!litMask.any()) {
+            return;
+        }
+        Vec4Mask active = litMask;
+        const Vec4f hx = lx + vx;
+        const Vec4f hy = ly + vy;
+        const Vec4f hz = lz + vz;
+        const Vec4f hLen2 = hx * hx + hy * hy + hz * hz;
+        active = active & hLen2.cmpGe(Vec4f::set1(1e-8f));
+        const Vec4f invH = one / hLen2.sqrt();
+        const Vec4f hxn = hx * invH;
+        const Vec4f hyn = hy * invH;
+        const Vec4f hzn = hz * invH;
+        const Vec4f nDotH = (nx * hxn + ny * hyn + nz * hzn).clamped(0.0f, 1.0f);
+        const Vec4f vDotH = (vx * hxn + vy * hyn + vz * hzn).clamped(0.0f, 1.0f);
+        const Vec4f d = nDotH * nDotH * (alpha2 - one) + one;
+        const Vec4f D = alpha2 / (Vec4f::set1(kPi) * d * d + Vec4f::set1(1e-7f));
+        const Vec4f a2 = alpha2;
+        const Vec4f gv = (Vec4f::set1(2.0f) * nDotV) /
+                         (nDotV + (a2 + (one - a2) * nDotV * nDotV).sqrt() +
+                                      Vec4f::set1(1e-7f));
+        const Vec4f gl = (Vec4f::set1(2.0f) * nDotL) /
+                         (nDotL + (a2 + (one - a2) * nDotL * nDotL).sqrt() +
+                                      Vec4f::set1(1e-7f));
+        const Vec4f G = gv * gl;
+        const Vec4f k = (D * G) /
+                        (Vec4f::set1(4.0f) * nDotV * nDotL + Vec4f::set1(1e-6f));
+        const Vec4f cF = one - vDotH;
+        const Vec4f c2 = cF * cF;
+        const Vec4f fR = f0R + (one - f0R) * c2 * c2 * cF;
+        const Vec4f fG = f0G + (one - f0G) * c2 * c2 * cF;
+        const Vec4f fB = f0B + (one - f0B) * c2 * c2 * cF;
+        const Vec4f invPi = Vec4f::set1(1.0f / kPi);
+        const Vec4f cr = (diffuseR * invPi + fR * k) * rr * nDotL;
+        const Vec4f cg = (diffuseG * invPi + fG * k) * rg * nDotL;
+        const Vec4f cb = (diffuseB * invPi + fB * k) * rb * nDotL;
+        LoR += vecSelect(active, cr, zero);
+        LoG += vecSelect(active, cg, zero);
+        LoB += vecSelect(active, cb, zero);
+    };
+
+    if (s.lights != nullptr && s.lights->count > 0u) {
+        const renderer::LightBuffer &buffer = *s.lights;
+        for (u32 i = 0; i < buffer.count; ++i) {
+            const renderer::Light &light = buffer.lights[i];
+            const f32 rrS = light.color.x * light.intensity;
+            const f32 rgS = light.color.y * light.intensity;
+            const f32 rbS = light.color.z * light.intensity;
+            Vec4f rr = Vec4f::set1(rrS);
+            Vec4f rg = Vec4f::set1(rgS);
+            Vec4f rb = Vec4f::set1(rbS);
+            if (light.type == renderer::LightType::Directional) {
+                const f32 lxs = -light.direction.x;
+                const f32 lys = -light.direction.y;
+                const f32 lzs = -light.direction.z;
+                if (s.shadow != nullptr && s.shadow->active && s.shadow->lightIndex == i) {
+                    const Vec4f vis = shadowVisibilityQuad(*s.shadow, px, py, pz, gnx, gny, gnz,
+                                                           lxs, lys, lzs);
+                    rr = rr * vis;
+                    rg = rg * vis;
+                    rb = rb * vis;
+                }
+                const Vec4f lx = Vec4f::set1(lxs);
+                const Vec4f ly = Vec4f::set1(lys);
+                const Vec4f lz = Vec4f::set1(lzs);
+                addLight(lx, ly, lz, rr, rg, rb);
+            } else {
+                const Vec4f tox = Vec4f::set1(light.position.x) - px;
+                const Vec4f toy = Vec4f::set1(light.position.y) - py;
+                const Vec4f toz = Vec4f::set1(light.position.z) - pz;
+                const Vec4f d2 = tox * tox + toy * toy + toz * toz;
+                Vec4Mask ok = d2.cmpGe(Vec4f::set1(1e-8f));
+                const Vec4f dist = d2.sqrt();
+                ok = ok & dist.cmpLt(Vec4f::set1(light.range));
+                if (!ok.any()) {
+                    continue;
+                }
+                const Vec4f ratio = dist / Vec4f::set1(light.range);
+                const Vec4f r2 = ratio * ratio;
+                const Vec4f win = one - r2 * r2;
+                const Vec4f winSq = vecSelect(win.cmpGt(zero), win * win, zero);
+                const Vec4f d2Safe = vecSelect(d2.cmpGt(Vec4f::set1(0.01f)), d2,
+                                              Vec4f::set1(0.01f));
+                const Vec4f att = winSq / d2Safe;
+                const Vec4f invD = one / dist;
+                Vec4f lx = vecSelect(ok, tox * invD, zero);
+                Vec4f ly = vecSelect(ok, toy * invD, zero);
+                Vec4f lz = vecSelect(ok, toz * invD, zero);
+                Vec4f scale = vecSelect(ok, att, zero);
+                if (light.type == renderer::LightType::Spot) {
+                    const Vec4f cosA = -(Vec4f::set1(light.direction.x) * lx +
+                                         Vec4f::set1(light.direction.y) * ly +
+                                         Vec4f::set1(light.direction.z) * lz);
+                    const f32 denom = light.innerCos - light.outerCos;
+                    Vec4f t;
+                    if (denom > 1e-5f) {
+                        t = ((cosA - Vec4f::set1(light.outerCos)) / Vec4f::set1(denom))
+                                .clamped(0.0f, 1.0f);
+                    } else {
+                        t = vecSelect(cosA.cmpGe(Vec4f::set1(light.innerCos)), one, zero);
+                    }
+                    const Vec4f cone = t * t * (Vec4f::set1(3.0f) - Vec4f::set1(2.0f) * t);
+                    if (!(ok & cone.cmpGt(zero)).any()) {
+                        continue;
+                    }
+                    scale = scale * cone;
+                }
+                addLight(lx, ly, lz, rr * scale, rg * scale, rb * scale);
+            }
+        }
+    } else {
+        const Vec3 L = normalize(Vec3(kLightX, kLightY, kLightZ));
+        addLight(Vec4f::set1(L.x), Vec4f::set1(L.y), Vec4f::set1(L.z),
+                 Vec4f::set1(2.2f), Vec4f::set1(2.134f), Vec4f::set1(2.046f));
+    }
+
+    const Vec3 skyAmb(0.30f, 0.33f, 0.38f);
+    const Vec3 groundAmb(0.09f, 0.08f, 0.07f);
+    const Vec4f up = (Vec4f::set1(0.5f) + Vec4f::set1(0.5f) * ny).clamped(0.0f, 1.0f);
+    const Vec4f hemiR =
+        Vec4f::set1(groundAmb.x) + (Vec4f::set1(skyAmb.x) - Vec4f::set1(groundAmb.x)) * up;
+    const Vec4f hemiG =
+        Vec4f::set1(groundAmb.y) + (Vec4f::set1(skyAmb.y) - Vec4f::set1(groundAmb.y)) * up;
+    const Vec4f hemiB =
+        Vec4f::set1(groundAmb.z) + (Vec4f::set1(skyAmb.z) - Vec4f::set1(groundAmb.z)) * up;
+    const Vec4f ao = Vec4f::set1(0.55f) + Vec4f::set1(0.45f) * up;
+    const Vec4f ambSpec = (one - Vec4f::set1(0.55f) * rough) * ao;
+    outR = LoR + diffuseR * hemiR * ao + f0R * hemiR * ambSpec + Vec4f::set1(s.emissive.x);
+    outG = LoG + diffuseG * hemiG * ao + f0G * hemiG * ambSpec + Vec4f::set1(s.emissive.y);
+    outB = LoB + diffuseB * hemiB * ao + f0B * hemiB * ambSpec + Vec4f::set1(s.emissive.z);
+}
+
+// ---- Quad pixel loop -------------------------------------------------------
+
+struct SpanInterp {
+    f32 iw = 0.0f;
+    f32 u = 0.0f;
+    f32 v = 0.0f;
+    f32 nx = 0.0f, ny = 0.0f, nz = 0.0f;
+    f32 wx = 0.0f, wy = 0.0f, wz = 0.0f;
+    f32 tx = 1.0f, ty = 0.0f, tz = 0.0f;
+};
+
+inline SpanInterp spanInterpStart(const Span &s) noexcept
+{
+    SpanInterp p;
+    p.iw = s.iw;
+    p.u = s.u;
+    p.v = s.v;
+    p.nx = s.nx;
+    p.ny = s.ny;
+    p.nz = s.nz;
+    p.wx = s.wx;
+    p.wy = s.wy;
+    p.wz = s.wz;
+    p.tx = s.tx;
+    p.ty = s.ty;
+    p.tz = s.tz;
+    return p;
+}
+
+inline void spanInterpSkip(SpanInterp &p, const Span &s, i64 skipCount) noexcept
+{
+    const f32 skip = static_cast<f32>(skipCount);
+    p.iw += s.diwX * skip;
+    p.u += s.duX * skip;
+    p.v += s.dvX * skip;
+    p.nx += s.dnxX * skip;
+    p.ny += s.dnyX * skip;
+    p.nz += s.dnzX * skip;
+    p.wx += s.dwxX * skip;
+    p.wy += s.dwyX * skip;
+    p.wz += s.dwzX * skip;
+    p.tx += s.dtxX * skip;
+    p.ty += s.dtyX * skip;
+    p.tz += s.dtzX * skip;
+}
+
+inline void spanInterpStepX(SpanInterp &p, const Span &s) noexcept
+{
+    p.iw += s.diwX;
+    p.u += s.duX;
+    p.v += s.dvX;
+    p.nx += s.dnxX;
+    p.ny += s.dnyX;
+    p.nz += s.dnzX;
+    p.wx += s.dwxX;
+    p.wy += s.dwyX;
+    p.wz += s.dwzX;
+    p.tx += s.dtxX;
+    p.ty += s.dtyX;
+    p.tz += s.dtzX;
+}
+
+inline void spanInterpStepY(SpanInterp &p, const Span &s) noexcept
+{
+    p.iw += s.diwY;
+    p.u += s.duY;
+    p.v += s.dvY;
+    p.nx += s.dnxY;
+    p.ny += s.dnyY;
+    p.nz += s.dnzY;
+    p.wx += s.dwxY;
+    p.wy += s.dwyY;
+    p.wz += s.dwzY;
+    p.tx += s.dtxY;
+    p.ty += s.dtyY;
+    p.tz += s.dtzY;
+}
+
+// Unaligned pixels, odd rows and partial quads use the exact scalar pixel
+// body: same depth test, coverage, texture filter, PBR shading and fog.
+inline void rasterizeSegmentScalar(const Span &s, i32 y, i32 x0, i32 x1,
+                                   SpanInterp &p) noexcept
+{
+    if (x0 > x1) {
+        return;
+    }
+    const usize rowBase = static_cast<usize>(y) * s.width;
+    f32 *rowR = s.colorR + rowBase;
+    f32 *rowG = s.colorG + rowBase;
+    f32 *rowB = s.colorB + rowBase;
+    f32 *depthRow = s.depthF32 + rowBase;
+    for (i32 x = x0; x <= x1; ++x) {
+        const f32 viewDepth = fastRecip(p.iw);
+        f32 biased = viewDepth;
+        if (s.polyActive) {
+            const f32 slope = s.diwAbsMax * viewDepth * viewDepth;
+            biased += s.polyFactor * slope + s.polyUnits * s.depthUnitMeters;
+        }
+        const f32 depth = biased <= 0.0f ? 0.0f : biased;
+        if (depth < depthRow[x]) {
+            f32 tr;
+            f32 tg;
+            f32 tb;
+            sampleFiltered(s, viewDepth, p.u, p.v, tr, tg, tb);
+            f32 rr;
+            f32 gg;
+            f32 bb;
+            shadePbr(s, viewDepth, p.u, p.v, p.nx * viewDepth, p.ny * viewDepth,
+                     p.nz * viewDepth, p.tx * viewDepth, p.ty * viewDepth,
+                     p.tz * viewDepth, p.wx * viewDepth, p.wy * viewDepth,
+                     p.wz * viewDepth, tr, tg, tb, rr, gg, bb);
+            if (s.debugView <= 2u) {
+                f32 fog = s.fogT;
+                if (s.fogVaries) {
+                    fog = clampf((viewDepth - 70.0f) * (1.0f / 130.0f), 0.0f, 0.85f);
+                }
+                if (fog > 0.0f) {
+                    rr = lerp(rr, s.skyLinear.x, fog);
+                    gg = lerp(gg, s.skyLinear.y, fog);
+                    bb = lerp(bb, s.skyLinear.z, fog);
+                }
+            }
+            rowR[x] = rr;
+            rowG[x] = gg;
+            rowB[x] = bb;
+            depthRow[x] = depth;
+        }
+        spanInterpStepX(p, s);
+    }
+}
+
+inline bool quadRowSpan(const Span &s, i64 ew0, i64 ew1, i64 ew2, i64 &lo,
+                        i64 &hi) noexcept
+{
+    lo = s.pxMin;
+    hi = s.pxMax;
+    if (!rowSpan(ew0, s.sx0, s.pxMin, lo, hi) ||
+        !rowSpan(ew1, s.sx1, s.pxMin, lo, hi) ||
+        !rowSpan(ew2, s.sx2, s.pxMin, lo, hi) || lo > hi) {
+        return false;
+    }
+    return true;
+}
+
+inline void rasterizeQuadPixels(const Span &s, i32 x, i32 y, const SpanInterp &p0,
+                                const SpanInterp &p1) noexcept
+{
+    const Vec4f iw4 = Vec4f::set(p0.iw, p0.iw + s.diwX, p1.iw, p1.iw + s.diwX);
+    const Vec4f u4 = Vec4f::set(p0.u, p0.u + s.duX, p1.u, p1.u + s.duX);
+    const Vec4f v4 = Vec4f::set(p0.v, p0.v + s.dvX, p1.v, p1.v + s.dvX);
+    const Vec4f nx4 = Vec4f::set(p0.nx, p0.nx + s.dnxX, p1.nx, p1.nx + s.dnxX);
+    const Vec4f ny4 = Vec4f::set(p0.ny, p0.ny + s.dnyX, p1.ny, p1.ny + s.dnyX);
+    const Vec4f nz4 = Vec4f::set(p0.nz, p0.nz + s.dnzX, p1.nz, p1.nz + s.dnzX);
+    const Vec4f wx4 = Vec4f::set(p0.wx, p0.wx + s.dwxX, p1.wx, p1.wx + s.dwxX);
+    const Vec4f wy4 = Vec4f::set(p0.wy, p0.wy + s.dwyX, p1.wy, p1.wy + s.dwyX);
+    const Vec4f wz4 = Vec4f::set(p0.wz, p0.wz + s.dwzX, p1.wz, p1.wz + s.dwzX);
+    const Vec4f tx4 = Vec4f::set(p0.tx, p0.tx + s.dtxX, p1.tx, p1.tx + s.dtxX);
+    const Vec4f ty4 = Vec4f::set(p0.ty, p0.ty + s.dtyX, p1.ty, p1.ty + s.dtyX);
+    const Vec4f tz4 = Vec4f::set(p0.tz, p0.tz + s.dtzX, p1.tz, p1.tz + s.dtzX);
+
+    const usize row0 = static_cast<usize>(y) * s.width;
+    const usize row1 = row0 + s.width;
+    const Vec4f viewDepth4 = iw4.rcpNewton();
+    Vec4f biased = viewDepth4;
+    if (s.polyActive) {
+        const Vec4f slope = Vec4f::set1(s.diwAbsMax) * viewDepth4 * viewDepth4;
+        biased = biased + (Vec4f::set1(s.polyFactor) * slope +
+                           Vec4f::set1(s.polyUnits * s.depthUnitMeters));
+    }
+    const Vec4f DepthVec = vecSelect(biased.cmpGt(Vec4f::zero()), biased, Vec4f::zero());
+    const Vec4f oldDepth =
+        Vec4f::loadPair(s.depthF32 + row0, s.depthF32 + row1, static_cast<u32>(x));
+    const Vec4Mask pass = DepthVec.cmpLt(oldDepth);
+    if (!pass.any()) {
+        return;
+    }
+
+    Vec4f tr;
+    Vec4f tg;
+    Vec4f tb;
+    sampleMipChainQuad(s, s.mips, viewDepth4, u4, v4, tr, tg, tb);
+    Vec4f rr;
+    Vec4f gg;
+    Vec4f bb;
+    shadePbrQuad(s, viewDepth4, u4, v4, nx4 * viewDepth4, ny4 * viewDepth4,
+                 nz4 * viewDepth4, tx4 * viewDepth4, ty4 * viewDepth4,
+                 tz4 * viewDepth4, wx4 * viewDepth4, wy4 * viewDepth4,
+                 wz4 * viewDepth4, tr, tg, tb, rr, gg, bb);
+    if (s.debugView <= 2u) {
+        if (s.fogVaries) {
+            const Vec4f fog =
+                ((viewDepth4 - 70.0f) * (1.0f / 130.0f)).clamped(0.0f, 0.85f);
+            rr = rr + (Vec4f::set1(s.skyLinear.x) - rr) * fog;
+            gg = gg + (Vec4f::set1(s.skyLinear.y) - gg) * fog;
+            bb = bb + (Vec4f::set1(s.skyLinear.z) - bb) * fog;
+        } else if (s.fogT > 0.0f) {
+            const Vec4f fog = Vec4f::set1(s.fogT);
+            rr = rr + (Vec4f::set1(s.skyLinear.x) - rr) * fog;
+            gg = gg + (Vec4f::set1(s.skyLinear.y) - gg) * fog;
+            bb = bb + (Vec4f::set1(s.skyLinear.z) - bb) * fog;
+        }
+    }
+
+    alignas(16) f32 rA[4];
+    alignas(16) f32 gA[4];
+    alignas(16) f32 bA[4];
+    alignas(16) f32 dA[4];
+    const u32 bits = pass.bits();
+    f32 *rRows[2] = {s.colorR + row0, s.colorR + row1};
+    f32 *gRows[2] = {s.colorG + row0, s.colorG + row1};
+    f32 *bRows[2] = {s.colorB + row0, s.colorB + row1};
+    f32 *dRows[2] = {s.depthF32 + row0, s.depthF32 + row1};
+#if defined(__SSE2__)
+    if (bits == 0xFu) {
+        // All four lanes pass: write each row's pair with an 8-byte store.
+        const u32 cx = static_cast<u32>(x);
+        _mm_storel_pi(reinterpret_cast<__m64 *>(rRows[0] + cx), rr.m);
+        _mm_storel_pi(reinterpret_cast<__m64 *>(rRows[1] + cx),
+                      _mm_movehl_ps(rr.m, rr.m));
+        _mm_storel_pi(reinterpret_cast<__m64 *>(gRows[0] + cx), gg.m);
+        _mm_storel_pi(reinterpret_cast<__m64 *>(gRows[1] + cx),
+                      _mm_movehl_ps(gg.m, gg.m));
+        _mm_storel_pi(reinterpret_cast<__m64 *>(bRows[0] + cx), bb.m);
+        _mm_storel_pi(reinterpret_cast<__m64 *>(bRows[1] + cx),
+                      _mm_movehl_ps(bb.m, bb.m));
+        _mm_storel_pi(reinterpret_cast<__m64 *>(dRows[0] + cx), DepthVec.m);
+        _mm_storel_pi(reinterpret_cast<__m64 *>(dRows[1] + cx),
+                      _mm_movehl_ps(DepthVec.m, DepthVec.m));
+        return;
+    }
+#endif
+    rr.store(rA);
+    gg.store(gA);
+    bb.store(bA);
+    DepthVec.store(dA);
+    for (u32 k = 0; k < 4u; ++k) {
+        if ((bits & (1u << k)) == 0u) {
+            continue;
+        }
+        const u32 ri = k >> 1;
+        const u32 ci = static_cast<u32>(x) + (k & 1u);
+        rRows[ri][ci] = rA[k];
+        gRows[ri][ci] = gA[k];
+        bRows[ri][ci] = bA[k];
+        dRows[ri][ci] = dA[k];
+    }
+}
+
+// 2x2 quad driver. Rows are walked two at a time; the intersection of their
+// spans that lands on an even column runs in quads, everything else (left and
+// right remainders, a row with no partner, an empty shared span) runs in the
+// scalar segment helper. Interpolants advance by the same adds as the scalar
+// loop (two dx steps per quad, two dy steps per row pair), so the lanes stay
+// within 1 ULP of the scalar result.
+inline u32 rasterizeSpanQuads(const Span &s) noexcept
+{
+    u64 pixels = 0;
+    SpanInterp rowStart = spanInterpStart(s);
+    i64 w0 = s.w0;
+    i64 w1 = s.w1;
+    i64 w2 = s.w2;
+    for (i32 y = s.pyMin; y <= s.pyMax;) {
+        i64 lo0 = 0;
+        i64 hi0 = 0;
+        const bool ok0 = quadRowSpan(s, w0, w1, w2, lo0, hi0);
+        if (ok0) {
+            pixels += static_cast<u64>(hi0 - lo0 + 1);
+        }
+        if (y + 1 > s.pyMax) {
+            if (ok0) {
+                SpanInterp p0 = rowStart;
+                if (lo0 > s.pxMin) {
+                    spanInterpSkip(p0, s, lo0 - s.pxMin);
+                }
+                rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0),
+                                       p0);
+            }
+            break;
+        }
+        const i64 e10 = w0 + s.sy0;
+        const i64 e11 = w1 + s.sy1;
+        const i64 e12 = w2 + s.sy2;
+        i64 lo1 = 0;
+        i64 hi1 = 0;
+        const bool ok1 = quadRowSpan(s, e10, e11, e12, lo1, hi1);
+        if (ok1) {
+            pixels += static_cast<u64>(hi1 - lo1 + 1);
+        }
+        SpanInterp nextStart = rowStart;
+        spanInterpStepY(nextStart, s);
+        if (ok0 || ok1) {
+            SpanInterp p0 = rowStart;
+            SpanInterp p1 = nextStart;
+            if (ok0 && lo0 > s.pxMin) {
+                spanInterpSkip(p0, s, lo0 - s.pxMin);
+            }
+            if (ok1 && lo1 > s.pxMin) {
+                spanInterpSkip(p1, s, lo1 - s.pxMin);
+            }
+            if (ok0 && ok1) {
+                const i64 maxLo = lo0 > lo1 ? lo0 : lo1;
+                const i64 minHi = hi0 < hi1 ? hi0 : hi1;
+                // Any aligned x works for a 2x2 quad: start at the first column
+                // shared by both rows so odd-width triangles keep their pixels in
+                // quads instead of falling to the scalar remainder path.
+                const i64 qLo = maxLo;
+                if (qLo + 1 <= minHi) {
+                    const i64 lastQuad = qLo + ((minHi - qLo + 1) / 2) * 2 - 2;
+                    if (lo0 < qLo) {
+                        rasterizeSegmentScalar(s, y, static_cast<i32>(lo0),
+                                               static_cast<i32>(qLo - 1), p0);
+                    }
+                    if (lo1 < qLo) {
+                        rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1),
+                                               static_cast<i32>(qLo - 1), p1);
+                    }
+                    for (i64 x = qLo; x <= lastQuad; x += 2) {
+                        rasterizeQuadPixels(s, static_cast<i32>(x), y, p0, p1);
+                        spanInterpStepX(p0, s);
+                        spanInterpStepX(p0, s);
+                        spanInterpStepX(p1, s);
+                        spanInterpStepX(p1, s);
+                    }
+                    const i64 qEnd = lastQuad + 2;
+                    if (qEnd <= hi0) {
+                        rasterizeSegmentScalar(s, y, static_cast<i32>(qEnd),
+                                               static_cast<i32>(hi0), p0);
+                    }
+                    if (qEnd <= hi1) {
+                        rasterizeSegmentScalar(s, y + 1, static_cast<i32>(qEnd),
+                                               static_cast<i32>(hi1), p1);
+                    }
+                } else {
+                    rasterizeSegmentScalar(s, y, static_cast<i32>(lo0),
+                                           static_cast<i32>(hi0), p0);
+                    rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1),
+                                           static_cast<i32>(hi1), p1);
+                }
+            } else if (ok0) {
+                rasterizeSegmentScalar(s, y, static_cast<i32>(lo0), static_cast<i32>(hi0),
+                                       p0);
+            } else {
+                rasterizeSegmentScalar(s, y + 1, static_cast<i32>(lo1),
+                                       static_cast<i32>(hi1), p1);
+            }
+        }
+        rowStart = nextStart;
+        spanInterpStepY(rowStart, s);
+        w0 = e10 + s.sy0;
+        w1 = e11 + s.sy1;
+        w2 = e12 + s.sy2;
+        y += 2;
+    }
+    return static_cast<u32>(pixels);
+}
+
 template <bool kDepth16, bool kMsaa>
 inline u32 rasterizeSpan(const Span &s) noexcept
 {
+    if constexpr (!kDepth16 && !kMsaa) {
+        if (s.simd && s.debugView == 0u && s.depthF32 != nullptr && s.colorR != nullptr) {
+            return rasterizeSpanQuads(s);
+        }
+    }
     u64 pixels = 0;
 
     f32 iw = s.iw;
@@ -1466,7 +2727,10 @@ inline void shadowRasterTriangle(const ShadowVert &a, const ShadowVert &b,
                                  const ShadowVert &c, f32 *depth, i32 res) noexcept
 {
     auto toFixed = [](f32 v) noexcept -> i32 {
-        return static_cast<i32>(std::floor(v * static_cast<f32>(kSubPixelScale)));
+        // Exact floor for the small fixed-point range, without a libm call.
+        const f32 s = v * static_cast<f32>(kSubPixelScale);
+        const i32 i = static_cast<i32>(s);
+        return i - (static_cast<f32>(i) > s ? 1 : 0);
     };
     i32 x0 = toFixed((a.x * 0.5f + 0.5f) * static_cast<f32>(res));
     i32 y0 = toFixed((0.5f - a.y * 0.5f) * static_cast<f32>(res));
@@ -1522,7 +2786,6 @@ inline void shadowRasterTriangle(const ShadowVert &a, const ShadowVert &b,
     const f32 dzdx = (static_cast<f32>(sx0) * d0 + static_cast<f32>(sx1) * d1 +
                       static_cast<f32>(sx2) * d2) *
                      invArea;
-
     for (i32 y = pyMin; y <= pyMax; ++y) {
         i64 lo = pxMin;
         i64 hi = pxMax;
@@ -1538,7 +2801,24 @@ inline void shadowRasterTriangle(const ShadowVert &a, const ShadowVert &b,
                      static_cast<f32>(w2) * d2) *
                     invArea;
             f32 *row = depth + static_cast<usize>(y) * static_cast<usize>(res);
-            for (i64 x = lo; x <= hi; ++x) {
+            i64 x = lo;
+#if defined(__SSE2__)
+            // Four depth samples per step. Interpolating z one add at a time
+            // keeps the exact scalar bit pattern; only the load, compare and
+            // store run four wide (minps keeps the old value on NaN, like the
+            // scalar `if (z < row[x])`).
+            for (; x + 3 <= hi; x += 4) {
+                const f32 z0 = z;
+                const f32 z1 = z0 + dzdx;
+                const f32 z2 = z1 + dzdx;
+                const f32 z3 = z2 + dzdx;
+                z = z3 + dzdx;
+                const __m128 zv = _mm_set_ps(z3, z2, z1, z0);
+                const __m128 old = _mm_loadu_ps(row + x);
+                _mm_storeu_ps(row + x, _mm_min_ps(zv, old));
+            }
+#endif
+            for (; x <= hi; ++x) {
                 if (z < row[x]) {
                     row[x] = z;
                 }
@@ -1562,6 +2842,15 @@ inline void shadowRasterTriangle(const ShadowVert &a, const ShadowVert &b,
 // rasterizer. Orthographic light projection keeps w = 1, so only z is clipped.
 inline void shadowClipAndRaster(const Vec4 in[3], f32 *depth, i32 res) noexcept
 {
+    // Fully inside the light depth range (common case): rasterise the original
+    // triangle directly, skipping both clipping passes.
+    if (in[0].z >= -1.0f && in[0].z <= 1.0f && in[1].z >= -1.0f &&
+        in[1].z <= 1.0f && in[2].z >= -1.0f && in[2].z <= 1.0f) {
+        shadowRasterTriangle(ShadowVert{in[0].x, in[0].y, in[0].z},
+                             ShadowVert{in[1].x, in[1].y, in[1].z},
+                             ShadowVert{in[2].x, in[2].y, in[2].z}, depth, res);
+        return;
+    }
     ShadowVert poly[16];
     ShadowVert tmp[16];
     for (u32 i = 0; i < 3u; ++i) {
@@ -1574,7 +2863,7 @@ inline void shadowClipAndRaster(const Vec4 in[3], f32 *depth, i32 res) noexcept
         u32 out = 0u;
         for (u32 i = 0; i < count; ++i) {
             const ShadowVert &a = poly[i];
-            const ShadowVert &b = poly[(i + 1u) % count];
+            const ShadowVert &b = poly[i + 1u == count ? 0u : i + 1u];
             const f32 da = keepGreater ? a.z - limit : limit - a.z;
             const f32 db = keepGreater ? b.z - limit : limit - b.z;
             if (da >= 0.0f) {
@@ -1740,6 +3029,10 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height,
             taps <<= 1;
         }
         maxAniso_ = taps;
+    }
+    // 2x2 quad path (Vec4f). APEX_SIMD=0 forces the scalar pixel loop.
+    if (const char *setting = std::getenv("APEX_SIMD")) {
+        simdQuads_ = std::atoi(setting) != 0;
     }
 
     if (aa_ == AntiAliasing::Fxaa) {
@@ -2047,11 +3340,16 @@ void CpuRaster::renderShadowMap(const Job &job, u32 cascade) noexcept
             const renderer::Vertex *v0 = &geometry.vertices[i0];
             const renderer::Vertex *v1 = &geometry.vertices[i1];
             const renderer::Vertex *v2 = &geometry.vertices[i2];
-            const Vec4 in[3] = {
-                transform(mvp, Vec4(v0->position.x, v0->position.y, v0->position.z, 1.0f)),
-                transform(mvp, Vec4(v1->position.x, v1->position.y, v1->position.z, 1.0f)),
-                transform(mvp, Vec4(v2->position.x, v2->position.y, v2->position.z, 1.0f)),
+            auto lightTransform = [&](const renderer::Vertex *v) noexcept -> Vec4 {
+                const f32 x = v->position.x;
+                const f32 y = v->position.y;
+                const f32 z = v->position.z;
+                return Vec4(mvp.m[0] * x + mvp.m[4] * y + mvp.m[8] * z + mvp.m[12],
+                            mvp.m[1] * x + mvp.m[5] * y + mvp.m[9] * z + mvp.m[13],
+                            mvp.m[2] * x + mvp.m[6] * y + mvp.m[10] * z + mvp.m[14],
+                            mvp.m[3] * x + mvp.m[7] * y + mvp.m[11] * z + mvp.m[15]);
             };
+            const Vec4 in[3] = {lightTransform(v0), lightTransform(v1), lightTransform(v2)};
             // Whole triangle outside one clipping plane: skip without clipping.
             if ((in[0].x < -1.0f && in[1].x < -1.0f && in[2].x < -1.0f) ||
                 (in[0].x > 1.0f && in[1].x > 1.0f && in[2].x > 1.0f) ||
@@ -4065,6 +5363,7 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.debugWire = debugView == static_cast<u32>(DebugView::Wireframe);
     span.debugOverdraw = debugView == static_cast<u32>(DebugView::Overdraw);
     span.overdraw = job.overdraw;
+    span.simd = simdQuads_;
     const usize plane = static_cast<usize>(job.width) * job.height;
     span.colorR = job.color;
     span.colorG = job.color + plane;
