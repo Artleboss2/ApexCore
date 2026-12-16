@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 #include "games/game_logic.h"
 
 namespace {
@@ -412,7 +412,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 int main()
 {
     apex::Config config;
-    config.title = "ApexCore | Aim Trainer";
+    config.title = "Renderbud | Aim Trainer";
     config.width = 960;
     config.height = 540;
     config.renderWidth = 640;
