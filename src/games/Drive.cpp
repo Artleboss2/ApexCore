@@ -26,6 +26,9 @@ constexpr apex::f32 kRoadWidth = 8.0f;
 constexpr apex::f32 kMaxSpeed = 55.0f;
 constexpr apex::f32 kMaxReverse = 8.0f;
 constexpr apex::f32 kWheelbase = 2.7f;
+// The asphalt sits 6 cm above the grass: the car rides on the road, not on the
+// ground, so every part is lifted by this height.
+constexpr apex::f32 kTrackHeight = 0.06f;
 
 // One bicubic Bezier patch shaped as a smooth mound: sixteen control points on
 // a 4x4 grid, the middle ones raised, and the normals come from the analytic
@@ -184,20 +187,22 @@ void Drive::onStart(apex::Engine &engine) noexcept
     // are curved surfaces with smooth normals, so the highlight runs along the
     // flank the way it does on a real car.
     // 4.2 m long, 1.9 m wide, 1.3 m high, wheels at the four corners.
-    body_ = part(apex::Mesh::CarBody, apex::Vec3(x_, 0.0f, z_), apex::Vec3(1.0f),
+    body_ = part(apex::Mesh::CarBody, apex::Vec3(x_, kTrackHeight, z_), apex::Vec3(1.0f),
                  apex::Vec3(0.82f, 0.10f, 0.07f), apex::Texture::Metal);
-    canopy_ = part(apex::Mesh::CarCanopy, apex::Vec3(x_, 0.0f, z_), apex::Vec3(1.0f),
+    canopy_ = part(apex::Mesh::CarCanopy, apex::Vec3(x_, kTrackHeight, z_), apex::Vec3(1.0f),
                    apex::Vec3(0.20f, 0.24f, 0.30f), apex::Texture::White);
-    spoiler_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.86f, z_ - 1.98f),
+    spoiler_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.86f + kTrackHeight, z_ - 1.98f),
                     apex::Vec3(1.44f, 0.05f, 0.26f), apex::Vec3(0.14f, 0.14f, 0.16f),
                     apex::Texture::Metal);
 
     for (int i = 0; i < 2; ++i) {
         const apex::f32 side = i == 0 ? -0.42f : 0.42f;
-        headlight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.58f, z_ + 2.04f),
+        headlight_[i] = part(apex::Mesh::Box,
+                             apex::Vec3(x_ + side, 0.58f + kTrackHeight, z_ + 2.04f),
                              apex::Vec3(0.30f, 0.09f, 0.05f), apex::Vec3(1.0f, 0.97f, 0.82f),
                              apex::Texture::White);
-        taillight_[i] = part(apex::Mesh::Box, apex::Vec3(x_ + side, 0.62f, z_ - 2.07f),
+        taillight_[i] = part(apex::Mesh::Box,
+                             apex::Vec3(x_ + side, 0.62f + kTrackHeight, z_ - 2.07f),
                              apex::Vec3(0.28f, 0.08f, 0.04f), apex::Vec3(0.85f, 0.12f, 0.10f),
                              apex::Texture::White);
     }
@@ -205,10 +210,10 @@ void Drive::onStart(apex::Engine &engine) noexcept
     // Wheels: a black tyre plus a smaller metal hub, both cylinders turned so
     // their axis becomes the axle (rotationZ = 90 degrees, set every frame).
     for (apex::u32 i = 0; i < 4; ++i) {
-        wheel_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f, z_),
+        wheel_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f + kTrackHeight, z_),
                          apex::Vec3(0.72f, 0.26f, 0.72f), apex::Vec3(0.11f, 0.11f, 0.12f),
                          apex::Texture::White);
-        rim_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f, z_),
+        rim_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f + kTrackHeight, z_),
                        apex::Vec3(0.44f, 0.28f, 0.44f), apex::Vec3(0.80f, 0.82f, 0.85f),
                        apex::Texture::Metal);
     }
@@ -238,13 +243,13 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
         world.setRotationY(entity, heading_);
     };
 
-    place(body_, 0.0f, 0.0f, 0.0f);
-    place(canopy_, 0.0f, 0.0f, 0.0f);
-    place(spoiler_, 0.0f, -1.98f, 0.86f);
-    place(headlight_[0], -0.42f, 2.04f, 0.58f);
-    place(headlight_[1], 0.42f, 2.04f, 0.58f);
-    place(taillight_[0], -0.42f, -2.07f, 0.62f);
-    place(taillight_[1], 0.42f, -2.07f, 0.62f);
+    place(body_, 0.0f, 0.0f, kTrackHeight);
+    place(canopy_, 0.0f, 0.0f, kTrackHeight);
+    place(spoiler_, 0.0f, -1.98f, 0.86f + kTrackHeight);
+    place(headlight_[0], -0.42f, 2.04f, 0.58f + kTrackHeight);
+    place(headlight_[1], 0.42f, 2.04f, 0.58f + kTrackHeight);
+    place(taillight_[0], -0.42f, -2.07f, 0.62f + kTrackHeight);
+    place(taillight_[1], 0.42f, -2.07f, 0.62f + kTrackHeight);
 
     // Just outside the shell: a wheel flush with the flank disappears into it.
     const apex::f32 wheelSide[4] = {-0.94f, 0.94f, -0.94f, 0.94f};
@@ -255,7 +260,7 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
         const apex::f32 wheelYaw = heading_ + (i < 2 ? steerAngle : 0.0f);
         const apex::u32 parts[2] = {wheel_[i], rim_[i]};
         for (int p = 0; p < 2; ++p) {
-            world.setPosition(parts[p], apex::Vec3(px, 0.36f, pz));
+            world.setPosition(parts[p], apex::Vec3(px, 0.36f + kTrackHeight, pz));
             world.setRotationY(parts[p], wheelYaw);
             world.setRotationX(parts[p], wheelSpin_);
             // Cylinder axis Y becomes the axle along X.
