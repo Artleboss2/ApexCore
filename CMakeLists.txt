@@ -38,6 +38,9 @@ endif()
 # engine above it is the same code on every platform.
 if(WIN32)
   set(APEX_PLATFORM_SOURCES src/platform/window_win32.cpp)
+elseif(UNIX AND NOT APPLE)
+  # Offscreen window plus the minimal X11 helper used by the Vulkan swap chain.
+  set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp src/platform/window_x11.cpp)
 else()
   set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp)
 endif()
