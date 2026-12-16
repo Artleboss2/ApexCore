@@ -3,10 +3,12 @@
 // CPU rasterizer: the mode that runs on every machine, with no GPU driver and
 // no graphics API. It consumes the same command buffer as a GPU backend.
 //
-// The screen is cut into horizontal strips, one per thread. Strips own their
-// rows of the colour and depth buffers, so no lock is needed in the pixel loop
-// and the drawing scales with the number of cores.
+// The geometry pass cuts the screen into 64x64 tiles. Each triangle is
+// clipped and projected once, then binned into every tile its bounding box
+// covers, in submission order. Tiles own disjoint pixels, so no lock is needed
+// in the pixel loop and the result is identical whatever the thread count.
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -442,13 +444,21 @@ struct Vec4f {
 #endif
 }
 
-// 32x32 pixels per tile: 4 KiB of colour plus 2 KiB of depth, so a tile stays
-// inside L1 and the depth test never leaves the cache.
-inline constexpr u32 kTileSize = 32;
+// 64x64 pixels per tile: the colour and depth of a tile stay in cache while
+// its triangle list is drawn, and tiles are the unit of work for the workers.
+inline constexpr u32 kTileSize = 64;
 
 // Worker threads beside the main one. Each thread owns a horizontal strip, so
 // the drawing scales with the cores; the cap only bounds the thread array.
 inline constexpr u32 kMaxWorkers = 15;
+
+// One mip level of a texture tile inside the shared linear atlas.
+struct MipLevel {
+    const f32 *base = nullptr;  // tile texel (0, 0) in this level
+    u32 rowStride = 0;          // floats between two atlas rows
+    u32 mask = 0;               // tileSize - 1, wraps inside the tile
+    f32 ts = 0.0f;              // tileSize as float for coordinate scaling
+};
 
 // A vertex after projection, ready for the scan loop. Normal, tangent frame and
 // world position travel to the pixel: PBR shading and normal mapping are
@@ -489,6 +499,32 @@ struct Surface {
     // units * depth step, in metres. Negative pulls toward the eye.
     f32 polygonOffsetFactor = 0.0f;
     f32 polygonOffsetUnits = 0.0f;
+};
+
+// Per-command material state prepared once per frame by the binning pass: the
+// pixel loop no longer rebuilds textures or decodes material colours per tile.
+struct PreparedDraw {
+    Surface surface;
+    u32 texture = 0;
+    u32 triStart = 0;
+    u32 triEnd = 0;
+    bool normalMap = false;
+    bool cull = false;
+    bool affine = false;
+    MipLevel mips[renderer::kAtlasMipCount]{};
+    MipLevel normalMips[renderer::kAtlasMipCount]{};
+};
+
+// One clipped, projected triangle stored once for the whole frame. Tile bins
+// hold indices into this array, so the triangle data stays shared and read-only
+// while every worker draws its tiles.
+struct PreparedTriangle {
+    ScreenVertex v[3];
+    u32 draw = 0;
+    u16 tileX0 = 0;
+    u16 tileX1 = 0;
+    u16 tileY0 = 0;
+    u16 tileY1 = 0;
 };
 
 // One cascade of the directional shadow map: world -> light clip (orthographic,
@@ -693,9 +729,35 @@ private:
         f32 ssaoStrength = 0.7f;
         bool bloomActive = false;
         bool ssaoActive = false;
+        // Tile binning of the geometry pass: prepared draws/triangles and the
+        // per-tile index lists, all built once before the workers start.
+        bool tileMode = false;
+        bool tileClear = false;
+        const PreparedDraw *draws = nullptr;
+        const PreparedTriangle *slotTris[kMaxWorkers + 1]{};
+        u32 binTotalTris = 0;
+        const u32 *binEntries = nullptr;
+        const u32 *binOffsets = nullptr;
+        const u32 *tileOrder = nullptr;
+        u32 tileCols = 0;
+        u32 tileRows = 0;
+        u32 tileCount = 0;
     };
 
+    void runPass(const Job &job, u32 band, u32 bands) noexcept;
     void renderBand(const Job &job, u32 band, u32 bands) noexcept;
+    void renderTiles(const Job &job, u32 slot) noexcept;
+    void renderTile(const Job &job, u32 tile, u32 slot) noexcept;
+    void renderBinChunk(const Job &job, u32 slot, u32 bands) noexcept;
+    [[nodiscard]] bool finalizeTileBins(Job &job) noexcept;
+    void clearRect(const Job &job, i32 x0, i32 x1, i32 y0, i32 y1) noexcept;
+    [[nodiscard]] bool buildTileBins(Job &job) noexcept;
+    void prepareDraw(const Job &job, const renderer::RenderCommand &command,
+                     PreparedDraw &draw) noexcept;
+    template <typename EmitFn>
+    void emitCommandTriangles(const Job &job, const renderer::RenderCommand &command,
+                              const PreparedDraw &draw, u32 triBegin, u32 triEnd,
+                              EmitFn &&emit) noexcept;
     void ssaoComputeBand(const Job &job, u32 top, u32 bottom) noexcept;
     void ssaoBlurBand(const Job &job, u32 top, u32 bottom) noexcept;
     void bloomDownQuarterBand(const Job &job, u32 top, u32 bottom) noexcept;
@@ -714,9 +776,10 @@ private:
     void buildToneLut() noexcept;
     void drawIndexed(const Job &job, const renderer::RenderCommand &command, u32 bandTop,
                      u32 bandBottom, u32 band) noexcept;
-    void rasterizeTriangle(ScreenVertex *vertices, u32 texture, const Job &job,
-                           const Surface &surface, u32 bandTop, u32 bandBottom,
-                           u32 band) noexcept;
+    [[nodiscard]] u64 rasterizeTriangle(const ScreenVertex in[3], const PreparedDraw &draw,
+                                        const Job &job, i32 clipPxMin, i32 clipPxMax,
+                                        i32 clipPyMin, i32 clipPyMax, i32 *rowMinBase,
+                                        i32 *rowMaxBase, i32 rowYBase) noexcept;
     void worker(u32 index) noexcept;
 
     // Depth buffer: f32 linear metres (default) or u16 low-memory option. Only
@@ -798,7 +861,35 @@ private:
     i32 scissorWidth_ = 0;
     i32 scissorHeight_ = 0;
 
-    // One counter slot per band: no atomic and no lock in the draw path.
+    // Tile geometry: 64x64 grid and per-tile triangle lists. The grid and its
+    // small metadata come from the arena once; the growable triangle and bin
+    // arrays live on the heap and only grow when a frame needs more room.
+    u32 tileCols_ = 0;
+    u32 tileRows_ = 0;
+    u32 tileCount_ = 0;
+    u32 *binOffsets_ = nullptr;
+    u32 *binCursor_ = nullptr;
+    i32 *tileRowMinX_ = nullptr;
+    i32 *tileRowMaxX_ = nullptr;
+    u32 *tileOrder_ = nullptr;
+    PreparedDraw *preparedDraws_ = nullptr;
+    u32 preparedDrawCap_ = 0;
+    // Per-thread partial results of the parallel binning pass. Slot i owns a
+    // contiguous range of input triangles; merging slots in order restores the
+    // submission order in every tile whatever the thread count.
+    PreparedTriangle *slotTris_[kMaxWorkers + 1]{};
+    u32 slotTriCap_[kMaxWorkers + 1]{};
+    u32 *slotBinEntries_[kMaxWorkers + 1]{};
+    u32 slotBinEntryCap_[kMaxWorkers + 1]{};
+    u32 *slotBinOffsets_[kMaxWorkers + 1]{};
+    u32 *slotBinCursor_[kMaxWorkers + 1]{};
+    u32 *binEntries_ = nullptr;
+    u32 binEntryCap_ = 0;
+    std::atomic<u32> tileCursor_{0};
+    std::atomic<bool> binOk_{true};
+
+    // One counter slot per band or thread: no atomic and no lock in the draw
+    // path. Tile workers use their thread slot for the pixel counter.
     u64 bandTriangles_[kMaxWorkers + 1]{};
     u64 bandPixels_[kMaxWorkers + 1]{};
     u32 bandCount_ = 0;
