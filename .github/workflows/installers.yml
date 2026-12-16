@@ -5,9 +5,9 @@ name: Installers
 #   * Linux: DEB and TGZ, plus the headless scene check as a build test.
 #   * macOS: ZIP from cpack and a DMG made with hdiutil.
 #
-# The window layer is Win32 only for now: these two builds run offscreen
-# (src/platform/window_offscreen.cpp), so the programs decode and render but
-# open no window. APEX_SHOT still writes a frame, which the job uses as a test.
+# Linux uses the X11 window and the Vulkan backend, macOS uses the Cocoa window
+# and the Metal backend; both fall back to the CPU rasterizer. The jobs run
+# offscreen (APEX_SHOT writes a frame) so they need no display on the runner.
 #
 # The Windows installer is not built here: packaging/installer/build_installer.sh
 # makes it locally with the MSYS2 UCRT64 toolchain.
