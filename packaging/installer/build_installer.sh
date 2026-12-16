@@ -5,7 +5,7 @@
 #
 # Steps: pack the built programs into a compressed payload (packer.cpp + lz.h),
 # embed that payload as a resource (windres), then compile the installer itself
-# (Installer.cpp) into build/ApexCore-Setup.exe. Needs the MSYS2 UCRT64 toolchain
+# (Installer.cpp) into build/Renderbud-Setup.exe. Needs the MSYS2 UCRT64 toolchain
 # on PATH and a finished `cmake --build build`.
 set -euo pipefail
 
@@ -15,7 +15,7 @@ BUILD="$ROOT/build"
 CXX="${CXX:-g++}"
 WINDRES="${WINDRES:-windres}"
 
-APPS=(ApexCore ApexEditor ApexDrive ApexPlatformer ApexAimTrainer ApexSceneCheck)
+APPS=(Renderbud ApexEditor ApexDrive ApexPlatformer ApexAimTrainer ApexSceneCheck)
 
 for app in "${APPS[@]}"; do
   if [ ! -f "$BUILD/$app.exe" ]; then
@@ -39,9 +39,9 @@ echo "3/3 installer"
 "$WINDRES" -I "$BUILD" -I "$ROOT/src/platform" -O coff -o "$BUILD/installer_res.o" \
   "$HERE/installer.rc"
 # -mwindows: the setup opens its own window, never a console.
-"$CXX" -std=c++20 -O2 -municode -mwindows -static -o "$BUILD/ApexCore-Setup.exe" \
+"$CXX" -std=c++20 -O2 -municode -mwindows -static -o "$BUILD/Renderbud-Setup.exe" \
   "$HERE/Installer.cpp" "$BUILD/installer_res.o" \
   -lgdi32 -luser32 -ladvapi32 -lshell32 -lshlwapi -lole32 -luuid
 
 rm -f "$BUILD/packer.exe" "$BUILD/installer_res.o"
-echo "installer: $BUILD/ApexCore-Setup.exe ($(du -h "$BUILD/ApexCore-Setup.exe" | cut -f1))"
+echo "installer: $BUILD/Renderbud-Setup.exe ($(du -h "$BUILD/Renderbud-Setup.exe" | cut -f1))"
