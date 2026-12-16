@@ -91,16 +91,16 @@ public:
 
 private:
     void *handle_ = nullptr;      // HWND
-    void *deviceContext_ = nullptr; // HDC
-    void *bitmap_ = nullptr;      // HBITMAP
-    void *memoryDc_ = nullptr;    // HDC holding the DIB, for overlay drawing
+    [[maybe_unused]] void *deviceContext_ = nullptr; // HDC
+    [[maybe_unused]] void *bitmap_ = nullptr;      // HBITMAP
+    [[maybe_unused]] void *memoryDc_ = nullptr;    // HDC holding the DIB, for overlay drawing
     u32 *bits_ = nullptr;         // DIB pixels
 
     // Overlay state: the GDI objects stay selected between calls, because
     // selecting a font for every string costs more than the string itself.
-    void *font_ = nullptr;
-    u32 textColor_ = 0xFFFFFFFFu;
-    bool textState_ = false;
+    [[maybe_unused]] void *font_ = nullptr;
+    [[maybe_unused]] u32 textColor_ = 0xFFFFFFFFu;
+    [[maybe_unused]] bool textState_ = false;
 
     char charQueue_[256]{};
     u32 charHead_ = 0;
@@ -117,8 +117,8 @@ private:
     bool captured_ = false;
     f32 mouseDeltaX_ = 0.0f;
     f32 mouseDeltaY_ = 0.0f;
-    i32 lastCursorX_ = 0;
-    i32 lastCursorY_ = 0;
+    [[maybe_unused]] i32 lastCursorX_ = 0;
+    [[maybe_unused]] i32 lastCursorY_ = 0;
     i32 mouseX_ = 0;
     i32 mouseY_ = 0;
     i32 clickX_ = 0;
