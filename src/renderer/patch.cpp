@@ -141,9 +141,15 @@ u32 tessellate(const BezierPatch &patch, u32 uSegments, u32 vSegments, Vertex *o
 
             const f32 u = static_cast<f32>(i) / static_cast<f32>(uSegments);
             const f32 v = static_cast<f32>(j) / static_cast<f32>(vSegments);
+            Vec3 tangent = tangentU;
+            const f32 tangentLen = length(tangent);
+            tangent = tangentLen > 1e-8f ? tangent / tangentLen : Vec3(1.0f, 0.0f, 0.0f);
+            tangent = normalize(tangent - normal * dot(normal, tangent));
+            const f32 tangentSign = dot(cross(normal, tangent), tangentV) < 0.0f ? -1.0f : 1.0f;
             out[at++] = Vertex{position, normal,
                                Vec2(patch.uvOffset.x + u * patch.uvScale.x,
-                                    patch.uvOffset.y + v * patch.uvScale.y)};
+                                    patch.uvOffset.y + v * patch.uvScale.y),
+                               tangent, tangentSign};
         }
     }
     return at;
