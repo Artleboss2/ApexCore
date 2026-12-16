@@ -1,0 +1,75 @@
+name: One-off source fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Patch files
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def patch(path, fn):
+              p = Path(path)
+              s = p.read_text()
+              s2 = fn(s)
+              if s2 == s:
+                  raise SystemExit(f"no change for {path}")
+              p.write_text(s2)
+              print(f"patched {path}")
+
+          def gpu(s):
+              s = s.replace("id<MTLVertexDescriptor>", "MTLVertexDescriptor *")
+              s = s.replace(".minLod", ".lodMinClamp")
+              s = s.replace(".maxLod", ".lodMaxClamp")
+              return s
+
+          def cpu(s):
+              s = s.replace("inline bool debugResolveOnlyView(u32 view) noexcept",
+                            "[[maybe_unused]] inline bool debugResolveOnlyView(u32 view) noexcept")
+              s = s.replace("inline i32 lumaInt(u32 pixel) noexcept",
+                            "[[maybe_unused]] inline i32 lumaInt(u32 pixel) noexcept")
+              return s
+
+          def cocoa(s):
+              return re.sub(r"^[ \\t]*layer\\.autoResizeDrawable = YES;[ \\t]*\\n", "", s, flags=re.M)
+
+          def winh(s):
+              for name in ("deviceContext_", "bitmap_", "memoryDc_", "font_", "textColor_", "textState_", "lastCursorX_", "lastCursorY_"):
+                  s = re.sub(r"(?m)^([ \\t]*)((?:void \\*|u32 |bool |i32 )" + re.escape(name) + r" = )",
+                             r"\\1[[maybe_unused]] \\2", s, count=1)
+              return s
+
+          patch("src/backend_gpu/gpu_backend.cpp", gpu)
+          patch("src/backend_cpu/cpu_raster.cpp", cpu)
+          patch("src/platform/window_cocoa.mm", cocoa)
+          patch("src/platform/window.h", winh)
+          PY
+
+      - name: Commit each file
+        run: |
+          git config user.name "Arthur Godart"
+          git config user.email "133886488+Artleboss2@users.noreply.github.com"
+          commit_file() {
+            f="$1"
+            m="$2"
+            if git diff --quiet -- "$f"; then return; fi
+            git add -- "$f"
+            git commit -m "$m"
+          }
+          commit_file src/backend_gpu/gpu_backend.cpp "Corrige les types Metal du backend macOS"
+          commit_file src/backend_cpu/cpu_raster.cpp "Marque deux fonctions CPU comme peut-etre inutilisees"
+          commit_file src/platform/window_cocoa.mm "Retire une propriete absente de CAMetalLayer"
+          commit_file src/platform/window.h "Marque les champs Win32 comme peut-etre inutilises"
+          git push origin HEAD:main
