@@ -1,8 +1,9 @@
 // Win32 window, input and GDI blit.
 //
-// This is the only file that includes a Windows header. It creates a plain
-// window and owns a 32-bit DIB section: the software rasterizer writes straight
-// into that memory (zero copy), then StretchDIBits sends it to the screen.
+// It creates a plain window and owns a 32-bit DIB section: the software
+// rasterizer writes straight into that memory (zero copy), then StretchDIBits
+// sends it to the screen. The GPU backend resolves the active HWND through
+// win32ActiveWindowHandle() so the Window interface stays OS-agnostic.
 
 #include "platform/window.h"
 
@@ -15,6 +16,10 @@
 namespace apex::platform {
 
 namespace {
+
+// The GPU backend asks the platform module for the active HWND instead of
+// widening the Window interface. Offscreen runs keep it null.
+void *g_activeHwnd = nullptr;
 
 constexpr const wchar_t *kClassName = L"ApexCoreWindow";
 constexpr const wchar_t *kWindowTitle = L"ApexCore";
@@ -89,6 +94,7 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
     SetForegroundWindow(hwnd);
 
     handle_ = hwnd;
+    g_activeHwnd = hwnd;
     deviceContext_ = GetDC(hwnd);
 
     RECT client{};
@@ -126,6 +132,9 @@ void Window::destroy() noexcept
         deviceContext_ = nullptr;
     }
     if (handle_ != nullptr) {
+        if (g_activeHwnd == handle_) {
+            g_activeHwnd = nullptr;
+        }
         DestroyWindow(static_cast<HWND>(handle_));
         handle_ = nullptr;
     }
@@ -570,5 +579,10 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 }
 
 } // namespace
+
+void *win32ActiveWindowHandle() noexcept
+{
+    return g_activeHwnd;
+}
 
 } // namespace apex::platform
