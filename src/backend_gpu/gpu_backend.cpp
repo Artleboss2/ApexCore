@@ -3999,8 +3999,8 @@ bool VulkanBackend::createSamplers() noexcept
     sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.lodMinClamp = 0.0f;
-    sci.lodMaxClamp = 6.0f;
+    sci.minLod = 0.0f;
+    sci.maxLod = 6.0f;
     sci.anisotropyEnable = anisotropy_ ? VK_TRUE : VK_FALSE;
     sci.maxAnisotropy = anisotropy_ ? maxAnisotropy_ : 1.0f;
     if (api_.CreateSampler(device_, &sci, nullptr, &sampler_) != VK_SUCCESS) {
@@ -4014,8 +4014,8 @@ bool VulkanBackend::createSamplers() noexcept
     ssi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     ssi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     ssi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    ssi.lodMinClamp = 0.0f;
-    ssi.lodMaxClamp = 0.0f;
+    ssi.minLod = 0.0f;
+    ssi.maxLod = 0.0f;
     return api_.CreateSampler(device_, &ssi, nullptr, &shadowSampler_) == VK_SUCCESS;
 }
 
