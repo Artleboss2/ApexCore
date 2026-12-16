@@ -152,6 +152,8 @@ struct Engine::Impl {
     u32 *atlas = nullptr;
     renderer::LinearAtlas *linearAtlas = nullptr;
     u32 *target = nullptr; // window-owned back buffer, zero copy
+    const backend::GpuBackend *gpu = nullptr;
+    bool gpuActive = false;
     f32 exposure = 1.0f;
     u32 debugView = 0;
 
@@ -469,9 +471,27 @@ bool Engine::init(const Config &config) noexcept
 
     impl->camera.lookFrom(Vec3(0.0f, 12.0f, 20.0f), Vec3(0.0f, 2.0f, 0.0f));
 
-    const backend::GpuBackend *gpu = backend::gpuBackend();
+    impl->gpu = backend::gpuBackend();
+    bool gpuAllowed = true;
+    if (const char *renderer = std::getenv("APEX_RENDERER")) {
+        if (std::strcmp(renderer, "cpu") == 0) {
+            gpuAllowed = false;
+        }
+    }
+    if (const char *gpuSetting = std::getenv("APEX_GPU")) {
+        if (std::atoi(gpuSetting) == 0) {
+            gpuAllowed = false;
+        }
+    }
+    if (impl->gpu != nullptr && gpuAllowed) {
+        if (impl->gpu->create(&impl->window, cfg.renderWidth, cfg.renderHeight)) {
+            impl->gpuActive = true;
+        } else {
+            std::printf("[ApexCore] GPU backend unavailable, falling back to CPU rasterizer\n");
+        }
+    }
     std::printf("[ApexCore] mode: %s | render %ux%u | window %ux%u\n",
-                gpu != nullptr ? gpu->name : "CPU rasterizer (software)",
+                impl->gpuActive ? impl->gpu->name : "CPU rasterizer (software)",
                 cfg.renderWidth, cfg.renderHeight, cfg.width, cfg.height);
     std::printf("[ApexCore] arena %.2f Mo, %u slots, %zu bytes of scene state\n",
                 static_cast<double>(impl->arena.capacity()) / (1024.0 * 1024.0),
@@ -486,6 +506,10 @@ void Engine::shutdown() noexcept
     if (impl_ == nullptr) {
         return;
     }
+    if (impl_->gpu != nullptr && impl_->gpu->destroy != nullptr) {
+        impl_->gpu->destroy();
+    }
+    impl_->gpuActive = false;
     impl_->window.destroy();
     delete impl_;
     impl_ = nullptr;
@@ -510,6 +534,15 @@ bool Engine::run(Game &game) noexcept
             engine.viewportWidth = width;
             engine.viewportHeight = height;
             engine.camera.setAspect(static_cast<f32>(width) / static_cast<f32>(height));
+            if (engine.gpuActive && engine.gpu->resize != nullptr) {
+                if (!engine.gpu->resize(width, height)) {
+                    std::printf("[ApexCore] GPU resize failed, falling back to CPU rasterizer\n");
+                    engine.gpuActive = false;
+                    if (engine.gpu->destroy != nullptr) {
+                        engine.gpu->destroy();
+                    }
+                }
+            }
         }
 
         engine.timestep.beginFrame();
@@ -560,9 +593,40 @@ bool Engine::run(Game &game) noexcept
         // the per-pixel light budget (or the default key light).
         renderer::LightBuffer lightBuffer;
         engine.world.buildLightBuffer(engine.camera.position(), lightBuffer);
-        engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
-                              engine.target, engine.geometry, engine.linearAtlas, lightBuffer,
-                              engine.clearColor, engine.camera.viewInfo());
+        bool rendered = false;
+        if (engine.gpuActive) {
+            backend::GpuFrame frame{};
+            frame.commands = engine.renderer.commands();
+            frame.count = engine.renderer.commandCount();
+            frame.geometry = &engine.geometry;
+            frame.atlas = engine.linearAtlas;
+            frame.lights = &lightBuffer;
+            frame.skyColor = engine.clearColor;
+            frame.view = engine.camera.viewInfo();
+            frame.width = engine.config.renderWidth;
+            frame.height = engine.config.renderHeight;
+            frame.exposure = engine.exposure;
+            frame.debugView = engine.debugView;
+            const renderer::ShadowConfig shadow = engine.raster.shadowConfig();
+            frame.shadowQuality = static_cast<u32>(shadow.quality);
+            frame.shadowResolution = shadow.resolution;
+            frame.shadowStaticBake = shadow.staticBake;
+            frame.target = engine.target;
+            if (engine.gpu->execute(frame)) {
+                rendered = true;
+            } else {
+                std::printf("[ApexCore] GPU backend lost, falling back to CPU rasterizer\n");
+                engine.gpuActive = false;
+                if (engine.gpu->destroy != nullptr) {
+                    engine.gpu->destroy();
+                }
+            }
+        }
+        if (!rendered) {
+            engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
+                                  engine.target, engine.geometry, engine.linearAtlas, lightBuffer,
+                                  engine.clearColor, engine.camera.viewInfo());
+        }
         const auto profileRasterEnd = std::chrono::steady_clock::now();
 
         if (engine.benchFrames > 0) {
@@ -571,6 +635,15 @@ bool Engine::run(Game &game) noexcept
             engine.benchRasterMs += millis(profileRasterEnd - profileRasterStart).count();
             if (++engine.benchCounter >= engine.benchFrames) {
                 const backend::CpuRaster::FrameStats work = engine.raster.frameStats();
+                u64 benchTriangles = work.triangles;
+                u64 benchPixels = work.pixels;
+                if (engine.gpuActive && engine.gpu->stats != nullptr) {
+                    backend::GpuStats gpuStats;
+                    engine.gpu->stats(gpuStats);
+                    const u64 gpuFrames = gpuStats.frames > 0 ? gpuStats.frames : 1;
+                    benchTriangles = gpuStats.triangles / gpuFrames;
+                    benchPixels = gpuStats.pixels / gpuFrames;
+                }
                 const double frames = static_cast<double>(engine.benchCounter);
                 const double total = engine.benchBuildMs + engine.benchRasterMs;
                 std::printf("[bench] %u frames | build %.2f ms | raster %.2f ms"
@@ -580,8 +653,8 @@ bool Engine::run(Game &game) noexcept
                             static_cast<unsigned>(engine.benchCounter),
                             engine.benchBuildMs / frames, engine.benchRasterMs / frames,
                             total / frames, 1000.0 * frames / total,
-                            static_cast<unsigned long long>(work.triangles),
-                            static_cast<unsigned long long>(work.pixels),
+                            static_cast<unsigned long long>(benchTriangles),
+                            static_cast<unsigned long long>(benchPixels),
                             engine.config.renderWidth, engine.config.renderHeight,
                             static_cast<unsigned>(engine.raster.workerCount() + 1u));
                 std::fflush(stdout);
@@ -591,7 +664,18 @@ bool Engine::run(Game &game) noexcept
         }
 
         game.onOverlay(*this);
-        engine.window.present();
+        if (engine.gpuActive) {
+            if (!engine.gpu->present()) {
+                std::printf("[ApexCore] GPU present failed, falling back to CPU rasterizer\n");
+                engine.gpuActive = false;
+                if (engine.gpu->destroy != nullptr) {
+                    engine.gpu->destroy();
+                }
+                engine.window.present();
+            }
+        } else {
+            engine.window.present();
+        }
         if (std::getenv("APEX_PROFILE") != nullptr) {
             static double buildMs = 0.0;
             static double rasterMs = 0.0;
@@ -792,6 +876,9 @@ usize Engine::arenaUsedBytes() const noexcept
 
 const char *Engine::renderMode() const noexcept
 {
+    if (impl_ != nullptr && impl_->gpuActive && impl_->gpu != nullptr) {
+        return impl_->gpu->name;
+    }
     return "CPU rasterizer";
 }
 
