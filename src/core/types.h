@@ -1,6 +1,6 @@
 #pragma once
 
-// Fundamental types of ApexCore. No OS header, no third-party header.
+// Fundamental types of Renderbud. No OS header, no third-party header.
 
 #include <cstddef>
 #include <cstdint>
