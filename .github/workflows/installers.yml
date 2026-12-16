@@ -1,0 +1,86 @@
+name: Installers
+
+# macOS and Linux packages, built on the GitHub runners.
+#
+#   * Linux: DEB and TGZ, plus the headless scene check as a build test.
+#   * macOS: ZIP from cpack and a DMG made with hdiutil.
+#
+# The window layer is Win32 only for now: these two builds run offscreen
+# (src/platform/window_offscreen.cpp), so the programs decode and render but
+# open no window. APEX_SHOT still writes a frame, which the job uses as a test.
+#
+# The Windows installer is not built here: packaging/installer/build_installer.sh
+# makes it locally with the MSYS2 UCRT64 toolchain.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Scene parser check
+        run: ./build/ApexSceneCheck scenes/courtyard.apex
+
+      - name: Offscreen frame
+        run: APEX_SHOT=build/linux.bmp APEX_SHOT_FRAMES=6 ./build/ApexDrive && test -s build/linux.bmp
+
+      - name: Package (DEB + TGZ)
+        working-directory: build
+        run: cpack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apexcore-linux
+          path: |
+            build/*.deb
+            build/*.tar.gz
+            build/linux.bmp
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Scene parser check
+        run: ./build/ApexSceneCheck scenes/courtyard.apex
+
+      - name: Offscreen frame
+        run: APEX_SHOT=build/macos.bmp APEX_SHOT_FRAMES=6 ./build/ApexDrive && test -s build/macos.bmp
+
+      - name: Package (ZIP)
+        working-directory: build
+        run: cpack -G ZIP
+
+      - name: Install tree for the DMG
+        run: cmake --install build --prefix dist && mv dist/bin/* dist/ && rmdir dist/bin
+
+      - name: DMG
+        run: |
+          hdiutil create -volname ApexCore -srcfolder dist -ov -format UDZO \
+            "build/apexcore-${GITHUB_REF_NAME:-dev}-macOS.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apexcore-macos
+          path: |
+            build/*.dmg
+            build/*.zip
+            build/macos.bmp
