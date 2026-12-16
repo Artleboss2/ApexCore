@@ -3100,7 +3100,7 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height,
                              : (aa_ == AntiAliasing::Fxaa
                                     ? "fxaa"
                                     : (aa_ == AntiAliasing::Msaa2 ? "msaa2" : "msaa4"));
-    std::printf("[ApexCore] render threads: %u | depth: %s | aa: %s\n",
+    std::printf("[Renderbud] render threads: %u | depth: %s | aa: %s\n",
                 static_cast<unsigned>(workers + 1u),
                 depth16_ ? "u16 linear (low memory)" : "f32 linear", aaName);
     return true;
