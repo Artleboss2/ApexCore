@@ -1,6 +1,6 @@
 # 3D models
 
-The prop models of ApexCore are made with **[Forgent3D](https://www.forgent3d.com/en/agents)**,
+The prop models of Renderbud are made with **[Forgent3D](https://www.forgent3d.com/en/agents)**,
 the CAD platform that turns a described part into real geometry. Forgent3D writes
 editable parametric code, shows the solid, and exports the mesh the engine bakes.
 
