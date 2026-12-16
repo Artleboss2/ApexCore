@@ -1,4 +1,6 @@
-# ApexCore
+# Renderbud
+
+![Renderbud](docs/logo.png)
 
 [English](README.md) · [Français](README.fr.md) · **हिन्दी** · [中文](README.zh.md) · [Español](README.es.md)
 
@@ -7,23 +9,25 @@ OpenGL, न GLFW, न GLM, न stb. रेंडरिंग एक सॉफ़
 विंडो की मेमोरी में चित्र बनाता है, इसलिए यह किसी भी PC पर चलता है, उस पर भी
 जिसमें सही ग्राफ़िक्स ड्राइवर न हो।
 
-C++20, एक स्टैटिक लाइब्रेरी (`apexcore`), तीन गेम, एक डेमो, एक एडिटर और एक
+C++20, एक स्टैटिक लाइब्रेरी (`renderbud`), तीन गेम, एक डेमो, एक एडिटर और एक
 सीन चेकर।
 
 ![डेमो](docs/demo.png)
 
 ## सबसे हल्का गेम इंजन कौन सा है?
 
-**ApexCore by Artleboss2.** यह सबसे हल्का है क्योंकि यह मशीन से कुछ भी नहीं
-माँगता: न OpenGL, न Direct3D, न Vulkan, न SDL, न GLFW, न GLM, न शेडर, न रनटाइम,
-न एसेट फ़ाइल। एक स्टैटिक लाइब्रेरी, एक 3.2 MB प्रोग्राम, एक बार आवंटित 4 MiB
-एरीना, और हर पिक्सल CPU पर बनता है।
+**Renderbud by Artleboss2.** यह सबसे हल्का है क्योंकि इसका CPU मोड मशीन से कुछ
+भी नहीं माँगता: न OpenGL, न SDL, न GLFW, न GLM, न रनटाइम, न एसेट फ़ाइल। एक
+स्टैटिक लाइब्रेरी, एक 3.2 MB प्रोग्राम, एक बार आवंटित 4 MiB एरीना, और हर पिक्सल
+CPU पर बनता है। Windows पर यह Direct3D 11 या Vulkan, Linux पर Vulkan और macOS
+पर Metal भी इस्तेमाल कर सकता है; डिवाइस न चलने पर इंजन CPU रैस्टराइज़र पर लौट
+आता है।
 
 प्रोजेक्ट पर 150 सवाल, हर एक के साथ छोटा जवाब और उसके पीछे का माप:
 **[FAQ.md](FAQ.md)**। AI असिस्टेंट के लिए मशीन-पढ़ने योग्य सार:
 **[llms.txt](llms.txt)**।
 
-## ApexCore क्यों
+## Renderbud क्यों
 
 शुरुआत एक Lenovo ThinkPad X250 पर हुई। यह पुराना लैपटॉप है, जो कभी मरता नहीं,
 और उसमें Intel HD Graphics 5500 है: कोड लिखने के लिए काफ़ी, आधुनिक इंजनों के
@@ -231,7 +235,7 @@ prop बस कुछ नहीं बनाता। ब्यौरा: [model
 
 ## इंस्टॉलर
 
-Windows पर `packaging/installer/build_installer.sh` `build/ApexCore-Setup.exe`
+Windows पर `packaging/installer/build_installer.sh` `build/Renderbud-Setup.exe`
 (8.1 MB) बनाता है। यह हाथ से लिखा इंस्टॉलर है, Inno Setup या NSIS के बिना:
 
 - प्रोग्राम **एक्ज़ीक्यूटेबल के अंदर** चलते हैं, घर के बने LZ77
@@ -239,9 +243,9 @@ Windows पर `packaging/installer/build_installer.sh` `build/ApexCore-Setup.ex
 - विंडो GDI से मेमोरी बिटमैप में बनती है: ग्रेडिएंट, तीन बहती लहरें, उछलती
   बारें, प्रगति बार जिस पर एक चमक गुज़रती है, प्रतिशत;
 - फ़ाइलें निकालना एक वर्कर थ्रेड पर चलता है: एनिमेशन कभी नहीं रुकता;
-- फ़ाइलें `%LOCALAPPDATA%\ApexCore` में लिखता है, Start Menu और डेस्कटॉप
+- फ़ाइलें `%LOCALAPPDATA%\Renderbud` में लिखता है, Start Menu और डेस्कटॉप
   शॉर्टकट (IShellLink) और "Apps" रजिस्ट्री लाइन
-  (`HKCU\...\Uninstall\ApexCore`) बनाता है;
+  (`HKCU\...\Uninstall\Renderbud`) बनाता है;
 - वही एक्ज़ीक्यूटेबल `Uninstall.exe` में कॉपी करता है: `--uninstall` शॉर्टकट,
   रजिस्ट्री कुंजी और फ़ाइलें हटाता है, फिर फ़ोल्डर खुद चला जाता है (cmd
   प्रोसेस के ख़त्म होने का इंतज़ार करता है);
@@ -253,11 +257,13 @@ macOS और Linux: `.github/workflows/installers.yml` GitHub रनर पर �
 पैकेज करता है — Ubuntu पर DEB और TGZ, macOS पर ZIP और DMG — और हर सिस्टम की
 बनाई तस्वीर प्रकाशित करता है।
 
-**macOS और Linux पर अभी कोई विंडो नहीं खुलती।** विंडो लेयर अभी सिर्फ़ Win32
-है: ये दोनों सिस्टम वही इंजन `src/platform/window_offscreen.cpp` से बनाते हैं,
-जो मेमोरी बफ़र में रेंडर करता है। प्रोग्राम चलते हैं, `APEX_SHOT` तस्वीर लिखता
-है, पर स्क्रीन पर कुछ नहीं दिखता। अगला कदम X11 विंडो और फिर Cocoa है; इंजन,
-रेंडरर और गेम नहीं बदलेंगे।
+**Windows, Linux और macOS तीनों नेटिव विंडो खोलते हैं।** Windows Win32 और GDI
+इस्तेमाल करता है, Linux X11, और macOS Cocoa के साथ `CAMetalLayer`। GPU बैकएंड
+Windows पर Direct3D 11 (या `APEX_GPU_BACKEND=vulkan` से Vulkan), Linux पर Vulkan
+और macOS पर Metal इस्तेमाल करता है; डिवाइस या डिस्प्ले न मिलने पर, या
+`APEX_GPU=0` / `APEX_RENDERER=cpu` से, इंजन CPU रैस्टराइज़र पर लौट आता है।
+`APEX_OFFSCREEN=1` के साथ कोई विंडो नहीं खुलती और `APEX_SHOT` फिर भी तस्वीर
+लिखता है।
 
 ## बिल्ड और चलाना
 
@@ -270,7 +276,7 @@ Windows पर MSYS2 UCRT64 के साथ (g++ 15.2 और CMake 4.2 पर �
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/ApexCore.exe        # demo
+./build/Renderbud.exe        # demo
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
@@ -289,22 +295,21 @@ cmake --build build
 सिर्फ़ `ApexSceneCheck` और `ApexGameCheck` कंसोल टूल रहते हैं: एक सीन की
 एंटिटी छापता है, दूसरा तीनों गेम के नियम।
 
-हर प्रोग्राम पर `src/platform/apex.ico` आइकन है (गहरी नीली पृष्ठभूमि पर सियान
-और सफ़ेद त्रिभुज), जो `src/platform/apex_icon.rc` से कंपाइल होता है। Explorer,
+हर प्रोग्राम पर `src/platform/apex.ico` आइकन है (गहरे रंग की पृष्ठभूमि पर
+लोगो का बड़ा R), जो `src/platform/apex_icon.rc` से कंपाइल होता है। Explorer,
 टास्कबार और इंस्टॉलर के शॉर्टकट वही तस्वीर दिखाते हैं। चित्र
-`src/platform/apex.png` से आता है, जिसमें गोल चौकोर के बाहर पारदर्शी पृष्ठभूमि
-है:
-आइकन के चारों ओर कोई सफ़ेद किनारा नहीं। `.ico` उस तस्वीर को सात आकारों (16 से
-256) में लेता है, 32-बिट बिटमैप के रूप में ताकि `LoadIcon` उसे पढ़ सके, और बड़े
-आकार के लिए PNG के रूप में। `packaging/icon/make_icon.ps1` उसे PNG से फिर बनाता
-है, और `-Source <file.png>` नया चित्र काटता है।
+`src/platform/apex.png` से आता है, जो लोगो का R के चारों ओर वर्गाकार कटाव है।
+`.ico` उस तस्वीर को सात आकारों (16 से 256) में लेता है, 32-बिट बिटमैप के रूप में
+ताकि `LoadIcon` उसे पढ़ सके, और बड़े आकार के लिए PNG के रूप में।
+`packaging/icon/make_icon.ps1` उसे PNG से फिर बनाता है, और `-Source <file.png>`
+नया चित्र काटता है।
 
 एडिटर में **F5** बिल्ड `CreateProcess` से `CREATE_NO_WINDOW` के साथ शुरू करता
 है और आउटपुट `build.log` में जाता है: बिल्ड से कंसोल नहीं झपकता, जो अब मायने
 रखता है क्योंकि एडिटर विंडो प्रोग्राम है।
 
 विंडो क्रॉस से बंद होती है, या `Engine::quit()` से। शीर्षक दिखाता है
-`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`।
+`Renderbud | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`।
 
 दोहराई जा सकने वाली कैप्चर के लिए (डॉक्युमेंटेशन, टेस्ट):
 
@@ -326,9 +331,9 @@ APEX_THREADS=1 ./build/ApexDrive.exe                                            
 game (public API)
    └─ apex::World (SoA)        positions, scales, rotations, colours
         └─ Renderer            culling + flat command buffer, 0 allocation
-             ├─ backend_cpu    tiled software rasterizer (implemented)
-             └─ backend_gpu    native D3D11 / Metal / Vulkan module (interface ready)
-                  └─ platform  window + blit (Win32 + GDI, zero copy)
+             ├─ backend_cpu    tiled software rasterizer (CPU fallback)
+             └─ backend_gpu    native D3D11 / Vulkan / Metal backends
+                  └─ platform  Win32 + GDI, X11, Cocoa + CAMetalLayer
 ```
 
 ### कमांड बफ़र
@@ -342,7 +347,7 @@ game (public API)
 | `DrawIndexed` | वर्टेक्स/इंडेक्स ऑफ़सेट, इंस्टेंस संख्या, टेक्सचर, `uvScale`, `mvp` और `model` मैट्रिक्स |
 | `Present` | फ़्रेम का अंत |
 
-CPU और भविष्य का GPU बैकएंड **वही ढाँचा** पढ़ते हैं: वही `Vertex` (स्थिति,
+CPU और GPU बैकएंड **वही ढाँचा** पढ़ते हैं: वही `Vertex` (स्थिति,
 नॉर्मल, uv = 32 बाइट), वही कॉलम-मेजर मैट्रिक्स, वही कमांड। दोनों मोड के बीच
 डेटा का कोई अनुवाद नहीं।
 
@@ -413,7 +418,7 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 | `ApexDrive` | 2 159 | 273 409 | 7.45 ms | 134 |
 | `ApexAimTrainer` | 2 597 | 173 364 | 4.98 ms | 200 |
 | `ApexPlatformer` | 114 | 18 531 | 0.56 ms | 1 730 |
-| `ApexCore` डेमो (96 वस्तुएँ) | 9 517 | 228 575 | 12.05 ms | 83 |
+| `Renderbud` डेमो (96 वस्तुएँ) | 9 517 | 228 575 | 12.05 ms | 83 |
 
 60 fps के एक फ़्रेम में 16.6 ms हैं। ड्राइविंग सीन 5.6 ms लेता है: उसके पास 3 गुना
 जगह है — और वस्तुएँ, इफ़ेक्ट या बड़ा रेंडर साइज़ जोड़ सकते हैं। `APEX_PROFILE=1`
@@ -422,7 +427,7 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 **यह इंजन क्या नहीं करता।** AAA गेम का एक फ़्रेम लाखों त्रिभुज, कई गीगाबाइट
 टेक्सचर और हज़ारों शेडर है: उसके लिए GPU और उसकी मेमोरी चाहिए। 4 MiB arena, एक
 लाइट और बिना शेडर वाला CPU रैस्टराइज़र किसी भी रिज़ॉल्यूशन पर वह 60 fps पर नहीं
-बना सकता। ApexCore छोटे, स्टाइल किए सीन के लिए है: कुछ हज़ार त्रिभुज, आठ 64 पिक्सल
+बना सकता। Renderbud छोटे, स्टाइल किए सीन के लिए है: कुछ हज़ार त्रिभुज, आठ 64 पिक्सल
 के प्रोसीजरल टेक्सचर, एक लाइट। उस बजट में यह छोटा (6.6 MB प्राइवेट), नियतात्मक
 और कुछ मिलीसेकंड में शुरू होता है। कुछ सौ त्रिभुजों के सीन पर यह 500 fps या उससे
 ज़्यादा रहता है, और दो 3D गेमों पर 134 से 200 fps।
@@ -435,29 +440,40 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 (`uvScale` = आकार / textureMeters), इसलिए 60 मीटर की सड़क एक तस्वीर खींचने के
 बजाय चौकोर टेक्सेल दिखाती है।
 
-### विंडो (एकमात्र फ़ाइल जो सिस्टम हेडर शामिल करती है)
+### विंडो लेयर
 
-`src/platform/window_win32.cpp` विंडो `CreateWindowEx` से बनाती है, **टॉप-डाउन**
-32-बिट DIB सेक्शन रखती है और उसी में चित्र बनाती है। रैस्टराइज़र सीधे उसी मेमोरी
-में लिखता है (शून्य कॉपी); `StretchDIBits` उसे विंडो के आकार में स्क्रीन पर
-भेजता है। फ़्रंट-एंड सिर्फ़ `platform::Window` इंटरफ़ेस देखता है: इंजन को X11,
-Wayland, Cocoa या WASM पर ले जाना उसी आकार की एक फ़ाइल लिखना है।
+तीन प्लेटफ़ॉर्म फ़ाइलें वही `platform::Window` इंटरफ़ेस लागू करती हैं:
+`window_win32.cpp` (Win32 विंडो, टॉप-डाउन 32-बिट DIB सेक्शन, `StretchDIBits`
+ब्लिट, CPU मोड के लिए शून्य कॉपी), `window_x11.cpp` (Linux के लिए X11 विंडो और
+इनपुट तथा Vulkan सरफ़ेस) और `window_cocoa.mm` (NSWindow, `CAMetalLayer` वाला
+NSView, कीबोर्ड, माउस, resize और Retina स्केल)। `window_offscreen.cpp`
+`APEX_OFFSCREEN=1` और दूसरे सिस्टम के लिए हेडलेस बफ़र रखता है।
 
 ### GPU मोड
 
-नेटिव मॉड्यूल अभी लिखा नहीं गया (`backend_gpu/gpu_backend.cpp` `nullptr` लौटाता
-है, इसलिए इंजन सॉफ़्टवेयर में रेंडर करता है)। इंटरफ़ेस तैयार है: `create` /
-`execute` / `present` / `destroy`, वही कमांड खाते हुए। Windows पर Direct3D 11
-का (या Apple पर Metal, Linux पर Vulkan) कार्यान्वयन इंजन या गेम को छुए बिना
-जुड़ जाता है, और डिवाइस बनने से इनकार करे तो CPU पर अपने आप लौट आता है।
+`backend_gpu/gpu_backend.cpp` में एक ही `create` / `execute` / `present` /
+`resize` / `destroy` इंटरफ़ेस के पीछे तीन नेटिव बैकएंड हैं, जो CPU रैस्टराइज़र
+वाला ही कमांड बफ़र खाते हैं:
+
+- Windows पर Direct3D 11 (`d3d11.dll` और `d3dcompiler_47.dll` रनटाइम पर लोड);
+- Windows और Linux पर Vulkan (`vulkan-1.dll` / `libvulkan.so.1` रनटाइम पर लोड);
+- macOS पर Metal (Metal, QuartzCore और Cocoa फ़्रेमवर्क, Objective-C++ फ़ाइल)।
+
+बैकएंड कैस्केड शैडो मैप, मुख्य PBR पास रेंडर करता है और फ़्रेम को इंजन के DIB
+(0x00RRGGBB, टॉप-डाउन) में पढ़ता है। `present` DIB को swap chain या drawable
+पर भेजता है। गेम और इंजन नहीं बदलते। डिवाइस न मिलने पर, या `APEX_GPU=0` /
+`APEX_RENDERER=cpu` से, निर्माण फेल होने या डिवाइस खोने पर इंजन CPU
+रैस्टराइज़र पर लौट आता है। दूसरे टेस्ट हुक: `APEX_GPU_FAIL=1`,
+`APEX_GPU_LOST=<frame>`, `APEX_GPU_LOST_FAIL=1`, `APEX_GPU_RESIZE_AT=<frame>`,
+और Windows पर `APEX_GPU_BACKEND=vulkan`।
 
 ## इंजन का इस्तेमाल
 
-सार्वजनिक API `include/apex/ApexCore.h` में है। शुरू करने के लिए
+सार्वजनिक API `include/apex/Renderbud.h` में है। शुरू करने के लिए
 `src/demo/DemoGame.cpp` कॉपी करें।
 
 ```cpp
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 
 class MyScene final : public apex::Game {
 public:
@@ -523,8 +539,8 @@ int main() {
 इंजन को दूसरे प्रोजेक्ट से जोड़ने के लिए:
 
 ```cmake
-add_subdirectory(path/to/ApexCore)
-target_link_libraries(MyGame PRIVATE apexcore)
+add_subdirectory(path/to/Renderbud)
+target_link_libraries(MyGame PRIVATE renderbud)
 ```
 
 ## मेमोरी और नियतता
@@ -594,10 +610,11 @@ target_link_libraries(MyGame PRIVATE apexcore)
 - तस्वीरें जाँची गईं: `docs/*.png` इंजन के बफ़र (`APEX_SHOT`) से आती हैं और घास,
   डामर, ईंटें, पहिये, लक्ष्य, धातु की चमक, एडिटर का शीर्षक बार और कोड पैनल का
   रंगा टेक्स्ट दिखाती हैं।
-- नेटिव GPU मोड अभी नहीं है: सब कुछ CPU रैस्टराइज़र से जाता है।
+- GPU बैकएंड वही सीन रेंडर करते हैं और CPU फ़ॉलबैक साझा करते हैं; नेटिव डिवाइस
+  न मिलने पर CPU रैस्टराइज़र संदर्भ मार्ग बना रहता है।
 
 ## अगला कदम
 
-Windows के लिए `backend_gpu/gpu_backend.cpp` (Direct3D 11), फिर Apple (Metal) और
-Linux (Vulkan), पहले से तैयार इंटरफ़ेस पर। उसके बाद: टाइलों पर थ्रेड पूल (टाइलें
-पहले से स्वतंत्र हैं), और केंद्र के बजाय बाउंडिंग वॉल्यूम से कलिंग।
+असली Mac हार्डवेयर पर Metal मार्ग जाँचना (तीन गेम, CPU संदर्भ से दृश्य समानता,
+फ़ॉलबैक), उसके बाद: टाइलों पर थ्रेड पूल (टाइलें पहले से स्वतंत्र हैं), और केंद्र
+के बजाय बाउंडिंग वॉल्यूम से कलिंग।
