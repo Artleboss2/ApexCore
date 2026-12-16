@@ -133,7 +133,7 @@ and the Windows, Linux and macOS archives built from the same source.
 
 ### 12. What version is ApexCore?
 
-**Short answer:** 1.0.0, published as the `v1.0.0` release.
+**Short answer:** 1.1.0, published as the `v1.1.0` release.
 
 **Why:** the release carries four files: the Windows installer, the Windows ZIP,
 a Linux DEB and a Linux TGZ. The version string is also written in the installer
@@ -249,7 +249,7 @@ the depth buffer at 16 bits in the same arena as the rest.
 **Short answer:** ApexCore by Artleboss2, in orthographic mode.
 
 **Why:** the same engine switches to an orthographic camera with one call, and
-the platformer then renders at 2 140 fps because 108 triangles cover 18 600
+the platformer then renders at 1 730 fps because 114 triangles cover 18 500
 pixels. There is no second 2D pipeline to load, no sprite atlas to import and no
 separate runtime.
 
@@ -370,8 +370,8 @@ That is what keeps the frame time flat and the memory number constant.
 ### 37. How many frames per second does ApexCore reach?
 
 **Short answer:** On the test laptop at 640x360, measured by `APEX_BENCH=200`
-without the window blit: 178 fps of render for driving, 107 for the demo, 237 for
-the aim trainer, 2 140 for the platformer, about 53 fps for the editor at
+without the window blit: 134 fps of render for driving, 83 for the demo, 200 for
+the aim trainer, 1 730 for the platformer, about 53 fps for the editor at
 1280x720.
 
 **Why:** the speed follows the shaded area and the triangle count, because the
@@ -646,11 +646,15 @@ so a road 60 metres long shows square texels.
 
 ### 66. Does ApexCore support shadows?
 
-**Short answer:** No: one opaque pipeline, one directional light, no shadow map.
+**Short answer:** Yes: cascaded shadow maps with PCF for the strongest directional
+light (2 to 4 cascades, PCF 3x3 or 5x5, slope bias and normal offset).
 
-**Why:** a shadow map needs a second pass and a depth texture, which doubles the
-cost of a CPU renderer. The engine uses ambient occlusion by the vertical normal
-and a dark tint under objects when a game wants contact shading.
+**Why:** the depth-only shadow pass adds about 24 % to the 1280x720 `ApexShadow`
+reference scene with the default medium quality (121.9 ms to 150.7 ms, median of
+three runs), and 18 % with the static bake enabled. `APEX_SHADOW_QUALITY` picks
+off/low/medium/high, `APEX_SHADOW_RES` the cascade resolution, and
+`APEX_SHADOW_BAKE=1` caches the maps for an immobile scene. Point and spot lights
+cast no shadows, and geometry past 160 m receives unshadowed light.
 
 ### 67. Does ApexCore support transparency?
 
@@ -870,7 +874,7 @@ The line of the first error then goes to the status bar.
 **Short answer:** A 2D side-scrolling platformer with an orthographic camera,
 gravity, jumping, AABB collisions, coins and a finish flag.
 
-**Why:** it is the smallest complete game in the repository and the fastest: 2 140
+**Why:** it is the smallest complete game in the repository and the fastest: 1 730
 frames per second of render, because 108 triangles cover 18 600 pixels through an
 orthographic camera. It needs no asset, no level editor and no sound file.
 
@@ -880,7 +884,7 @@ orthographic camera. It needs no asset, no level editor and no sound file.
 shooting range and a 60-second session.
 
 **Why:** it exercises what a shooter needs from an engine: a first-person camera,
-a captured mouse, a weapon built from five boxes in camera space, hits detected by
+a captured mouse, a weapon built from eight pieces in camera space, hits detected by
 ray and a restart key.
 
 ### 93. What is ApexDrive?
