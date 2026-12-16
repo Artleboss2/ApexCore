@@ -56,7 +56,7 @@ void Window::destroy() noexcept
 
 bool Window::pump() noexcept
 {
-    if (bits_ == nullptr) {
+    if (bits_ == nullptr || closeRequested_) {
         return false;
     }
     // Present counts the frames: a capture runs until its frame, a plain run
