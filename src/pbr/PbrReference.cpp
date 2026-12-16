@@ -9,7 +9,7 @@
 // Capture:  APEX_OFFSCREEN=1 APEX_SHOT=out.bmp ./ApexPbr.exe
 // Bench:    APEX_OFFSCREEN=1 APEX_BENCH=200 ./ApexPbr.exe
 
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 
 #include <cmath>
 
@@ -97,7 +97,7 @@ public:
 int main()
 {
     apex::Config config;
-    config.title = "ApexCore | PBR Reference";
+    config.title = "Renderbud | PBR Reference";
     config.width = 1280;
     config.height = 720;
     config.renderWidth = 1280;
