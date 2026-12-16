@@ -1,6 +1,6 @@
 #pragma once
 
-// ApexCore maths: vectors and a 4x4 matrix, written here instead of pulling a
+// Renderbud maths: vectors and a 4x4 matrix, written here instead of pulling a
 // third-party maths library. Header-only and constexpr-friendly so the compiler
 // can fold the small operations the game code writes every step.
 //
