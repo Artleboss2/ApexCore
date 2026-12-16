@@ -23,6 +23,425 @@ class ArenaAllocator;
 
 namespace apex::backend {
 
+// ---- Portable 4-lane float vector -------------------------------------------
+// The quad path of rasterizeSpan shades the four pixels of a 2x2 block at once:
+// lane 0 = (x, y), lane 1 = (x + 1, y), lane 2 = (x, y + 1),
+// lane 3 = (x + 1, y + 1). An SSE2 or AVX2 build keeps it in one 128-bit xmm
+// register (AVX2 uses the VEX-encoded form of the same operations), a NEON
+// build uses float32x4_t, and every other target uses four plain floats. Only
+// compiler intrinsics are used: no third-party SIMD library.
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define APEX_VEC_SSE 1
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#define APEX_VEC_NEON 1
+#include <arm_neon.h>
+#endif
+
+struct Vec4f;
+
+// Four-lane predicate, one bit per lane for the scalar fallback and a native
+// all-ones / all-zeros mask for SSE and NEON.
+struct Vec4Mask {
+#if defined(APEX_VEC_SSE)
+    __m128 m;
+
+    [[nodiscard]] static Vec4Mask fromBits(u32 bits) noexcept
+    {
+        alignas(16) i32 lanes[4] = {(bits & 1u) != 0u ? -1 : 0, (bits & 2u) != 0u ? -1 : 0,
+                                    (bits & 4u) != 0u ? -1 : 0, (bits & 8u) != 0u ? -1 : 0};
+        Vec4Mask out;
+        out.m = _mm_castsi128_ps(_mm_load_si128(reinterpret_cast<const __m128i *>(lanes)));
+        return out;
+    }
+    [[nodiscard]] bool any() const noexcept { return _mm_movemask_ps(m) != 0; }
+    [[nodiscard]] bool all() const noexcept { return _mm_movemask_ps(m) == 0xF; }
+    [[nodiscard]] u32 bits() const noexcept { return static_cast<u32>(_mm_movemask_ps(m)); }
+#elif defined(APEX_VEC_NEON)
+    uint32x4_t m;
+
+    [[nodiscard]] static Vec4Mask fromBits(u32 bits) noexcept
+    {
+        alignas(16) u32 lanes[4] = {(bits & 1u) != 0u ? 0xFFFFFFFFu : 0u,
+                                    (bits & 2u) != 0u ? 0xFFFFFFFFu : 0u,
+                                    (bits & 4u) != 0u ? 0xFFFFFFFFu : 0u,
+                                    (bits & 8u) != 0u ? 0xFFFFFFFFu : 0u};
+        Vec4Mask out;
+        out.m = vld1q_u32(lanes);
+        return out;
+    }
+    [[nodiscard]] u32 bits() const noexcept
+    {
+        alignas(16) u32 lanes[4];
+        vst1q_u32(lanes, m);
+        return (lanes[0] != 0u ? 1u : 0u) | (lanes[1] != 0u ? 2u : 0u) |
+               (lanes[2] != 0u ? 4u : 0u) | (lanes[3] != 0u ? 8u : 0u);
+    }
+    [[nodiscard]] bool any() const noexcept { return vmaxvq_u32(m) != 0u; }
+    [[nodiscard]] bool all() const noexcept { return vminvq_u32(m) != 0u; }
+#else
+    u32 m = 0;
+
+    [[nodiscard]] static Vec4Mask fromBits(u32 bits) noexcept
+    {
+        Vec4Mask out;
+        out.m = bits & 0xFu;
+        return out;
+    }
+    [[nodiscard]] bool any() const noexcept { return m != 0u; }
+    [[nodiscard]] bool all() const noexcept { return m == 0xFu; }
+    [[nodiscard]] u32 bits() const noexcept { return m; }
+#endif
+
+    [[nodiscard]] Vec4Mask operator&(const Vec4Mask &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        Vec4Mask r;
+        r.m = _mm_and_ps(m, o.m);
+        return r;
+#elif defined(APEX_VEC_NEON)
+        Vec4Mask r;
+        r.m = vandq_u32(m, o.m);
+        return r;
+#else
+        return fromBits(m & o.m);
+#endif
+    }
+    [[nodiscard]] Vec4Mask operator|(const Vec4Mask &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        Vec4Mask r;
+        r.m = _mm_or_ps(m, o.m);
+        return r;
+#elif defined(APEX_VEC_NEON)
+        Vec4Mask r;
+        r.m = vorrq_u32(m, o.m);
+        return r;
+#else
+        return fromBits(m | o.m);
+#endif
+    }
+};
+
+// Four floats in one register. Arithmetic follows the scalar expression order
+// so a lane stays within 1 ULP of the scalar pixel loop.
+struct Vec4f {
+#if defined(APEX_VEC_SSE)
+    __m128 m;
+    explicit Vec4f(__m128 v) noexcept : m(v) {}
+#elif defined(APEX_VEC_NEON)
+    float32x4_t m;
+    explicit Vec4f(float32x4_t v) noexcept : m(v) {}
+#else
+    f32 v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#endif
+    Vec4f() noexcept = default;
+
+    [[nodiscard]] static Vec4f zero() noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_setzero_ps());
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vdupq_n_f32(0.0f));
+#else
+        return Vec4f();
+#endif
+    }
+
+    [[nodiscard]] static Vec4f set1(f32 x) noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_set1_ps(x));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vdupq_n_f32(x));
+#else
+        Vec4f r;
+        r.v[0] = x;
+        r.v[1] = x;
+        r.v[2] = x;
+        r.v[3] = x;
+        return r;
+#endif
+    }
+
+    [[nodiscard]] static Vec4f set(f32 a0, f32 a1, f32 a2, f32 a3) noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_set_ps(a3, a2, a1, a0));
+#elif defined(APEX_VEC_NEON)
+        alignas(16) f32 lanes[4] = {a0, a1, a2, a3};
+        return Vec4f(vld1q_f32(lanes));
+#else
+        Vec4f r;
+        r.v[0] = a0;
+        r.v[1] = a1;
+        r.v[2] = a2;
+        r.v[3] = a3;
+        return r;
+#endif
+    }
+
+    [[nodiscard]] static Vec4f loadu(const f32 *p) noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_loadu_ps(p));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vld1q_f32(p));
+#else
+        return set(p[0], p[1], p[2], p[3]);
+#endif
+    }
+
+    // Two adjacent pixels from one row (lanes 0, 1) and the next row (2, 3).
+    [[nodiscard]] static Vec4f loadPair(const f32 *r0, const f32 *r1, u32 x) noexcept
+    {
+        return set(r0[x], r0[x + 1u], r1[x], r1[x + 1u]);
+    }
+
+    void store(f32 *p) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        _mm_storeu_ps(p, m);
+#elif defined(APEX_VEC_NEON)
+        vst1q_f32(p, m);
+#else
+        p[0] = v[0];
+        p[1] = v[1];
+        p[2] = v[2];
+        p[3] = v[3];
+#endif
+    }
+
+    [[nodiscard]] Vec4f operator+(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_add_ps(m, o.m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vaddq_f32(m, o.m));
+#else
+        return set(v[0] + o.v[0], v[1] + o.v[1], v[2] + o.v[2], v[3] + o.v[3]);
+#endif
+    }
+    [[nodiscard]] Vec4f operator-(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_sub_ps(m, o.m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vsubq_f32(m, o.m));
+#else
+        return set(v[0] - o.v[0], v[1] - o.v[1], v[2] - o.v[2], v[3] - o.v[3]);
+#endif
+    }
+    [[nodiscard]] Vec4f operator*(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_mul_ps(m, o.m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vmulq_f32(m, o.m));
+#else
+        return set(v[0] * o.v[0], v[1] * o.v[1], v[2] * o.v[2], v[3] * o.v[3]);
+#endif
+    }
+    [[nodiscard]] Vec4f operator/(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_div_ps(m, o.m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vdivq_f32(m, o.m));
+#else
+        return set(v[0] / o.v[0], v[1] / o.v[1], v[2] / o.v[2], v[3] / o.v[3]);
+#endif
+    }
+    [[nodiscard]] Vec4f operator-() const noexcept { return zero() - *this; }
+
+    [[nodiscard]] Vec4f operator+(f32 s) const noexcept { return *this + set1(s); }
+    [[nodiscard]] Vec4f operator-(f32 s) const noexcept { return *this - set1(s); }
+    [[nodiscard]] Vec4f operator*(f32 s) const noexcept { return *this * set1(s); }
+    [[nodiscard]] Vec4f operator/(f32 s) const noexcept { return *this / set1(s); }
+
+    Vec4f &operator+=(const Vec4f &o) noexcept
+    {
+        *this = *this + o;
+        return *this;
+    }
+    Vec4f &operator-=(const Vec4f &o) noexcept
+    {
+        *this = *this - o;
+        return *this;
+    }
+    Vec4f &operator*=(const Vec4f &o) noexcept
+    {
+        *this = *this * o;
+        return *this;
+    }
+
+    [[nodiscard]] Vec4f sqrt() const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_sqrt_ps(m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vsqrtq_f32(m));
+#else
+        return set(std::sqrt(v[0]), std::sqrt(v[1]), std::sqrt(v[2]), std::sqrt(v[3]));
+#endif
+    }
+
+    // Same one-estimate plus one-Newton step as fastRecip(), one lane each.
+    [[nodiscard]] Vec4f rcpNewton() const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        const __m128 r = _mm_rcp_ps(m);
+        return Vec4f(_mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(m, r))));
+#elif defined(APEX_VEC_NEON)
+        float32x4_t r = vrecpeq_f32(m);
+        r = vmulq_f32(r, vrecpsq_f32(m, r));
+        return Vec4f(r);
+#else
+        return set(1.0f / v[0], 1.0f / v[1], 1.0f / v[2], 1.0f / v[3]);
+#endif
+    }
+
+    [[nodiscard]] Vec4f abs() const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_and_ps(m, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vabsq_f32(m));
+#else
+        return set(std::fabs(v[0]), std::fabs(v[1]), std::fabs(v[2]), std::fabs(v[3]));
+#endif
+    }
+
+    [[nodiscard]] Vec4f maxWith(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_max_ps(m, o.m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vmaxq_f32(m, o.m));
+#else
+        return set(v[0] > o.v[0] ? v[0] : o.v[0], v[1] > o.v[1] ? v[1] : o.v[1],
+                   v[2] > o.v[2] ? v[2] : o.v[2], v[3] > o.v[3] ? v[3] : o.v[3]);
+#endif
+    }
+
+    [[nodiscard]] Vec4f minWith(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        return Vec4f(_mm_min_ps(m, o.m));
+#elif defined(APEX_VEC_NEON)
+        return Vec4f(vminq_f32(m, o.m));
+#else
+        return set(v[0] < o.v[0] ? v[0] : o.v[0], v[1] < o.v[1] ? v[1] : o.v[1],
+                   v[2] < o.v[2] ? v[2] : o.v[2], v[3] < o.v[3] ? v[3] : o.v[3]);
+#endif
+    }
+
+    [[nodiscard]] Vec4f clamped(f32 lo, f32 hi) const noexcept
+    {
+        return minWith(set1(hi)).maxWith(set1(lo));
+    }
+
+    [[nodiscard]] Vec4Mask cmpLt(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        Vec4Mask r;
+        r.m = _mm_cmplt_ps(m, o.m);
+        return r;
+#elif defined(APEX_VEC_NEON)
+        Vec4Mask r;
+        r.m = vcltq_f32(m, o.m);
+        return r;
+#else
+        u32 bits = 0;
+        for (u32 k = 0; k < 4u; ++k) {
+            if (v[k] < o.v[k]) {
+                bits |= 1u << k;
+            }
+        }
+        return Vec4Mask::fromBits(bits);
+#endif
+    }
+
+    [[nodiscard]] Vec4Mask cmpGt(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        Vec4Mask r;
+        r.m = _mm_cmpgt_ps(m, o.m);
+        return r;
+#elif defined(APEX_VEC_NEON)
+        Vec4Mask r;
+        r.m = vcgtq_f32(m, o.m);
+        return r;
+#else
+        u32 bits = 0;
+        for (u32 k = 0; k < 4u; ++k) {
+            if (v[k] > o.v[k]) {
+                bits |= 1u << k;
+            }
+        }
+        return Vec4Mask::fromBits(bits);
+#endif
+    }
+
+    [[nodiscard]] Vec4Mask cmpGe(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        Vec4Mask r;
+        r.m = _mm_cmpge_ps(m, o.m);
+        return r;
+#elif defined(APEX_VEC_NEON)
+        Vec4Mask r;
+        r.m = vcgeq_f32(m, o.m);
+        return r;
+#else
+        u32 bits = 0;
+        for (u32 k = 0; k < 4u; ++k) {
+            if (v[k] >= o.v[k]) {
+                bits |= 1u << k;
+            }
+        }
+        return Vec4Mask::fromBits(bits);
+#endif
+    }
+
+    [[nodiscard]] Vec4Mask cmpLe(const Vec4f &o) const noexcept
+    {
+#if defined(APEX_VEC_SSE)
+        Vec4Mask r;
+        r.m = _mm_cmple_ps(m, o.m);
+        return r;
+#elif defined(APEX_VEC_NEON)
+        Vec4Mask r;
+        r.m = vcleq_f32(m, o.m);
+        return r;
+#else
+        u32 bits = 0;
+        for (u32 k = 0; k < 4u; ++k) {
+            if (v[k] <= o.v[k]) {
+                bits |= 1u << k;
+            }
+        }
+        return Vec4Mask::fromBits(bits);
+#endif
+    }
+};
+
+// Bitwise lane select: mask ? a : b.
+[[nodiscard]] inline Vec4f vecSelect(const Vec4Mask &mask, const Vec4f &a,
+                                     const Vec4f &b) noexcept
+{
+#if defined(APEX_VEC_SSE)
+    return Vec4f(_mm_or_ps(_mm_and_ps(mask.m, a.m), _mm_andnot_ps(mask.m, b.m)));
+#elif defined(APEX_VEC_NEON)
+    return Vec4f(vbslq_f32(mask.m, a.m, b.m));
+#else
+    return Vec4f::set((mask.m & 1u) != 0u ? a.v[0] : b.v[0],
+                      (mask.m & 2u) != 0u ? a.v[1] : b.v[1],
+                      (mask.m & 4u) != 0u ? a.v[2] : b.v[2],
+                      (mask.m & 8u) != 0u ? a.v[3] : b.v[3]);
+#endif
+}
+
 // 32x32 pixels per tile: 4 KiB of colour plus 2 KiB of depth, so a tile stays
 // inside L1 and the depth test never leaves the cache.
 inline constexpr u32 kTileSize = 32;
@@ -357,6 +776,9 @@ private:
     f32 ssaoStrength_ = 0.7f;
     // Maximum anisotropic taps per pixel: 1, 2, 4, 8 or 16 (APEX_ANISO).
     u32 maxAniso_ = 16;
+    // 2x2 quad path with Vec4f. APEX_SIMD=0 forces the scalar pixel loop, for
+    // comparisons and as a fallback when a quad is not aligned.
+    bool simdQuads_ = true;
     // Horizontal bounds of the drawn pixels of each row, so the resolve pass
     // only visits the spans the rasterizer actually touched. Each band owns
     // its rows, so no lock is needed.
