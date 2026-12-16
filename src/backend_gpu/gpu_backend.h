@@ -7,10 +7,11 @@
 // No third-party library is involved, only the system API.
 //
 // The Windows build ships a Direct3D 11 backend and a Vulkan backend (selected
-// with APEX_GPU_BACKEND=vulkan); Linux uses Vulkan. The engine prefers the GPU
-// backend when the device can be created and falls back to the CPU rasterizer
-// when it cannot start (old GPU, VM, headless machine, no Vulkan loader) or
-// when the device is lost.
+// with APEX_GPU_BACKEND=vulkan); Linux uses Vulkan and macOS uses Metal behind
+// a Cocoa window. The engine prefers the GPU backend when the device can be
+// created and falls back to the CPU rasterizer when it cannot start (old GPU,
+// VM, headless machine, no Vulkan loader, no Metal device) or when the device
+// is lost.
 
 #include "core/camera.h"
 #include "core/types.h"
