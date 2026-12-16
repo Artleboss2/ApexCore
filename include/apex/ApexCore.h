@@ -76,10 +76,37 @@ struct Config {
     u32 renderWidth = 640;
     u32 renderHeight = 360;
     u32 entityCapacity = 1024;
-    // The whole engine graph fits in a few megabytes: 4096 entities need
-    // 256 KiB of scene state, geometry and atlas 640 KiB, depth 460 KiB at
-    // 640x360. Asking for 4 MiB leaves room and keeps the process small.
-    usize arenaBytes = 4u * 1024u * 1024u;
+    // Cascaded shadow maps for the strongest directional light.
+    // shadowQuality: 0 off, 1 low (2 cascades, PCF 3x3), 2 medium (3 cascades,
+    // PCF 3x3), 3 high (4 cascades, PCF 5x5).
+    // shadowResolution is the side of one cascade in texels (256..2048).
+    // shadowStaticBake caches the depth pass for a scene that does not move;
+    // it is refreshed automatically when the camera, light or scene changes.
+    u32 shadowResolution = 1024;
+    u32 shadowQuality = 2;
+    bool shadowStaticBake = false;
+    // Post-process, disabled by default so existing scenes keep their look.
+    // bloomQuality/ssaoQuality: 0 off, 1 low, 2 medium, 3 high. SSAO and bloom
+    // run only in the non-MSAA path. Debug views bypass both effects.
+    u32 bloomQuality = 0;
+    u32 ssaoQuality = 0;
+    f32 bloomThreshold = 0.5f;
+    f32 bloomIntensity = 0.75f;
+    f32 ssaoRadius = 0.6f;
+    f32 ssaoStrength = 0.7f;
+    // Fixed data is about 8 MiB: geometry, colour and tangent-space normal
+    // atlases with their mip chains, command buffer and world arrays. On top
+    // come the frame buffers: at 640x360, linear HDR colour 2.7 MiB, f32 depth
+    // 0.9 MiB and a few tens of KiB of FXAA row scratch (FXAA works in place,
+    // no source frame); MSAA 4x needs 4 colour samples (3.7 MiB) and 4 depth
+    // samples (3.7 MiB) instead. Shadow maps add up to 4 f32 depth planes of
+    // resolution^2: 16 MiB at the default 1024, nothing when shadowQuality is 0.
+    // Post-process buffers (half-res SSAO, quarter/eighth bloom, u16 overdraw)
+    // add about 6 B/px, budgeted as 8 B/px (about 7.4 MiB at 1280x720).
+    // The engine raises the arena automatically when the resolution, AA mode,
+    // shadow maps or post buffers need more (about 31 MiB at 640x360, 46 MiB at
+    // 1280x720 with FXAA, shadows and post, 52 MiB with MSAA 4x).
+    usize arenaBytes = 12u * 1024u * 1024u;
 };
 
 class Engine;
@@ -131,6 +158,9 @@ public:
     [[nodiscard]] renderer::PatchScene &patches() noexcept;
 
     void setClearColor(Vec3 rgb) noexcept;
+    // Exposure of the linear HDR pipeline, applied before ACES tone mapping.
+    // 1.0 is the neutral value. APEX_EXPOSURE sets the starting value.
+    void setExposure(f32 exposure) noexcept;
     void setStatus(const char *text) noexcept;
 
     // Restricts the 3D pass to one rectangle of the frame, in back-buffer
