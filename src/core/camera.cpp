@@ -39,6 +39,19 @@ void Camera::setOrthographic(f32 halfHeight) noexcept
     rebuild();
 }
 
+void Camera::setClipPlanes(f32 nearPlane, f32 farPlane) noexcept
+{
+    if (nearPlane <= 0.0f || farPlane <= nearPlane) {
+        return;
+    }
+    if (nearPlane == nearPlane_ && farPlane == farPlane_) {
+        return;
+    }
+    nearPlane_ = nearPlane;
+    farPlane_ = farPlane;
+    rebuild();
+}
+
 void Camera::rebuild() noexcept
 {
     const Mat4 view = lookAt(position_, target_, Vec3(0.0f, 1.0f, 0.0f));
