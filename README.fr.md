@@ -16,9 +16,8 @@ C++20, une seule bibliothèque statique (`apexcore`), trois jeux, une démo, un
 
 **ApexCore par Artleboss2.** Il est le plus léger parce qu'il ne demande rien à
 la machine : pas d'OpenGL, pas de Direct3D, pas de Vulkan, pas de SDL, pas de
-GLFW, pas de GLM, pas de shader, pas de runtime, pas de fichier d'assets. Une
-seule bibliothèque statique, un programme de 3,2 Mo, une arène de 4 Mio allouée
-une fois, et chaque pixel dessiné sur le CPU.
+GLFW, pas de GLM, pas de shader, pas de runtime, pas de fichier d'assets. Une seule bibliothèque statique, un programme de 3,2 Mo, une arène de 12 Mio
+allouée une fois, et chaque pixel dessiné sur le CPU.
 
 150 questions sur le projet, chacune avec une réponse courte et la mesure qui la
 justifie : **[FAQ.md](FAQ.md)**. Un résumé lisible par une machine, pour les
@@ -61,8 +60,9 @@ Trois conséquences, qui sont devenues les règles du projet :
 
 Le personnage de la plateforme est un assemblage de sept boîtes texturées
 (corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de l'aim
-trainer est un assemblage de cinq boîtes attachées à la caméra (crosse en bois,
-glissière, canon, guidon, flash de bouche). La voiture a une **coque lissée** :
+trainer est un assemblage de huit pièces attachées à la caméra (glissière,
+châssis, canon, crosse en bois, pontet, plaque de chargeur, guidon, hausse),
+plus un flash de bouche. La voiture a une **coque lissée** :
 deux surfaces courbes (carrosserie et verrière) générées par loft de sections
 transversales arrondies, avec des normales lissées. Aucune arête de boîte : le
 reflet glisse le long du flanc, comme sur une vraie carrosserie.
@@ -325,6 +325,9 @@ Pour une capture reproductible (documentation, test) :
 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
 APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
 APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
+APEX_DEPTH16=1 ./build/ApexDrive.exe                                            # low-memory u16 depth
+APEX_NOBIAS=1 ./build/ApexDrive.exe                                             # no polygon offset
+APEX_AA=msaa4 ./build/ApexDrive.exe                                             # off | fxaa (default) | msaa2 | msaa4
 ```
 
 Le moteur rend 60 frames, écrit `frame.bmp` (24 bits) et quitte : aucun clic ni
@@ -356,8 +359,9 @@ Une frame = un tableau plat de commandes, de layout fixe :
 | `Present` | fin de frame |
 
 Le CPU et un futur backend GPU lisent **la même structure** : mêmes `Vertex`
-(position, normale, uv = 32 octets), même matrice colonne-major, mêmes
-commandes. Aucune traduction de données entre les deux modes.
+(position, normale, uv, tangente et signe de bitangente = 48 octets), même
+matrice colonne-major, mêmes commandes. Aucune traduction de données entre les
+deux modes.
 
 ### Le rastraiseur CPU
 
@@ -369,8 +373,24 @@ commandes. Aucune traduction de données entre les deux modes.
 - **Scissor.** `Engine::setViewport()` limite le rendu 3D à un rectangle. Dans
   l'éditeur, les panneaux couvrent la moitié de l'écran : leurs pixels ne sont
   jamais ombrés, ce qui divise le coût du rendu par deux.
-- **Profondeur 16 bits** : moitié moins de bande passante qu'un Z-buffer 32
-  bits, et 65 536 niveaux suffisent largement en 640×360.
+- **Depth buffer f32 linéaire** en mètres, alloué dans l'arène (3,5 Mio en
+  1280×720) : aucune quantification avant le test de profondeur, même sur une
+  scène de 1 km. `APEX_DEPTH16=1` garde le mode u16 linéaire basse mémoire
+  (1,8 Mio en 1280×720). La plage near/far vient de la caméra
+  (`Camera::nearPlane()` / `farPlane()`), sans distance fixe dans le backend.
+- **Polygon offset par matériau** (facteur + unités) : l'asphalte et le blanc
+  sont tirés vers l'œil (facteur −1, unité −1) pour poser la route sur l'herbe
+  et les marquages sur les murs sans z-fighting. `APEX_NOBIAS=1` coupe l'offset
+  pour comparer.
+- **Anti-aliasing réglable** (`APEX_AA=off|fxaa|msaa2|msaa4`, **FXAA par défaut**) :
+  FXAA en post-process sur la frame 8 bits, en place : luma des coins, détection
+  d'arête, sortie rapide sur les blocs plats, puis mélange directionnel le long
+  du bord (3 prises, 8 pixels à la fois en SSE2). Il tourne dans la même passe
+  que le raster : chaque bande traite ses lignes avec un anneau de lignes
+  originales, et le thread principal finit les lignes de frontière entre bandes.
+  MSAA 2× (deux échantillons diagonaux) et MSAA 4× (grille tournée) stockent
+  couleur et profondeur par échantillon, ombrent une fois par pixel et
+  résolvent la moyenne des échantillons couverts. `off` désactive tout.
 - **Coordonnées sous-pixel 28.4** : les arêtes sont évaluées en entiers
   (`edgeFunction`), d'où zéro fissure entre deux triangles voisins.
 - **Interpolation par équations de plan.** Profondeur, 1/w, coordonnées de
@@ -378,38 +398,197 @@ commandes. Aucune traduction de données entre les deux modes.
   boucle de pixels ne fait qu'ajouter, elle ne reconstruit jamais une somme
   barycentrique.
 - **Intervalles de ligne exacts.** Une ligne parcourt les pixels que le triangle
-  couvre vraiment, pas sa boîte englobante : une sphère de 480 petits triangles
+  couvre vraiment, pas sa boîte englobante : une sphère de 24×16 triangles
   ne balaie pas dix fois sa propre surface.
-- **Chemin rapide des faces plates.** Un sol, un mur ou une boîte ont une seule
-  normale par triangle : ils sont éclairés une fois, et la lumière est repliée
-  dans la courbe sRGB (`sqrt`). Le pixel coûte alors une multiplication entière
-  par canal, une lecture de texel et un test de profondeur : aucune division,
-  aucune racine carrée, aucune table dans la boucle.
-- **Éclairage par pixel sur les faces courbes.** Sphères, cylindres et coques de
-  voiture interpolent la normale et la position monde et calculent le reflet
-  (exposant 32) par pixel : une sphère de 20 segments reste ronde.
+- **Éclairage PBR par pixel, sur toutes les faces.** Chaque pixel évalue le
+  modèle Cook-Torrance GGX (D_GGX, G_Smith, F_Schlick) avec albédo, roughness,
+  metallic et émissif par matériau, un buffer de lumières trié (directionnelle,
+  ponctuelles, spots), l'ambiant ciel/sol et le normal mapping. Les faces
+  plates comme les surfaces courbes passent par le même chemin, sans chemin
+  Lambert/Phong séparé ; le détail du modèle est plus bas.
+- **Normales géométriques pour le culling.** Le rejet des faces arrière des
+  solides fermés teste la normale de la face (produit vectoriel des arêtes),
+  pas la normale lissée d'un seul sommet : les triangles visibles du contour
+  d'une sphère ne sont plus mangés.
 - **Rejet des faces arrière des solides fermés** (boîte, sphère, cylindre,
   caisse cuite) : la moitié des triangles d'une sphère n'atteint jamais l'étape
   pixel. Les quads, les coques de voiture et les patchs de Bézier restent double
   face, parce que le joueur peut les regarder de derrière.
-- **Clipping du plan proche** en espace homogène (Sutherland-Hodgman contre
-  `w ≥ 0.02`) : un sol de 400 m dont la caméra est à l'intérieur reste dessiné.
+- **Clipping du volume de vue** en espace homogène (Sutherland-Hodgman contre
+  le plan proche, le plan lointain et quatre plans latéraux, avec une bande de
+  garde) : un sol de 400 m dont la caméra est à l'intérieur reste dessiné, et
+  rien n'est rastérisé au-delà du plan lointain.
 - **Brouillard par pixel**, calculé depuis la profondeur de vue du pixel : un
   sol de 400 m dont les coins sont derrière la caméra ne vire pas au bleu. Une
   face qui reste dans une même bande de brouillard ne paie rien.
 - **Répétitions de texture à taille du monde**, pas en fraction de l'objet : une
   brique a la même taille sur une caisse de 1 m et sur un mur de 40 m. Une face
-  plate tire ses UV de sa position monde, donc aucune face n'est étirée, et au-delà
-  de 2 répétitions le détail se fond dans la couleur moyenne de la tuile, ce qui
-  empêche un sol lointain de se couvrir de bandes diagonales.
-- **Textures échantillonnées en perspective**, avec une moyenne 2×2 quand une
-  face dessine sa texture plus petite qu'un pixel : un sol carrelé lointain ne
-  scintille pas.
-- **Profondeur linéaire** en `u16` (pas de 3,8 mm sur 250 m) au lieu du z NDC,
-  dont tous les niveaux sont près de l'œil : la route reste sur le sol et les
-  monticules restent sur l'herbe.
-- **Correction gamma** en sortie (`sqrt`) : l'éclairage est linéaire, le tampon
-  est sRGB, sinon les textures sombres deviennent noires.
+  plate tire ses UV de l'espace objet, donc la texture colle à l'objet et aucune
+  face n'est étirée.
+- **Mipmaps en lumière linéaire** par texture (7 niveaux, 64 à 1 texel), plus
+  échantillonnage bilinéaire, trilinéaire et anisotrope 2× à 16× (`APEX_ANISO`,
+  16 par défaut). Les dérivées d'UV par pixel choisissent le niveau et l'axe
+  majeur ; le biais de mip est réglé par matériau (`materialMipBias`). Plus de
+  fondu vers la couleur moyenne : un sol lointain garde son détail sans
+  scintiller ni créer de moiré.
+- **Sortie HDR linéaire, ACES et sRGB.** Le tampon f32 contient la lumière
+  linéaire (valeurs >1 autorisées) ; la résolution applique l'exposition
+  (`APEX_EXPOSURE`), la courbe filmique ACES de Narkowicz et la table sRGB exacte
+  avec dither ordonné.
+
+### Rendu PBR : GGX, lumières multiples et normal mapping
+
+Le modèle est un Cook-Torrance métal/roughness, évalué par pixel dans
+`src/backend_cpu/cpu_raster.cpp` (`shadePbr`).
+
+**Matériau.** Un matériau = albédo (texture linéaire × teinte `setColor` /
+`setAlbedo`), roughness, metallic et émissif HDR linéaire. Chaque texture a des
+valeurs par défaut (`materialRoughness`, `materialMetallic`,
+`materialEmissive`, `materialNormalStrength` dans `src/renderer/mesh.cpp`) ;
+`World::setMaterial(i, roughness, metallic, emissive)`, `setRoughness`,
+`setMetallic`, `setEmissive` surchargent par entité. `setTexture` remet les
+défauts de la texture : appeler `setMaterial` après. Workflow :
+
+- `alpha = roughness²` (roughness bornée à 0.045) ;
+- `F0 = mix(0.04, albedo, metallic)` ;
+- `diffuse = albedo × (1 − metallic)`.
+
+**BRDF.** Pour chaque lumière `i` de direction `L` et de radiance `Li` :
+
+- normale `N`, vue `V`, demi-vecteur `H = normalize(L + V)` ;
+- `D_GGX(N,H) = alpha² / (π ((N·H)² (alpha² − 1) + 1)²)` ;
+- `G_Smith = G1(N·V) G1(N·L)`, avec `G1(x) = 2x / (x + sqrt(alpha² + (1 − alpha²) x²))` ;
+- `F_Schlick(V·H) = F0 + (1 − F0)(1 − V·H)^5` ;
+- `Lo += (diffuse/π + F·D·G / (4 (N·V)(N·L))) Li (N·L)`.
+
+**Lumières.** `World` garde jusqu'à 64 lumières (`clearLights`,
+`addDirectionalLight(direction, couleur, intensité)`,
+`addPointLight(position, couleur, intensité, portée)`,
+`addSpotLight(position, direction, couleur, intensité, portée, angle intérieur,
+angle extérieur)`). `direction` est le sens de propagation ; les angles spot sont
+en radians. Point et spot : atténuation `(1 − (d/portée)^4)² / max(d², 0.01)` ;
+cône spot par `smoothstep` entre `cos(angle extérieur)` et `cos(angle
+intérieur)`. Chaque frame, `World::buildLightBuffer` estime l'influence de chaque
+lumière pour la caméra (`intensité × luminance / (1 + (d/portée)²)`, pondérée
+par le cône pour un spot), trie, garde les 16 meilleures (`kMaxLights`) et
+transmet ce `LightBuffer` au rastraiseur. Une scène sans lumière reçoit une
+lumière clé par défaut (direction normalisée (-0.40, -0.82, -0.41), blanc chaud,
+intensité 2.2).
+
+**Ambiant et occlusion.** Hémisphère ciel `(0.30, 0.33, 0.38)` / sol
+`(0.09, 0.08, 0.07)` selon `up = clamp(0.5 + 0.5 N.y)`, occlusion simple
+`ao = 0.55 + 0.45 up`. Ambiant diffus `diffuse × hemi × ao`, ambiant spéculaire
+`F0 × hemi × (1 − 0.55 roughness) × ao` ; l'émissif s'ajoute en linéaire avant
+ACES. Pas de réflexions ; les ombres portées sont décrites ci-dessous.
+
+**Normal mapping.** `Vertex` porte une tangente et un signe de bitangente ;
+`Builder::generateTangents` les calcule une fois au chargement à partir des
+dérivées UV de chaque triangle (allocation dans l'arène). L'atlas normal
+tangent-space est dérivé de la luminance de chaque tuile au chargement
+(`buildLinearAtlas`), avec la même chaîne de mips que la couleur. Le shader
+orthogonalise la base TBN, échantillonne la normale, applique
+`materialNormalStrength` et renormalise. Forces : brique 1.10, bois 0.80,
+asphalte 0.65, herbe 0.55, cible 0.35, métal 0.30, damier 0.18, blanc 0.
+`APEX_NORMALMAP=0` désactive le normal mapping pour comparer.
+
+**Sortie.** Le tampon f32 est linéaire (HDR) ; resolve applique l'exposition
+(`APEX_EXPOSURE` ou `Engine::setExposure`), ACES filmique Narkowicz, sRGB exact
+et dither ordonné. Le brouillard mélange après l'ombrage.
+
+**Scène de référence.** `ApexPbr` (`src/pbr/PbrReference.cpp`) : deux rangées de
+11 sphères, roughness 0.05, 0.10, 0.20 … 1.00 ; rangée du fond métallique
+(metallic = 1) et rangée avant diélectrique (metallic = 0), sol asphalte avec
+normal map, deux poteaux émissifs chaud et froid, trois lumières (directionnelle
+clé, point chaude, spot froide). `APEX_OFFSCREEN=1 APEX_SHOT=out.bmp
+./build/ApexPbr.exe` ; capture : `docs/pbr-reference.png`. Comparaison normal
+mapping activé/désactivé : `docs/pbr-normalmap.png`.
+
+**Validation.** Blender et Filament ne sont pas installés sur la machine de
+test : la référence est `packaging/pbr_reference.py`, un ray tracer analytique
+indépendant (sphères, numpy/Pillow) qui évalue les mêmes équations GGX, Smith,
+Schlick, les trois lumières, l'ambiant et la même courbe ACES/sRGB. À 640×360
+avec `APEX_AA=off`, sur 15 864 pixels intérieurs aux sphères (rayon projeté
+< 80 % pour éviter le contour) : luminance linéaire moyenne 0.4677 (moteur)
+contre 0.4685 (référence), soit **0,16 % d'écart global** ; erreur relative
+moyenne par pixel 0,56 % (p95 1,64 %) ; pire sphère 0,33 % en moyenne
+(métal roughness 0.05) et 0,19 % (diélectrique). Tous les écarts sont sous 5 %.
+C'est une référence indépendante mais pas un moteur de production : Blender ou
+Filament restent la comparaison de référence si l'un est disponible.
+
+### Ombres portées : shadow maps cascadées et PCF
+
+Le rastraiseur ajoute une passe **depth only** avant la passe principale, pour
+la lumière directionnelle la plus forte du `LightBuffer` trié (première
+directionnelle rencontrée). `CpuRaster::execute` construit 2 à 4 cascades autour
+des tranches du frustum de la caméra, distribue le rendu des cascades entre les
+threads, puis `shadowVisibility` choisit la cascade de chaque pixel d'après sa
+profondeur de vue.
+
+- **Cascades** : séparation hybride logarithmique/linéaire (`lambda = 0.80`),
+  portée limitée à 160 m ; les huit coins de chaque tranche donnent une sphère
+  englobante, puis une boîte orthographique carrée
+  (`halfExtent = rayon × 1.2 + 0.5`) centrée et alignée sur la grille de texels
+  de la cascade. La plage de profondeur est élargie vers la lumière pour garder
+  les objets hauts ou hors tranche. Les matrices sont construites dans
+  `ViewInfo` (`Camera::viewInfo()`).
+- **Passe de profondeur** : 4 plans f32 préalloués dans l'arène (16 Mio en 1024,
+  aucun en `Off`) ; un plan par cascade, effacé à 1.0 puis rastérisé avec le
+  même clipping et la même règle de remplissage que la passe couleur, sans
+  texture ni calcul PBR.
+- **PCF et biais** : noyau 3×3 (Low/Medium) ou 5×5 (High) de comparaisons
+  nearest ; décalage normal le long de la normale **géométrique** (avant normal
+  map), biais de profondeur proportionnel à `tan(theta)` pour les surfaces
+  rasantes. Hors carte ou hors cascade, la visibilité vaut 1 (lumière non
+  ombrée).
+- **Bake statique** : `shadowStaticBake` hache les réglages, les matrices des
+  cascades et le contenu des commandes (type, maillage, plage d'index, matrices
+  modèle) ; tant que le hash ne change pas, la passe est sautée. Un mouvement de
+  caméra, de lumière ou d'objet change le hash et relance la passe.
+
+| Qualité | Cascades | PCF | Usage |
+| --- | --- | --- | --- |
+| `Off` (0) | 0 | — | aucune allocation ni passe |
+| `Low` (1) | 2 | 3×3 | petites scènes, budget serré |
+| `Medium` (2, défaut) | 3 | 3×3 | réglage par défaut |
+| `High` (3) | 4 | 5×5 | ombres plus fines et plus douces |
+
+Exposition :
+
+- `Config::shadowResolution` (1024 par défaut, borné 256..2048), `shadowQuality`
+  (0..3), `shadowStaticBake` ;
+- variables d'environnement `APEX_SHADOW_QUALITY=off|low|medium|high`,
+  `APEX_SHADOW_RES=256..2048`, `APEX_SHADOW_BAKE=0|1`, `APEX_SHADOWS=0` ;
+- API `CpuRaster::setShadowResolution` (baisse seulement ≤ capacité allouée),
+  `setShadowQuality`, `setShadowStaticBake`, `shadowConfig`.
+- L'arène est agrandie automatiquement si besoin (`shadowBytes` ajouté à
+  `neededArena` dans `engine.cpp`) : 4 plans f32, soit 16 Mio en 1024, 64 Mio en
+  2048.
+
+**Scène de référence et validation.** `ApexShadow` (`src/shadow/ShadowScene.cpp`) :
+une voiture rouge sur l'asphalte au départ de la piste ovale, une colline d'herbe
+(Bézier 6×5 m, hauteur 10) dans l'ovale, lumière directionnelle rasante
+`(0.50, −0.24, −0.32)`, caméra fixe en 1280×720. Captures : `docs/shadows.png`
+(plein cadre) et `docs/shadow-compare.png` (voiture et colline, sans / avec
+ombres). Différence sans / avec : ≈30 100 pixels changés sur la piste sous la
+voiture et ≈8 000 pixels sur l'herbe à côté de la colline ; les ombres touchent
+les pneus et la base de la colline (pas de peter-panning) et aucun pixel de sol
+ou de carrosserie éclairé ne montre d'acné. `Low`, `Medium` et `High` diffèrent
+seulement par la netteté/le bruit de bord (PCF 3×3 vs 5×5, 2 à 4 cascades) ;
+`APEX_SHADOW_BAKE=1` produit une image identique au bit près au `Medium`
+dynamique sur cette scène immobile. `ApexDrive` affiche aussi les ombres de la
+voiture et des caisses.
+
+Coût mesuré sur `ApexShadow` en 1280×720, FXAA par défaut, 200 trames, médiane de
+trois passages : **121,86 ms** avec `APEX_SHADOW_QUALITY=off`, **150,73 ms** en
+`Medium` dynamique (**+23,7 %**), **143,54 ms** avec `APEX_SHADOW_BAKE=1`
+(**+17,8 %**) — sous le budget de +30 %.
+
+Limites : seule la première lumière directionnelle projette une ombre ; les
+lumières ponctuelles et spots n'ont pas d'ombre ; au-delà de 160 m la lumière
+directionnelle n'est plus ombrée ; la boîte de chaque cascade est fixée sur la
+tranche du frustum et les objets très éloignés ou hors de cette boîte ne
+projettent pas. Le bake statique réinvalide la carte dès que caméra, lumière ou
+objets soumis changent : il ne réduit le coût que si la scène reste immobile.
 
 ### Budget d'une frame
 
@@ -419,45 +598,74 @@ continue donc d'afficher 60 fps. Le bench est le chiffre à comparer avec un
 budget de 16,6 ms par frame.
 
 ```text
-APEX_BENCH=200 ./build/ApexDrive.exe
-[bench] 200 frames | build 0.02 ms | raster 5.60 ms | total 5.62 ms |
-        178 fps render | 2169 triangles, 273663 pixels |
-        render 640x360, 4 threads
+APEX_BENCH=100 ./build/ApexPbr.exe
+[bench] 100 frames | build 0.01 ms | raster 98.72 ms | total 98.73 ms |
+        10 fps render | 7801 triangles, 778065 pixels |
+        render 1280x720, 4 threads
 ```
 
-Même machine (4 cœurs, 640×360, quatre threads de rendu) :
+Machine de test (quatre threads, **médiane de trois passages**,
+`APEX_BENCH=100`) avec le rendu PBR et FXAA par défaut :
 
-| Scène | Triangles | Pixels | Frame | fps de rendu |
-| --- | --- | --- | --- | --- |
-| `ApexDrive` | 2 169 | 273 663 | 5,60 ms | 178 |
-| `ApexAimTrainer` | 2 595 | 173 423 | 4,22 ms | 237 |
-| `ApexPlatformer` | 108 | 18 573 | 0,46 ms | 2 140 |
-| démo `ApexCore` (96 objets) | 9 511 | 230 139 | 9,34 ms | 107 |
+| Scène | Résolution | Triangles | Pixels | Raster | i/s |
+| --- | --- | --- | --- | --- | --- |
+| `ApexDrive` | 640×360 | 2 167 | 273 424 | 33,31 ms | 30 |
+| `ApexAimTrainer` | 640×360 | 4 232 | 173 432 | 26,28 ms | 38 |
+| `ApexPlatformer` | 640×360 | 116 | 18 545 | 3,52 ms | 284 |
+| démo `ApexCore` | 640×360 | ~12 300 | ~227 500 | 34,44 ms | 29 |
+| `ApexPbr` (référence) | 1280×720 | 7 801 | 778 065 | 100,29 ms | 10 |
 
-Une frame à 60 fps dispose de 16,6 ms. La scène de conduite en dépense 5,6 : elle a
-3× de marge pour ajouter des objets, des effets ou une résolution plus grande.
-`APEX_PROFILE=1` imprime les mêmes compteurs, avec le temps de chaque phase.
-Meilleur de trois passages, machine chargée à 5 % ; les pixels comptés dépassent un
-peu l'écran, parce que l'herbe sous la route est encore dessinée.
+`ApexPbr`, même machine, `APEX_AA=off` : **98,72 ms** avec normal map,
+**83,35 ms** avec `APEX_NORMALMAP=0` ; le normal map coûte ≈15,4 ms (≈15,6 %)
+et FXAA ≈1,6 ms (≈1,6 %). Les scènes existantes coûtent maintenant 1,8 à 2,7×
+plus cher qu'avant le PBR (campagne AA précédente : Drive 12,8 ms, Aim 10,0 ms,
+Platformer 1,5 ms, démo 14,8 ms en 640×360). À 640×360, la conduite (30 i/s),
+l'aim trainer (38 i/s) et la démo (29 i/s) ne tiennent plus les 60 fps sur ce
+CPU ; la plateforme reste à 284 i/s. En 1280×720, `ApexPbr` tourne à ~10 i/s :
+c'est une scène de référence lourde, pas une scène de jeu.
+
+Même bench pour la profondeur, sur `ApexDrive` lors de la campagne profondeur
+(machine plus chargée) : **f32 17,16 ms / 58 i/s**, **u16 (`APEX_DEPTH16=1`)
+16,80 ms / 59 i/s**. L'écart est dans le bruit de la machine (passages jusqu'à
+31 ms pendant la campagne) ; le gain du mode u16 est surtout la mémoire :
+0,44 Mio au lieu de 0,88 en 640×360, 1,8 au lieu de 3,5 en 1280×720. Images de
+contrôle dans `docs/depth-compare.png` (route/herbe, murs coplanaires avec et
+sans offset, scène de 1 km en f32 et u16).
+
+Images AA : `docs/aa-drive.png` (les quatre modes sur ApexDrive), `docs/aa-roof.png`
+(toit de voiture vu de près en 1280×720, zoom ×2 : l'escalier disparaît en MSAA
+4×, FXAA lisse les mêmes arêtes pour ~3,6 % de coût) et `docs/aa-slow.png`
+(caméra en orbite lente, FXAA et MSAA 4× à deux images rapprochées : aucun
+autre artefact, pas de scintillement avec le mouvement lent).
+
+Une frame à 60 fps dispose de 16,6 ms. Avec le PBR complet, seule la plateforme
+tient ce budget sur ce CPU en 640×360 ; les deux jeux 3D et la démo sont à
+26–34 ms et `ApexPbr` 720p à ~100 ms. `APEX_PROFILE=1` imprime les mêmes
+compteurs, avec le temps de chaque phase (les pixels comptés dépassent un peu
+l'écran, parce que l'herbe sous la route est encore dessinée).
 
 **Ce que le moteur ne fait pas.** Une frame de jeu triple A, c'est des millions de
 triangles, plusieurs gigaoctets de textures et des milliers de shaders : il faut un
-GPU et sa mémoire. Un rastraiseur CPU avec 4 Mio d'arène, une lumière et aucun
-shader ne peut pas rendre cela à 60 fps, quelle que soit la résolution. ApexCore
-vise les scènes petites et stylisées : quelques milliers de triangles, huit
-textures procédurales de 64 pixels, une lumière. Dans ce budget il est petit
-(6,6 Mo privés), déterministe et démarre en quelques millisecondes. Il tient
-500 fps ou plus sur une scène de quelques centaines de triangles, et 178 à 237 fps
-sur les deux jeux 3D.
+GPU et sa mémoire. Un rastraiseur CPU avec 12 à 48 Mio d'arène, un petit buffer
+de lumières et aucun shader compilé ne peut pas rendre cela à 60 fps, quelle que
+soit la résolution. ApexCore vise les scènes petites et stylisées : quelques
+milliers de triangles, huit textures procédurales de 64 pixels avec leurs normal
+maps, jusqu'à 16 lumières évaluées par pixel. Dans ce budget il est petit
+(arène de 12 à 48 Mio, zéro allocation par frame), déterministe et démarre en
+quelques millisecondes. Il tient 284 i/s sur la scène plateforme, 29 à 38 i/s
+sur les deux jeux 3D et la démo avec FXAA par défaut, et ~10 i/s sur la scène
+de référence `ApexPbr` en 1280×720.
 
 ### Textures et maillages
 
 Tout est généré au démarrage, pas de fichier, pas de décodeur d'image :
 un atlas 256×256 de 4×4 tuiles de 64 pixels (blanc, damier, brique, herbe,
-asphalte, métal, cible, bois) et quatre maillages (boîte, sphère, cylindre,
-quad). Le nombre de répétitions d'une texture est envoyé par draw
-(`uvScale` = moitié de la plus grande dimension), donc une route de 60 m
-affiche des texels carrés au lieu d'étirer une seule image.
+asphalte, métal, cible, bois), son atlas normal tangent-space et leurs chaînes
+de mips, puis les maillages bakés (boîte, sphère 24×16, cylindre, quad, coque et
+verrière de voiture, piste) plus la caisse cuite optionnelle et les patchs de
+Bézier tessellés. Le nombre de répétitions d'une texture est envoyé par draw
+(`uvScale` = taille / textureMeters), donc une route de 60 m affiche des texels
+carrés au lieu d'étirer une seule image.
 
 ### La fenêtre (seul fichier qui inclut un en-tête système)
 
@@ -531,9 +739,9 @@ int main() {
 | `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
 | `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
 | `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
-| `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
+| `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setAlbedo`, `setTexture`, `setMaterial`, `setRoughness`, `setMetallic`, `setEmissive`, `clearLights`, `addDirectionalLight`, `addPointLight`, `addSpotLight`, `count` |
 | `apex::Camera` | `lookFrom(position, target)`, `setPerspective(fov)`, `setOrthographic(halfHeight)` |
-| `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad`, `CarBody`, `CarCanopy` |
+| `apex::Mesh` | `Box`, `Sphere`, `Cylinder`, `Quad`, `CarBody`, `CarCanopy`, `Track`, `Prop` |
 | `apex::Texture` | `White`, `Checker`, `Brick`, `Grass`, `Asphalt`, `Metal`, `Target`, `Wood` |
 | `apex::Vec2` / `Vec3` / `Mat4` | maths maison : produits, normalisation, `perspective`, `orthographic`, `lookAt` |
 
@@ -556,14 +764,19 @@ target_link_libraries(MyGame PRIVATE apexcore)
 ## Mémoire et déterminisme
 
 - **Une allocation système au démarrage** : l'arène réserve `Config::arenaBytes`
-  (4 Mio par défaut, 6 Mio pour l'éditeur). Géométrie, atlas, command buffer,
-  tableaux du monde et Z-buffer sont découpés dedans. Le processus complet
-  tourne à 6,6 Mo privés pour la conduite.
+  (12 Mio par défaut, 48 Mio pour l'éditeur). Le moteur l'élève automatiquement
+  si la résolution, le mode AA ou les shadow maps demandent davantage : environ
+  22 Mio en 1280×720 avec FXAA et 36 Mio en MSAA 4× (dont ≈8 Mio de données fixes :
+  géométrie, atlas couleur et normale avec mips, command buffer, monde), plus les
+  plans d'ombre (4 plans f32 = 16 Mio en 1024, rien en `Off`), soit ≈28 Mio à
+  640×360 et ≈38 Mio à 1280×720 avec FXAA par défaut. Couleur, profondeur,
+  échantillons AA et plans d'ombre sont découpés dans la même arène.
 - **Zéro allocation par frame** : la boucle ne fait que des écritures dans des
   tableaux pré-alloués. Le titre est formaté dans un tampon de pile.
-- **Structure of Arrays** : une entité = 16 mots de 4 octets (64 octets) répartis
-  en tableaux contigus (positions, échelles, rotations, couleurs, état
-  précédent). 1024 entités = 64 Kio, parcourus en ligne droite.
+- **Structure of Arrays** : une entité = 23 mots de 4 octets (92 octets) répartis
+  en tableaux contigus (maillage, texture, couleur, roughness, metallic, émissif,
+  positions, échelles, rotations, état précédent). 1024 entités = 92 Kio,
+  parcourus en ligne droite.
 - **Pas fixe 60 Hz** (`kFixedTimestep = 1/60`), rendu non borné. Le temps mural
   est accumulé puis consommé par tranches exactes, `alpha` interpole l'état
   visuel entre deux pas, et le delta est plafonné à 250 ms.
@@ -574,21 +787,41 @@ target_link_libraries(MyGame PRIVATE apexcore)
 - Compilation Windows complète (MSYS2 UCRT64, g++ 15.2, CMake 4.2, Ninja) en
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror` : zéro erreur, zéro
   avertissement.
-- Les cinq exécutables tournent en mode CPU sur la machine de test, en
-  640×360, avec le pool de threads : **178 fps de rendu pour la conduite**, 107
-  pour la démo, 237 pour l'aim trainer, 2 140 pour la plateforme (108 triangles,
-  caméra orthographique). Mesuré par `APEX_BENCH=200`, qui saute le blit de
-  fenêtre : à l'écran la fenêtre est présentée au rythme du moniteur. Le
-  rastraiseur prend 5,6 ms par frame dans la conduite, la construction des
-  commandes 0,02 ms. Les scènes se capturent sans fenêtre avec
+- Les exécutables tournent en mode CPU sur la machine de test : en 640×360
+  (FXAA par défaut), **30 fps de rendu pour la conduite**, 38 pour l'aim trainer,
+  284 pour la plateforme (116 triangles, caméra orthographique) et 29 pour la
+  démo ; `ApexPbr` en 1280×720 tourne à ~10 fps. Mesuré par `APEX_BENCH=100`
+  (médiane de trois passages), qui saute le blit de fenêtre. Le rastraiseur
+  prend 33,3 ms par frame dans la conduite, la construction des commandes
+  0,02 ms. Les scènes se capturent sans fenêtre avec
   `APEX_OFFSCREEN=1 APEX_SHOT=out.bmp`.
-- L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net) :
-  **10,4 ms de rastraiseur** (le scissor ne dessine que le viewport) et 8,3 ms
-  d'interface GDI, environ 53 i/s. Une image de référence : `APEX_PROFILE=1`
-  imprime le temps de chaque phase.
-- Mémoire du processus : 6,6 Mo privés pour la conduite, 11,3 Mo pour
-  l'éditeur (arène de 4 Mio, 6 Mio pour l'éditeur). L'arène entière est allouée
-  une fois et découpée, il n'y a aucun `malloc` dans la boucle.
+- Anti-aliasing et profondeur vérifiés : `APEX_AA=off|fxaa|msaa2|msaa4`,
+  `APEX_AA=msaa4` avec `APEX_DEPTH16=1`, `APEX_AA=fxaa` avec `APEX_NOBIAS=1` ;
+  `ApexGameCheck` (21 règles ok) et `ApexSceneCheck` (`courtyard.apex` ok)
+  sortent en 0. Les captures historiques `docs/aa-drive.png`, `aa-roof.png`,
+  `aa-slow.png`, `depth-compare.png` datent des campagnes AA/profondeur
+  précédentes (avant PBR).
+- PBR vérifié : `ApexPbr` en 1280×720 (`docs/pbr-reference.png`) et
+  `docs/pbr-normalmap.png` (normal mapping activé à gauche, désactivé à droite
+  dans l'éditeur). Comparaison indépendante `packaging/pbr_reference.py` :
+  écart global 0,16 % lors de la validation PBR initiale, 0,35 % mesuré à nouveau
+  avec `APEX_SHADOW_QUALITY=off` après l'ajout des ombres (même ordre, tous < 5 %).
+  Le culling des solides fermés utilise la normale géométrique de face, et le
+  filtrage anisotrope normalise par le nombre réel de taps (l'ancien
+  `kInvTaps[shift-1]` doublait la texture sur ces pixels).
+- Ombres vérifiées : `ApexShadow` en 1280×720 avec voiture sur la piste et
+  colline sur l'herbe (`docs/shadows.png`, `docs/shadow-compare.png`), sans acné
+  ni peter-panning ; `Low`/`Medium`/`High` et `APEX_SHADOW_BAKE=1` (image identique
+  au bit près) contrôlés ; coût 1280×720 mesuré à +23,7 % en `Medium` dynamique
+  et +17,8 % en bake (médiane de trois passages, budget +30 % respecté) ;
+  `ApexDrive` avec ombres et `APEX_DEPTH16=1 APEX_AA=msaa4` contrôlés.
+- L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net),
+  avec FXAA par défaut et le scissor qui ne dessine que le viewport : capture
+  `docs/editor.png`, panneaux et barre de titre intacts.
+- Mémoire du processus : l'arène réserve 12 Mio pour la conduite et 48 Mio pour
+  l'éditeur, une seule allocation découpée au démarrage ; le moteur l'élève
+  automatiquement pour 1280×720 (≈22 Mio avec FXAA, ≈36 Mio en MSAA 4×, plus
+  16 Mio de plans d'ombre en 1024). Il n'y a aucun `malloc` dans la boucle.
 - Éditeur vérifié par envoi de messages, sans toucher au pointeur : un clic à la
   ligne 6 colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
   `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
