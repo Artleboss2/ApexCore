@@ -21,8 +21,8 @@ namespace {
 // widening the Window interface. Offscreen runs keep it null.
 void *g_activeHwnd = nullptr;
 
-constexpr const wchar_t *kClassName = L"ApexCoreWindow";
-constexpr const wchar_t *kWindowTitle = L"ApexCore";
+constexpr const wchar_t *kClassName = L"RenderbudWindow";
+constexpr const wchar_t *kWindowTitle = L"Renderbud";
 
 LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
@@ -30,7 +30,7 @@ LRESULT CALLBACK windowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 // message box instead of disappearing without a word.
 void reportStartupFailure() noexcept
 {
-    MessageBoxW(nullptr, L"ApexCore could not open its window.", L"ApexCore",
+    MessageBoxW(nullptr, L"Renderbud could not open its window.", L"Renderbud",
                 MB_OK | MB_ICONERROR);
 }
 
