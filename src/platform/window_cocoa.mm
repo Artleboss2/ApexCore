@@ -673,7 +673,7 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
                 layer.contentsScale = win.backingScaleFactor;
                 layer.drawableSize = CGSizeMake(static_cast<CGFloat>(width_) * win.backingScaleFactor,
                                                 static_cast<CGFloat>(height_) * win.backingScaleFactor);
-                layer.autoResizeDrawable = YES;
+                
                 view.layer = layer;
                 win.contentView = view;
                 [win setAcceptsMouseMovedEvents:YES];
