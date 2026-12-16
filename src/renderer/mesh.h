@@ -15,12 +15,15 @@ class ArenaAllocator;
 
 namespace apex::renderer {
 
-// One vertex. Position, normal and texture coordinates: 32 bytes, shared by the
-// CPU rasterizer and the native GPU backends.
+// One vertex. Position, normal, texture coordinates and a generated tangent
+// frame (tangent + bitangent sign), shared by the CPU rasterizer and the native
+// GPU backends.
 struct Vertex {
     Vec3 position;
     Vec3 normal;
     Vec2 uv;
+    Vec3 tangent{1.0f, 0.0f, 0.0f};
+    f32 tangentSign = 1.0f;
 };
 
 // Where a mesh lives inside the global vertex and index arrays.
@@ -97,6 +100,25 @@ struct Geometry {
 // renderer uses it to turn a box size into a texture repeat count, so a brick
 // wall keeps brick-sized bricks whatever its size.
 f32 textureMeters(TextureId texture) noexcept;
+
+// Per-material mip bias, in mip levels. Negative keeps a material crisp
+// (brick, checker), positive softens it (grass, asphalt) to avoid sparkle.
+// Adjust this table to tune sharpness per material.
+f32 materialMipBias(TextureId texture) noexcept;
+
+// Per-material polygon offset: depth offset = factor * depth slope + units *
+// depth step. Negative values pull the material toward the eye (road on grass,
+// white markers on a wall), positive values push it away.
+void materialPolygonOffset(TextureId texture, f32 &factor, f32 &units) noexcept;
+
+// Default PBR parameters of each material (metallic/roughness workflow).
+// World entities start from the texture defaults and can override them with
+// World::setMaterial(); normal strength picks how much of the tangent-space
+// normal atlas is applied.
+f32 materialRoughness(TextureId texture) noexcept;
+f32 materialMetallic(TextureId texture) noexcept;
+Vec3 materialEmissive(TextureId texture) noexcept;
+f32 materialNormalStrength(TextureId texture) noexcept;
 
 // Atlas lookup for the native GPU backends that bind one texture.
 [[nodiscard]] inline u32 atlasUv(u32 textureId, f32 u, f32 v) noexcept
