@@ -1,5 +1,5 @@
 // The payload travels inside the setup executable as one RCDATA resource, and
-// the setup itself carries the ApexCore icon.
+// the setup itself carries the Renderbud icon.
 // build_installer.sh writes payload.apxb into build/, then windres packs the two
 // together.
 #include <windows.h>
