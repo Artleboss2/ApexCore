@@ -1,4 +1,4 @@
-// ApexCore prop: a wooden crate, parametric.
+// Renderbud prop: a wooden crate, parametric.
 //
 // This file is the source of models/crate.stl. Open it in the Forgent3D
 // OpenSCAD viewer to change a size and export a new STL:
