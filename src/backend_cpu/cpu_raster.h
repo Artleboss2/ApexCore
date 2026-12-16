@@ -563,6 +563,93 @@ struct PostConfig {
     f32 ssaoStrength = 0.7f;
 };
 
+// Counters of the Hi-Z occlusion culling pass of one frame.
+struct OcclusionStats {
+    u32 occluderDraws = 0;
+    u32 occluderTriangles = 0;
+    u32 testedDraws = 0;
+    u32 culledDraws = 0;
+    u32 keptDraws = 0;
+    u64 testedTriangles = 0;
+    u64 culledTriangles = 0;
+    u32 hiZWidth = 0;
+    u32 hiZHeight = 0;
+    u32 hiZLevels = 0;
+};
+
+// One culling box in full-resolution screen coordinates, for the debug view.
+struct OcclusionBox {
+    i32 x0 = 0;
+    i32 y0 = 0;
+    i32 x1 = -1;
+    i32 y1 = -1;
+    u8 state = 0;  // 1 = occluder, 2 = kept occludee, 3 = culled occludee
+};
+
+// Software occlusion culling with a low-resolution depth buffer and a Hi-Z
+// pyramid. The implementation lives in src/renderer/renderer.cpp; the CPU
+// rasterizer feeds it the frame commands and skips the culled draws.
+class OcclusionCuller {
+public:
+    OcclusionCuller() = default;
+    ~OcclusionCuller();
+    OcclusionCuller(const OcclusionCuller &) = delete;
+    OcclusionCuller &operator=(const OcclusionCuller &) = delete;
+
+    void cull(const renderer::RenderCommand *commands, u32 count,
+              const renderer::Geometry &geometry, const ViewInfo &view, u32 width,
+              u32 height) noexcept;
+    void reset() noexcept;
+
+    [[nodiscard]] const u8 *culled() const noexcept { return culled_; }
+    [[nodiscard]] const OcclusionBox *boxes() const noexcept { return boxes_; }
+    [[nodiscard]] u32 boxCount() const noexcept { return count_; }
+    [[nodiscard]] OcclusionStats stats() const noexcept { return stats_; }
+
+private:
+    static constexpr u32 kMaxLevels = 16;
+    static constexpr u32 kMaxOccluders = 32;
+
+    [[nodiscard]] bool rectOccluded(u32 x0, u32 x1, u32 y0, u32 y1,
+                                    f32 limit) const noexcept;
+    [[nodiscard]] bool localBounds(const renderer::RenderCommand &command,
+                                   const renderer::Geometry &geometry, Vec3 &outMin,
+                                   Vec3 &outMax) noexcept;
+
+    u8 *culled_ = nullptr;
+    u32 culledCap_ = 0;
+    OcclusionBox *boxes_ = nullptr;
+    u32 boxCap_ = 0;
+    u32 count_ = 0;
+    f32 *hiZ_ = nullptr;
+    usize hiZCap_ = 0;
+    u32 hiZWidth_ = 0;
+    u32 hiZHeight_ = 0;
+    u32 hiZLevels_ = 0;
+    u32 levelOffset_[kMaxLevels]{};
+    u32 levelWidth_[kMaxLevels]{};
+    u32 levelHeight_[kMaxLevels]{};
+    u32 occluderIndex_[kMaxOccluders]{};
+    f32 occluderArea_[kMaxOccluders]{};
+    u32 occluderCount_ = 0;
+    struct CullInfo {
+        f32 x0 = 0.0f;
+        f32 x1 = -1.0f;
+        f32 y0 = 0.0f;
+        f32 y1 = -1.0f;
+        f32 zNear = 0.0f;
+        u8 valid = 0;
+        u8 fullyInside = 0;
+    };
+    CullInfo *info_ = nullptr;
+    u32 infoCap_ = 0;
+    f32 meshMin_[renderer::kMeshCount][3]{};
+    f32 meshMax_[renderer::kMeshCount][3]{};
+    u64 meshKey_[renderer::kMeshCount]{};
+    bool meshValid_[renderer::kMeshCount]{};
+    OcclusionStats stats_{};
+};
+
 class CpuRaster {
 public:
     CpuRaster() = default;
@@ -620,6 +707,9 @@ public:
         Roughness = 6,
         Overdraw = 7,
         Wireframe = 8,
+        // Scene with the occlusion culling bounding boxes drawn on top:
+        // blue = occluder, green = tested and kept, red = culled.
+        Occlusion = 9,
     };
     void setDebugView(DebugView view) noexcept { debugView_ = view; }
 
@@ -641,6 +731,12 @@ public:
     [[nodiscard]] renderer::ShadowConfig shadowConfig() const noexcept;
     [[nodiscard]] u32 shadowMapCount() const noexcept { return shadowMapCount_; }
 
+    // Software occlusion culling with a Hi-Z hierarchy. Enabled by default;
+    // APEX_OCCLUSION=0 turns it off for comparisons and APEX_DEBUG_VIEW=occlusion
+    // selects the debug view without touching the engine front-end.
+    void setOcclusionEnabled(bool enabled) noexcept { occlusionEnabled_ = enabled; }
+    [[nodiscard]] bool occlusionEnabled() const noexcept { return occlusionEnabled_; }
+
     // Runs the whole command buffer into the linear buffer, then resolves it
     // into target (0x00RRGGBB pixels, top-down): exposure, ACES tone mapping,
     // exact sRGB table and ordered dithering. Runs the directional shadow pass
@@ -661,8 +757,11 @@ public:
     struct FrameStats {
         u64 triangles = 0;
         u64 pixels = 0;
+        u64 culledTriangles = 0;
+        u32 culledDraws = 0;
     };
     [[nodiscard]] FrameStats frameStats() const noexcept;
+    [[nodiscard]] OcclusionStats occlusionStats() const noexcept { return occlusionStats_; }
 
 private:
     // Everything one frame needs, copied into the workers so the main thread
@@ -733,6 +832,7 @@ private:
         // per-tile index lists, all built once before the workers start.
         bool tileMode = false;
         bool tileClear = false;
+        const u8 *culledDraws = nullptr;
         const PreparedDraw *draws = nullptr;
         const PreparedTriangle *slotTris[kMaxWorkers + 1]{};
         u32 binTotalTris = 0;
@@ -885,6 +985,9 @@ private:
     u32 *slotBinCursor_[kMaxWorkers + 1]{};
     u32 *binEntries_ = nullptr;
     u32 binEntryCap_ = 0;
+    bool occlusionEnabled_ = true;
+    OcclusionStats occlusionStats_{};
+    OcclusionCuller occlusionCuller_;
     std::atomic<u32> tileCursor_{0};
     std::atomic<bool> binOk_{true};
 
