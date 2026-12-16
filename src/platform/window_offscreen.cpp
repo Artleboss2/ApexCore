@@ -38,7 +38,7 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
     height_ = height > 0 ? height : 1;
     setTitle(title);
     std::fprintf(stderr,
-                 "[ApexCore] no native window on this system: offscreen run "
+                 "[Renderbud] no native window on this system: offscreen run "
                  "(set APEX_SHOT to save a frame).\n");
     return true;
 }
