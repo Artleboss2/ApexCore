@@ -61,7 +61,7 @@ inline bool debugEncodeView(u32 view) noexcept
 }
 
 // Debug views handled entirely in the resolve pass from auxiliary buffers.
-inline bool debugResolveOnlyView(u32 view) noexcept
+[[maybe_unused]] inline bool debugResolveOnlyView(u32 view) noexcept
 {
     return view == 5u || view == 7u;
 }
@@ -5415,7 +5415,7 @@ namespace {
 
 // Fast luma proxy: the green channel carries most of the perceived contrast
 // and costs one shift and one mask per tap, which keeps the pass cheap.
-inline i32 lumaInt(u32 pixel) noexcept
+[[maybe_unused]] inline i32 lumaInt(u32 pixel) noexcept
 {
     return static_cast<i32>((pixel >> 8) & 0xFFu);
 }
