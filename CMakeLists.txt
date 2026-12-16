@@ -162,6 +162,32 @@ target_compile_options(ApexGameCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
+# PBR reference scene: roughness sweep, metal and dielectric, three light types.
+add_executable(ApexPbr
+  src/pbr/PbrReference.cpp
+  ${APEX_ICON_SOURCE}
+)
+if(WIN32)
+  set_target_properties(ApexPbr PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+target_link_libraries(ApexPbr PRIVATE apexcore)
+target_compile_options(ApexPbr PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Shadow reference scene: car on track and hill on grass.
+add_executable(ApexShadow
+  src/shadow/ShadowScene.cpp
+  ${APEX_ICON_SOURCE}
+)
+if(WIN32)
+  set_target_properties(ApexShadow PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+target_link_libraries(ApexShadow PRIVATE apexcore)
+target_compile_options(ApexShadow PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
 # ---------------------------------------------------------------------------
 # Install and packages
 #
@@ -172,7 +198,7 @@ target_compile_options(ApexGameCheck PRIVATE
 # The GitHub workflow runs the same cpack command on macOS and Linux.
 # ---------------------------------------------------------------------------
 install(TARGETS ApexCore ApexEditor ApexPlatformer ApexAimTrainer ApexDrive
-                ApexSceneCheck
+                ApexPbr ApexSceneCheck
         RUNTIME DESTINATION bin
         BUNDLE DESTINATION .)
 install(FILES README.md DESTINATION share/ApexCore)
