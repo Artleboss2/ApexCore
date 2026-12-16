@@ -28,7 +28,7 @@ private:
     u32 fps_ = 0;
 };
 
-// "ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <status>"
+// "Renderbud | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <status>"
 void formatWindowTitle(char *out, usize capacity, u32 fps, f32 frameMs,
                        usize arenaBytes, const char *status = nullptr) noexcept;
 
