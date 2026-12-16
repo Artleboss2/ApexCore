@@ -60,8 +60,9 @@ Tres consecuencias, que se convirtieron en las reglas del proyecto:
 
 El personaje del juego de plataformas es un conjunto de siete cajas texturizadas
 (cuerpo, cabeza, gorra, brazos, piernas) animadas por rotación. La pistola del
-entrenador de puntería es un conjunto de cinco cajas unidas a la cámara
-(empuñadura de madera, corredera, cañón, punto de mira, fogonazo). El coche tiene
+entrenador de puntería es un conjunto de ocho piezas unidas a la cámara
+(corredera, armazón, cañón, empuñadura de madera, guardamonte, placa del
+cargador, punto de mira, alza), más un fogonazo. El coche tiene
 una **carrocería suavizada**: dos superficies curvas, la carrocería y la cabina,
 generadas por barrido de secciones transversales redondeadas, con normales
 suavizadas. Ninguna arista de caja: el reflejo se desliza por el costado, como en
@@ -392,15 +393,17 @@ Ninguna traducción de datos entre los dos modos.
   caja de madera cocida): la mitad de los triángulos de una esfera nunca llega a
   la etapa de píxel. Los quads, las carrocerías y los parches de Bézier siguen a
   doble cara, porque el jugador puede mirarlos desde atrás.
-- **Clipping del plano cercano** en espacio homogéneo (Sutherland-Hodgman contra
-  `w ≥ 0.02`): un suelo de 400 m con la cámara dentro sigue dibujándose.
+- **Clipping del volumen de vista** en espacio homogéneo (Sutherland-Hodgman
+  contra el plano cercano, el plano lejano y cuatro planos laterales, con banda
+  de guarda): un suelo de 400 m con la cámara dentro sigue dibujándose, y nada
+  se rasteriza más allá del plano lejano.
 - **Niebla por píxel**, calculada desde la profundidad de vista del píxel: un
   suelo de 400 m cuyas esquinas están detrás de la cámara no se vuelve azul. Una
   cara que queda en una misma banda de niebla no paga nada.
 - **Repeticiones de textura con tamaño de mundo**, no en fracción del objeto: un
   ladrillo mide lo mismo en una caja de 1 m y en una pared de 40 m. Una cara
-  plana toma sus UV de la posición del mundo, así que ninguna cara sale
-  estirada, y más allá de 2 repeticiones el detalle se funde en el color medio
+  plana toma sus UV del espacio del objeto, así que la textura se pega al objeto
+  y ninguna cara sale estirada, y más allá de 2 repeticiones el detalle se funde en el color medio
   de la tesela, lo que evita que un suelo lejano se cubra de bandas diagonales.
 - **Profundidad lineal** en `u16` (pasos de 3,8 mm sobre 250 m) en lugar de la z
   NDC, cuyos niveles están todos cerca del ojo: la carretera se queda en el
@@ -420,8 +423,8 @@ presupuesto de 16,6 ms por fotograma.
 
 ```text
 APEX_BENCH=200 ./build/ApexDrive.exe
-[bench] 200 frames | build 0.02 ms | raster 5.60 ms | total 5.62 ms |
-        178 fps render | 2169 triangles, 273663 pixels |
+[bench] 200 frames | build 0.03 ms | raster 7.45 ms | total 7.48 ms |
+        134 fps render | 2159 triangles, 273409 pixels |
         render 640x360, 4 threads
 ```
 
@@ -429,15 +432,15 @@ Misma máquina (4 núcleos, 640×360, cuatro hilos de render):
 
 | Escena | Triángulos | Píxeles | Fotograma | fps de render |
 | --- | --- | --- | --- | --- |
-| `ApexDrive` | 2 169 | 273 663 | 5,60 ms | 178 |
-| `ApexAimTrainer` | 2 595 | 173 423 | 4,22 ms | 237 |
-| `ApexPlatformer` | 108 | 18 573 | 0,46 ms | 2 140 |
-| demo `ApexCore` (96 objetos) | 9 511 | 230 139 | 9,34 ms | 107 |
+| `ApexDrive` | 2 159 | 273 409 | 7,45 ms | 134 |
+| `ApexAimTrainer` | 2 597 | 173 364 | 4,98 ms | 200 |
+| `ApexPlatformer` | 114 | 18 531 | 0,56 ms | 1 730 |
+| demo `ApexCore` (96 objetos) | 9 517 | 228 575 | 12,05 ms | 83 |
 
 Un fotograma a 60 fps dispone de 16,6 ms. La escena de conducción gasta 5,6: tiene
 3× de margen para añadir objetos, efectos o una resolución mayor.
 `APEX_PROFILE=1` imprime los mismos contadores, con el tiempo de cada fase. Mejor
-de tres pasadas, máquina al 5 % de carga.
+de tres pasadas, máquina al 16–25 % de carga.
 
 **Lo que el motor no hace.** Un fotograma de un juego triple A son millones de
 triángulos, varios gigabytes de texturas y miles de shaders: necesita una GPU y su
@@ -446,15 +449,14 @@ puede dibujar eso a 60 fps, sea cual sea la resolución. ApexCore apunta a escen
 pequeñas y estilizadas: unos miles de triángulos, ocho texturas procedurales de
 64 píxeles, una luz. Dentro de ese presupuesto es pequeño (6,6 MB privados),
 determinista y arranca en pocos milisegundos. Aguanta 500 fps o más en una escena
-de unos cientos de triángulos, y 178 a 237 fps en los dos juegos 3D.
+de unos cientos de triángulos, y 134 a 200 fps en los dos juegos 3D.
 
 ### Texturas y mallas
 
 Todo se genera al arrancar, sin archivo, sin decodificador de imagen: un atlas
 de 256×256 con 4×4 teselas de 64 píxeles (blanco, damero, ladrillo, hierba,
 asfalto, metal, diana, madera) y cuatro mallas (caja, esfera, cilindro, quad). El
-número de repeticiones de una textura se envía por draw (`uvScale` = la mitad de
-la dimensión mayor), así que una carretera de 60 m muestra texels cuadrados en
+número de repeticiones de una textura se envía por draw (`uvScale` = tamaño / textureMeters), así que una carretera de 60 m muestra texels cuadrados en
 lugar de estirar una sola imagen.
 
 ### La ventana (el único archivo que incluye una cabecera del sistema)
@@ -573,8 +575,8 @@ target_link_libraries(MyGame PRIVATE apexcore)
   `-O3 -fno-exceptions -fno-rtti -Wall -Wextra -Werror`: cero errores, cero
   avisos.
 - Los cinco ejecutables funcionan en modo CPU en la máquina de pruebas, a
-  640×360, con el pool de hilos: **178 fps de render en la conducción**, 107 en la
-  demo, 237 en el entrenador de puntería, 2 140 en las plataformas (108 triángulos,
+  640×360, con el pool de hilos: **134 fps de render en la conducción**, 83 en la
+  demo, 200 en el entrenador de puntería, 1 730 en las plataformas (114 triángulos,
   cámara ortográfica). Medido con `APEX_BENCH=200`, que salta el blit de ventana:
   en pantalla la ventana se presenta al ritmo del monitor. El rasterizador tarda
   5,6 ms por fotograma en la conducción, la construcción de comandos 0,02 ms.
