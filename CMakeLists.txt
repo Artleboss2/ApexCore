@@ -38,16 +38,18 @@ endif()
 # ---------------------------------------------------------------------------
 # Engine library
 # ---------------------------------------------------------------------------
-# Window layer: Win32 on Windows, the offscreen buffer everywhere else. The
-# engine above it is the same code on every platform.
+# Window layer: Win32 on Windows, Cocoa on macOS, X11 on Linux and the
+# offscreen buffer on other systems. The engine above it is the same code on
+# every platform.
 if(WIN32)
   set(APEX_PLATFORM_SOURCES src/platform/window_win32.cpp)
 elseif(APPLE)
   # Cocoa window (NSWindow / NSView / CAMetalLayer) for the Metal backend.
   set(APEX_PLATFORM_SOURCES src/platform/window_cocoa.mm)
 elseif(UNIX AND NOT APPLE)
-  # Offscreen window plus the minimal X11 helper used by the Vulkan swap chain.
-  set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp src/platform/window_x11.cpp)
+  # Native X11 window (loaded at run time), with an offscreen fallback when no
+  # display is available. The same state feeds the Vulkan swap chain.
+  set(APEX_PLATFORM_SOURCES src/platform/window_x11.cpp)
 else()
   set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp)
 endif()
@@ -88,6 +90,12 @@ target_include_directories(renderbud
 # Windows back buffer blit: GDI only, no GPU library, no OpenGL.
 if(WIN32)
   target_link_libraries(renderbud PUBLIC gdi32 user32)
+endif()
+
+# Linux X11 window: libX11 is loaded with dlopen at run time, only libdl needs
+# to be linked (glibc merges it into libc on recent distributions).
+if(UNIX AND NOT APPLE)
+  target_link_libraries(renderbud PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 # macOS: system frameworks only (Cocoa window, Metal backend, QuartzCore and
