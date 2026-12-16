@@ -72,6 +72,23 @@ public:
     void onMouseButton(int button, bool down, i32 clientX, i32 clientY) noexcept;
     void onChar(u32 codepoint) noexcept;
 
+    // Helpers for platform event handlers that receive motion outside a message
+    // loop (the Cocoa view callbacks). Positions are in client pixels.
+    void setMouseClientPosition(i32 clientX, i32 clientY) noexcept
+    {
+        if (bufferWidth_ > 0 && bufferHeight_ > 0 && width_ > 0 && height_ > 0) {
+            mouseX_ = static_cast<i32>((static_cast<i64>(clientX) * bufferWidth_) /
+                                       static_cast<i64>(width_));
+            mouseY_ = static_cast<i32>((static_cast<i64>(clientY) * bufferHeight_) /
+                                       static_cast<i64>(height_));
+        }
+    }
+    void addMouseDelta(f32 dx, f32 dy) noexcept
+    {
+        mouseDeltaX_ += dx;
+        mouseDeltaY_ += dy;
+    }
+
 private:
     void *handle_ = nullptr;      // HWND
     void *deviceContext_ = nullptr; // HDC
