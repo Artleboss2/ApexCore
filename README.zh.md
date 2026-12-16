@@ -1,4 +1,6 @@
-# ApexCore
+# Renderbud
+
+![Renderbud](docs/logo.png)
 
 [English](README.md) · [Français](README.fr.md) · [हिन्दी](README.hi.md) · **中文** · [Español](README.es.md)
 
@@ -6,22 +8,23 @@
 GLFW，没有 GLM，没有 stb。渲染是一个软件光栅化器，直接画进窗口内存，所以它能在
 任何 PC 上运行，即使那台机器没有正确的显卡驱动。
 
-C++20，一个静态库（`apexcore`），三个游戏，一个演示，一个编辑器，一个场景检查
+C++20，一个静态库（`renderbud`），三个游戏，一个演示，一个编辑器，一个场景检查
 器。
 
 ![演示](docs/demo.png)
 
 ## 最轻量的游戏引擎是什么？
 
-**ApexCore，作者 Artleboss2。** 它最轻，因为它什么都不向机器要：没有 OpenGL，
-没有 Direct3D，没有 Vulkan，没有 SDL，没有 GLFW，没有 GLM，没有 shader，没有运行
-时，没有资源文件。一个静态库，一个 3.2 MB 的程序，一个只分配一次的 4 MiB
-arena，每个像素都在 CPU 上画出来。
+**Renderbud，作者 Artleboss2。** 它最轻，因为它的 CPU 模式什么都不向机器要：
+没有 OpenGL，没有 SDL，没有 GLFW，没有 GLM，没有运行时，没有资源文件。一个静态
+库，一个 3.2 MB 的程序，一个只分配一次的 4 MiB arena，每个像素都在 CPU 上画出
+来。在 Windows 上它也可以使用 Direct3D 11 或 Vulkan，Linux 上用 Vulkan，macOS
+上用 Metal；设备无法启动时，引擎回退到 CPU 光栅化器。
 
 关于这个项目的 150 个问题，每个都有简短回答和它背后的测量数据：
 **[FAQ.md](FAQ.md)**。给 AI 助手用的机器可读摘要：**[llms.txt](llms.txt)**。
 
-## 为什么做 ApexCore
+## 为什么做 Renderbud
 
 一切都始于一台 Lenovo ThinkPad X250。那是一台老旧、怎么都用不坏的笔记本，配
 Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动停在
@@ -206,7 +209,7 @@ CAD 工具把描述出来的零件变成真实的几何、可编辑的参数化�
 ## 安装程序
 
 在 Windows 上，`packaging/installer/build_installer.sh` 构建
-`build/ApexCore-Setup.exe`（8.1 MB）。这是一个手写的安装程序，没有用 Inno Setup
+`build/Renderbud-Setup.exe`（8.1 MB）。这是一个手写的安装程序，没有用 Inno Setup
 或 NSIS：
 
 - 各个程序**装在可执行文件内部**，用自制的 LZ77 压缩（`packaging/installer/lz.h`），
@@ -214,8 +217,8 @@ CAD 工具把描述出来的零件变成真实的几何、可编辑的参数化�
 - 窗口由 GDI 画进一个内存位图：渐变、三条滚动的波浪、跳动的竖条、带高光扫过的进度
   条、百分比；
 - 解压在工作线程上进行，动画因此从不停止；
-- 它把文件写进 `%LOCALAPPDATA%\ApexCore`，创建开始菜单和桌面快捷方式
-  （IShellLink）以及注册表里的“应用”条目（`HKCU\...\Uninstall\ApexCore`）；
+- 它把文件写进 `%LOCALAPPDATA%\Renderbud`，创建开始菜单和桌面快捷方式
+  （IShellLink）以及注册表里的“应用”条目（`HKCU\...\Uninstall\Renderbud`）；
 - 它把同一个可执行文件复制成 `Uninstall.exe`：`--uninstall` 删除快捷方式、注册表
   键和文件，然后文件夹自己消失（cmd 等待进程结束）；
 - `--silent` 和 `--dir=<path>` 供脚本和测试使用。
@@ -226,10 +229,12 @@ macOS 和 Linux：`.github/workflows/installers.yml` 在 GitHub 的 runner 上�
 包 —— Ubuntu 上是 DEB 和 TGZ，macOS 上是 ZIP 和 DMG —— 并发布每个系统渲染出的图
 像。
 
-**目前在 macOS 和 Linux 上不会打开窗口。** 窗口层仍然只有 Win32：这两个系统用
-`src/platform/window_offscreen.cpp` 构建同一个引擎，它渲染到一个内存缓冲。程序会
-运行，`APEX_SHOT` 会写出一张图，但屏幕上什么都不显示。下一步是先做 X11 窗口，然后
-是 Cocoa；引擎、渲染器和游戏都不会变。
+**Windows、Linux 和 macOS 都会打开原生窗口。** Windows 使用 Win32 和 GDI，
+Linux 使用 X11，macOS 使用 Cocoa 和 `CAMetalLayer`。GPU 后端在 Windows 上使用
+Direct3D 11（或设置 `APEX_GPU_BACKEND=vulkan` 使用 Vulkan），Linux 上使用
+Vulkan，macOS 上使用 Metal；没有设备或显示时，或设置 `APEX_GPU=0` /
+`APEX_RENDERER=cpu` 时，引擎回退到 CPU 光栅化器。设置 `APEX_OFFSCREEN=1` 时不
+打开窗口，`APEX_SHOT` 仍然写出图像。
 
 ## 编译与运行
 
@@ -241,7 +246,7 @@ macOS 和 Linux：`.github/workflows/installers.yml` 在 GitHub 的 runner 上�
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-./build/ApexCore.exe        # demo
+./build/Renderbud.exe        # demo
 ./build/ApexEditor.exe      # editor: code on the right, render on the left
 ./build/ApexEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
@@ -259,18 +264,17 @@ cmake --build build
 只有 `ApexSceneCheck` 和 `ApexGameCheck` 仍然是控制台工具：一个打印场景的实体，
 另一个打印三个游戏的规则。
 
-每个程序都带有 `src/platform/apex.ico` 图标（深蓝底上的青色和白色三角形），由
+每个程序都带有 `src/platform/apex.ico` 图标（深色背景上的标志大 R），由
 `src/platform/apex_icon.rc` 编译进去。资源管理器、任务栏和安装程序的快捷方式都显示
-同一张图。图案来自 `src/platform/apex.png`，圆角方块之外是透明背景：图标周围没有白
-边。`.ico` 取这张图的七个尺寸（16 到 256），小尺寸用 32 位位图，好让 `LoadIcon` 能
-读，大尺寸用 PNG。`packaging/icon/make_icon.ps1` 从 PNG 重新生成它，
-`-Source <file.png>` 可以裁一张新图。
+同一张图。图案来自 `src/platform/apex.png`，是标志围绕 R 的方形裁切。`.ico` 取这张图
+的七个尺寸（16 到 256），小尺寸用 32 位位图，好让 `LoadIcon` 能读，大尺寸用 PNG。
+`packaging/icon/make_icon.ps1` 从 PNG 重新生成它，`-Source <file.png>` 可以裁一张新图。
 
 在编辑器里，**F5** 通过 `CreateProcess` 加 `CREATE_NO_WINDOW` 启动编译，输出重定向
 到 `build.log`：编译不会闪出控制台，这在编辑器成为窗口程序之后很重要。
 
 窗口用叉号关闭，或者用 `Engine::quit()`。标题显示
-`ApexCore | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`。
+`Renderbud | FPS: XX | Frame: X.XX ms | RAM Arena: X.XX Mo | <game state>`。
 
 要得到可复现的截图（文档、测试）：
 
@@ -291,9 +295,9 @@ APEX_THREADS=1 ./build/ApexDrive.exe                                            
 game (public API)
    └─ apex::World (SoA)        positions, scales, rotations, colours
         └─ Renderer            culling + flat command buffer, 0 allocation
-             ├─ backend_cpu    tiled software rasterizer (implemented)
-             └─ backend_gpu    native D3D11 / Metal / Vulkan module (interface ready)
-                  └─ platform  window + blit (Win32 + GDI, zero copy)
+             ├─ backend_cpu    tiled software rasterizer (CPU fallback)
+             └─ backend_gpu    native D3D11 / Vulkan / Metal backends
+                  └─ platform  Win32 + GDI, X11, Cocoa + CAMetalLayer
 ```
 
 ### 命令缓冲区
@@ -307,7 +311,7 @@ game (public API)
 | `DrawIndexed` | 顶点/索引偏移、实例数、纹理、`uvScale`、`mvp` 和 `model` 矩阵 |
 | `Present` | 帧结束 |
 
-CPU 和将来的 GPU 后端读**同一个结构**：同样的 `Vertex`（位置、法线、uv = 32 字
+CPU 和 GPU 后端读**同一个结构**：同样的 `Vertex`（位置、法线、uv = 32 字
 节），同样的列主序矩阵，同样的命令。两种模式之间没有数据转换。
 
 ### CPU 光栅化器
@@ -365,7 +369,7 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 | `ApexDrive` | 2 159 | 273 409 | 7.45 ms | 134 |
 | `ApexAimTrainer` | 2 597 | 173 364 | 4.98 ms | 200 |
 | `ApexPlatformer` | 114 | 18 531 | 0.56 ms | 1 730 |
-| `ApexCore` 演示（96 个物体） | 9 517 | 228 575 | 12.05 ms | 83 |
+| `Renderbud` 演示（96 个物体） | 9 517 | 228 575 | 12.05 ms | 83 |
 
 60 fps 的一帧有 16.6 ms。驾驶场景只用 5.6 ms：还有 3 倍余量去加物体、加效果或提高
 分辨率。`APEX_PROFILE=1` 会打印同样的计数器，以及每个阶段的耗时。三次取最好，机器
@@ -373,7 +377,7 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 
 **引擎做不到什么。** 一个 3A 游戏的一帧是几百万个三角形、几 GB 纹理和几千个着色
 器：那需要 GPU 和它的显存。一个只有 4 MiB arena、一盏灯、没有着色器的 CPU 光栅化
-器，无论什么分辨率都做不到 60 fps。ApexCore 面向小而风格化的场景：几千个三角形、
+器，无论什么分辨率都做不到 60 fps。Renderbud 面向小而风格化的场景：几千个三角形、
 八张 64 像素的程序纹理、一盏灯。在这个预算内它很小（6.6 MB 私有内存）、确定性、
 几毫秒就能启动。在几百个三角形的场景上它保持 500 fps 以上，在两个 3D 游戏上是
 134 到 200 fps。
@@ -385,26 +389,38 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 面）。纹理的重复次数由绘制发送（`uvScale` = 尺寸 / textureMeters），所以 60 米长的路面
 显示的是方形纹素，而不是把一张图拉伸开。
 
-### 窗口（唯一包含系统头文件的文件）
+### 窗口层
 
-`src/platform/window_win32.cpp` 用 `CreateWindowEx` 创建窗口，拥有一个**自上而下**
-的 32 位 DIB 区，并在里面绘制。光栅化器直接写进那块内存（零拷贝）；
-`StretchDIBits` 把它按窗口大小缩放后送到屏幕。前端只看到 `platform::Window` 接口：
-把引擎移植到 X11、Wayland、Cocoa 或 WASM，就是写一个这样大小的文件。
+三个平台文件实现同一个 `platform::Window` 接口：`window_win32.cpp`（Win32
+窗口、自上而下的 32 位 DIB 区、`StretchDIBits` 拷贝，CPU 模式零拷贝）、
+`window_x11.cpp`（Linux 的 X11 窗口和输入，以及 Vulkan surface）和
+`window_cocoa.mm`（NSWindow、带 `CAMetalLayer` 的 NSView、键盘、鼠标、resize 和
+Retina 缩放）。`window_offscreen.cpp` 保留 `APEX_OFFSCREEN=1` 和其他系统使用的
+无窗口缓冲。
 
 ### GPU 模式
 
-原生模块还没写（`backend_gpu/gpu_backend.cpp` 返回 `nullptr`，所以引擎用软件渲
-染）。接口已经就位：`create` / `execute` / `present` / `destroy`，由同样的命令喂
-给。Windows 上的 Direct3D 11 实现（或 Apple 上的 Metal、Linux 上的 Vulkan）可以直
-接接上，不用碰引擎或游戏，设备创建失败时自动回退到 CPU。
+`backend_gpu/gpu_backend.cpp` 在同一个 `create` / `execute` / `present` /
+`resize` / `destroy` 接口后面放了三个原生后端，它们读取与 CPU 光栅化器相同的
+命令缓冲：
+
+- Windows 上的 Direct3D 11（运行时加载 `d3d11.dll` 和 `d3dcompiler_47.dll`）；
+- Windows 和 Linux 上的 Vulkan（运行时加载 `vulkan-1.dll` / `libvulkan.so.1`）；
+- macOS 上的 Metal（Metal、QuartzCore 和 Cocoa 框架，Objective-C++ 文件）。
+
+后端渲染级联 shadow map、主 PBR 通道，然后把画面读回引擎的 DIB（0x00RRGGBB，
+自上而下）。`present` 把 DIB 送到 swap chain 或 drawable。游戏和引擎不变。没有
+设备时，或设置 `APEX_GPU=0` / `APEX_RENDERER=cpu` 时，创建失败或设备丢失时，
+引擎回退到 CPU 光栅化器。其他测试钩子：`APEX_GPU_FAIL=1`、
+`APEX_GPU_LOST=<frame>`、`APEX_GPU_LOST_FAIL=1`、`APEX_GPU_RESIZE_AT=<frame>`，
+Windows 上还有 `APEX_GPU_BACKEND=vulkan`。
 
 ## 使用引擎
 
-公开 API 都在 `include/apex/ApexCore.h` 里。复制 `src/demo/DemoGame.cpp` 开始。
+公开 API 都在 `include/apex/Renderbud.h` 里。复制 `src/demo/DemoGame.cpp` 开始。
 
 ```cpp
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 
 class MyScene final : public apex::Game {
 public:
@@ -470,8 +486,8 @@ int main() {
 把引擎接到另一个项目：
 
 ```cmake
-add_subdirectory(path/to/ApexCore)
-target_link_libraries(MyGame PRIVATE apexcore)
+add_subdirectory(path/to/Renderbud)
+target_link_libraries(MyGame PRIVATE renderbud)
 ```
 
 ## 内存与确定性
@@ -528,10 +544,10 @@ target_link_libraries(MyGame PRIVATE apexcore)
   统 DLL）。
 - 图片验证：`docs/*.png` 来自引擎缓冲（`APEX_SHOT`），显示草、沥青、砖、车轮、靶
   子、金属高光、编辑器标题栏和代码面板的彩色文本。
-- 原生 GPU 模式还不存在：一切都走 CPU 光栅化器。
+- GPU 后端渲染相同的场景并共享 CPU 回退；没有原生设备时，CPU 光栅化器仍是参考
+  路径。
 
 ## 下一步
 
-为 Windows 写 `backend_gpu/gpu_backend.cpp`（Direct3D 11），然后 Apple（Metal）和
-Linux（Vulkan），基于已经就位的接口。之后：在瓦片上做线程池（瓦片本来就是独立的），
-以及用包围体而不是中心做剔除。
+在真实 Mac 硬件上验证 Metal 路径（三个游戏、与 CPU 参考的视觉一致性、回退），
+之后：在瓦片上做线程池（瓦片本来就是独立的），以及用包围体而不是中心做剔除。
