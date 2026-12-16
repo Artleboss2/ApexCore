@@ -2,21 +2,33 @@
 //
 // Consumes the same command buffer as a GPU backend and writes 0x00RRGGBB
 // pixels into the window back buffer. Design points:
+//   * Linear HDR pipeline: the rasterizer shades into an f32 RGB buffer
+//     (linear light, values above 1 allowed), then resolves it: exposure,
+//     ACES tone mapping, exact sRGB table, ordered dithering.
+//   * Physically based shading: Cook-Torrance GGX (D_GGX, G_Smith,
+//     F_Schlick), metal/roughness material, sorted directional/point/spot
+//     light buffer, sky/ground ambient and tangent-space normal mapping.
 //   * 32x32 tiles: a tile's colour and depth stay in L1, so the depth test
 //     never leaves the cache and no lock is needed.
-//   * 16-bit depth buffer: half the bandwidth of a 32-bit Z buffer.
+//   * Linear depth buffer in metres: f32 by default, u16 as a low-memory option
+//     (APEX_DEPTH16=1). Range comes from the camera near and far planes.
 //   * 28.4 fixed-point screen coordinates: integer edge functions, no crack at
 //     triangle seams, no floating point in the inner loop.
-//   * Near-plane clipping in clip space, so a ground plane that the camera sits
-//     inside still covers the screen.
+//   * View-volume clipping in clip space, so a ground plane that the camera sits
+//     inside still covers the screen and a face beyond the far plane is dropped.
 
 #include "backend_cpu/cpu_raster.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 
 #if defined(__SSE2__)
+#include <emmintrin.h>
 #include <xmmintrin.h>
 #endif
 
@@ -33,6 +45,31 @@ constexpr f32 kLightY = 0.82f;
 constexpr f32 kLightZ = 0.41f;
 // Triangles closer than this to the eye plane are clipped away.
 constexpr f32 kNearW = 0.02f;
+// u16 depth: 0 is the near plane, 65534 the far plane, 65535 means untouched.
+// f32 depth keeps view depth in metres and uses +FLT_MAX as untouched.
+constexpr f32 kDepth16Max = 65534.0f;
+constexpr f32 kDepthClear = std::numeric_limits<f32>::max();
+
+// Debug views that display values as linear-to-sRGB channels (no ACES tone
+// map): linear buffer, albedo, normals, roughness and wireframe.
+inline bool debugEncodeView(u32 view) noexcept
+{
+    return view == 1u || view == 3u || view == 4u || view == 6u || view == 8u;
+}
+
+// Debug views handled entirely in the resolve pass from auxiliary buffers.
+inline bool debugResolveOnlyView(u32 view) noexcept
+{
+    return view == 5u || view == 7u;
+}
+
+
+// MSAA sample positions inside one pixel, in eighths of a pixel from the pixel
+// centre. 2x uses two diagonal samples; 4x uses the rotated grid.
+constexpr i32 kMsaa2X8[2] = {-2, 2};
+constexpr i32 kMsaa2Y8[2] = {-2, 2};
+constexpr i32 kMsaa4X8[4] = {-3, 1, 3, -1};
+constexpr i32 kMsaa4Y8[4] = {-1, -3, 1, 3};
 
 // A vertex in homogeneous clip space, with the attributes the rasterizer needs.
 struct ClipVertex {
@@ -45,34 +82,37 @@ struct ClipVertex {
     f32 wx = 0.0f;
     f32 wy = 0.0f;
     f32 wz = 0.0f;
-    f32 flatLum = 0.0f;
-    f32 flatSpec = 0.0f;
-    bool flat = false;
+    f32 tx = 1.0f;
+    f32 ty = 0.0f;
+    f32 tz = 0.0f;
+    f32 tangentSign = 1.0f;
 };
 
-// Specular strength per material: metal and paint take a highlight, brick and
-// grass stay matte.
-inline f32 specularFor(renderer::TextureId texture) noexcept
+// Cook-Torrance PBR terms (metallic/roughness workflow).
+// D_GGX: GGX/Trowbridge-Reitz normal distribution. alpha = roughness^2.
+inline f32 distributionGGX(f32 nDotH, f32 alpha2) noexcept
 {
-    switch (texture) {
-    case renderer::TextureId::Metal:
-        return 0.80f;
-    case renderer::TextureId::White:
-        return 0.45f;
-    case renderer::TextureId::Checker:
-        return 0.30f;
-    case renderer::TextureId::Target:
-        return 0.35f;
-    case renderer::TextureId::Wood:
-        return 0.12f;
-    // Matte surfaces skip the half-vector work entirely: grass and brick cover
-    // most pixels, and a highlight there would only cost time.
-    case renderer::TextureId::Asphalt:
-    case renderer::TextureId::Brick:
-    case renderer::TextureId::Grass:
-    default:
-        return 0.0f;
-    }
+    const f32 d = nDotH * nDotH * (alpha2 - 1.0f) + 1.0f;
+    return alpha2 / (kPi * d * d + 1e-7f);
+}
+
+// G_Smith: separable Smith visibility term with GGX partial masking.
+inline f32 geometrySmith(f32 nDotV, f32 nDotL, f32 alpha) noexcept
+{
+    const f32 a2 = alpha * alpha;
+    const f32 gv = 2.0f * nDotV /
+                   (nDotV + std::sqrt(a2 + (1.0f - a2) * nDotV * nDotV) + 1e-7f);
+    const f32 gl = 2.0f * nDotL /
+                   (nDotL + std::sqrt(a2 + (1.0f - a2) * nDotL * nDotL) + 1e-7f);
+    return gv * gl;
+}
+
+// F_Schlick: Fresnel reflectance, scalar per F0 channel.
+inline f32 fresnelSchlick(f32 cosTheta, f32 f0) noexcept
+{
+    const f32 c = 1.0f - clampf(cosTheta, 0.0f, 1.0f);
+    const f32 c2 = c * c;
+    return f0 + (1.0f - f0) * c2 * c2 * c;
 }
 
 // Closed solids only: their back faces never reach the screen, so half of a
@@ -98,10 +138,10 @@ inline i64 edgeFunction(i32 ax, i32 ay, i32 bx, i32 by, i32 px, i32 py) noexcept
            static_cast<i64>(by - ay) * static_cast<i64>(px - ax);
 }
 
-// Shading happens in linear light; the buffer is sRGB. A square root is a
-// cheap, good-enough transfer curve and keeps mid tones from looking black.
-// The curve is baked into a 1 KiB table: the pixel loop would otherwise pay
-// three square roots for every pixel of the screen.
+// Output side: exact sRGB transfer function, baked into a 1024-entry table
+// (one lookup per channel and per pixel instead of a power). The table holds
+// the 8-bit range 0..255 as a float so the dither offset can be added before
+// the final truncation.
 struct SrgbTable {
     f32 value[1024]{};
 
@@ -109,32 +149,145 @@ struct SrgbTable {
     {
         for (u32 i = 0; i < 1024; ++i) {
             const f32 linear = static_cast<f32>(i) * (1.0f / 1023.0f);
-            value[i] = std::sqrt(linear) * 255.0f + 0.5f;
+            const f32 encoded = linear <= 0.0031308f
+                                    ? 12.92f * linear
+                                    : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+            value[i] = encoded * 255.0f;
         }
     }
 };
 
-// One table for the whole program, built before main runs. A function-local
+// Input side: 8-bit sRGB texel or colour byte to linear light.
+struct LinearInputTable {
+    f32 value[256]{};
+
+    LinearInputTable() noexcept
+    {
+        for (u32 i = 0; i < 256; ++i) {
+            const f32 c = static_cast<f32>(i) * (1.0f / 255.0f);
+            value[i] = c <= 0.04045f ? c * (1.0f / 12.92f)
+                                     : std::pow((c + 0.055f) * (1.0f / 1.055f), 2.4f);
+        }
+    }
+};
+
+// Two tables for the whole program, built before main runs. A function-local
 // static would put a thread-safe initialisation guard in the pixel loop.
 const SrgbTable g_srgb;
+const LinearInputTable g_linearInput;
 
-inline u32 encodeSrgb(f32 linear) noexcept
+inline f32 decodeSrgb(u32 byte) noexcept
+{
+    return g_linearInput.value[byte & 0xFFu];
+}
+
+// Ordered 4x4 Bayer matrix: one value in (0, 1) per pixel, added before the
+// 8-bit quantization so a smooth gradient does not step from one level to the
+// next in visible bands.
+inline f32 bayerOffset(u32 x, u32 y) noexcept
+{
+    static constexpr f32 kMatrix[16] = {0.0f, 8.0f, 2.0f, 10.0f, 12.0f, 4.0f, 14.0f, 6.0f,
+                                        3.0f, 11.0f, 1.0f, 9.0f, 15.0f, 7.0f, 13.0f, 5.0f};
+    return (kMatrix[((y & 3u) << 2) | (x & 3u)] + 0.5f) * (1.0f / 16.0f) - 0.5f;
+}
+
+// Adds the ordered dither offset, then quantizes to 8 bits. Clamp and cast
+// are branch-free: a branch on a per-pixel value mispredicts on every band.
+inline u32 quantizeByte(f32 value255, f32 dither) noexcept
+{
+    const f32 v = value255 + 0.5f + dither;
+    return static_cast<u32>(clampf(v, 0.0f, 255.0f));
+}
+
+// Debug linear view: exact sRGB table, no tone map.
+inline u32 encodeSrgb(f32 linear, f32 dither) noexcept
 {
     const f32 scaled = clampf(linear, 0.0f, 1.0f) * 1023.0f + 0.5f;
-    return static_cast<u32>(g_srgb.value[static_cast<u32>(scaled)]);
+    return quantizeByte(g_srgb.value[static_cast<u32>(scaled)], dither);
 }
 
-inline u32 packRgb(f32 r, f32 g, f32 b) noexcept
+// One mip level of one atlas tile, prepared once per triangle: base pointer,
+// atlas side, tile side and the tile's first texel in that level.
+struct MipLevel {
+    const f32 *base = nullptr;  // tile texel (0, 0) in this level
+    u32 rowStride = 0;          // floats between two atlas rows
+    u32 mask = 0;               // tileSize - 1, wraps inside the tile
+    f32 ts = 0.0f;              // tileSize as float for coordinate scaling
+};
+
+// Fast log2 for LOD selection: the IEEE exponent with a linear mantissa, one
+// conversion and one multiply, no branch and no polynomial. The worst error
+// is about 0.086 in log2, under a twentieth of a mip level.
+[[maybe_unused]] inline f32 fastLog2(f32 x) noexcept
 {
-    return (encodeSrgb(r) << 16) | (encodeSrgb(g) << 8) | encodeSrgb(b);
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    const i32 bits = static_cast<i32>(std::bit_cast<u32>(x));
+    return static_cast<f32>(bits) * 1.1920929e-7f - 127.0f;
 }
 
-// tileBase is the first pixel of the 64x64 atlas tile: the draw works it out
-// once, so the pixel loop never divides to find the tile.
-inline void sampleAtlas(const u32 *atlas, u32 tileBase, f32 u, f32 v,
-                        f32 &outR, f32 &outG, f32 &outB) noexcept
+#if defined(__SSE2__)
+// One texel load: RGBA f32, 16 bytes, one SSE move.
+inline __m128 fetchTexel4(const MipLevel &m, u32 tx, u32 ty) noexcept
 {
-    // Wrap without std::floor: texel coordinates are already bounded.
+    return _mm_loadu_ps(m.base + static_cast<usize>(ty) * m.rowStride + tx * 4u);
+}
+
+// Bilinear sample: texel centres sit at (i + 0.5) / tileSize, so the sample
+// point is shifted by half a texel before the floor and the wrap. Both axes
+// are floored together in SSE with no branch; negative texel indices wrap
+// with the same two's-complement mask as positive ones. Returns (r, g, b, 1):
+// four loads and three blends.
+inline __m128 sampleBilinear(const MipLevel &m, f32 u, f32 v) noexcept
+{
+    // Adding 256 (an integer) does not change the wrapped tile result, so the
+    // coordinate stays positive and truncation is floor: no branch, no
+    // compare and no correction step. The -0.5 keeps the sample on texel
+    // centres.
+    const f32 ts = m.ts;
+    // Lane 0 holds u and lane 1 holds v (set_ps takes the lanes high to low).
+    const __m128 t = _mm_sub_ps(
+        _mm_mul_ps(_mm_set_ps(0.0f, 0.0f, v + 256.0f, u + 256.0f), _mm_set1_ps(ts)),
+        _mm_set1_ps(0.5f));
+    const __m128i fi = _mm_cvttps_epi32(t);
+    const __m128 fr = _mm_sub_ps(t, _mm_cvtepi32_ps(fi));
+    const u32 mask = m.mask;
+    const u32 x0 = static_cast<u32>(_mm_cvtsi128_si32(fi)) & mask;
+    const u32 y0 = static_cast<u32>(
+                       _mm_cvtsi128_si32(_mm_shuffle_epi32(fi, _MM_SHUFFLE(1, 1, 1, 1)))) &
+                   mask;
+    const u32 x1 = (x0 + 1u) & mask;
+    const u32 y1 = (y0 + 1u) & mask;
+    const f32 fx = _mm_cvtss_f32(fr);
+    const f32 fy = _mm_cvtss_f32(_mm_shuffle_ps(fr, fr, _MM_SHUFFLE(1, 1, 1, 1)));
+    const __m128 t00 = fetchTexel4(m, x0, y0);
+    const __m128 t10 = fetchTexel4(m, x1, y0);
+    const __m128 t01 = fetchTexel4(m, x0, y1);
+    const __m128 t11 = fetchTexel4(m, x1, y1);
+    // Sum of weights: the two rows blend in parallel, so the dependency chain
+    // is two multiplies and two adds instead of three serial lerps.
+    const __m128 wx0 = _mm_set1_ps(1.0f - fx);
+    const __m128 wx1 = _mm_set1_ps(fx);
+    const __m128 wy0 = _mm_set1_ps(1.0f - fy);
+    const __m128 wy1 = _mm_set1_ps(fy);
+    const __m128 top = _mm_add_ps(_mm_mul_ps(t00, wx0), _mm_mul_ps(t10, wx1));
+    const __m128 bot = _mm_add_ps(_mm_mul_ps(t01, wx0), _mm_mul_ps(t11, wx1));
+    return _mm_add_ps(_mm_mul_ps(top, wy0), _mm_mul_ps(bot, wy1));
+}
+#else
+inline void fetchScalarTexel(const MipLevel &m, u32 tx, u32 ty, f32 &r, f32 &g,
+                             f32 &b) noexcept
+{
+    const f32 *p = m.base + static_cast<usize>(ty) * m.rowStride + tx * 4u;
+    r = p[0];
+    g = p[1];
+    b = p[2];
+}
+
+inline void sampleBilinear(const MipLevel &m, f32 u, f32 v, f32 &outR, f32 &outG,
+                           f32 &outB) noexcept
+{
     f32 wu = u - static_cast<f32>(static_cast<i32>(u));
     if (wu < 0.0f) {
         wu += 1.0f;
@@ -143,16 +296,40 @@ inline void sampleAtlas(const u32 *atlas, u32 tileBase, f32 u, f32 v,
     if (wv < 0.0f) {
         wv += 1.0f;
     }
-
-    const u32 px = static_cast<u32>(wu * static_cast<f32>(renderer::kTileSize))
-                   & (renderer::kTileSize - 1u);
-    const u32 py = static_cast<u32>(wv * static_cast<f32>(renderer::kTileSize))
-                   & (renderer::kTileSize - 1u);
-    const u32 texel = atlas[tileBase + py * renderer::kAtlasSize + px];
-    outR = static_cast<f32>((texel >> 16) & 0xFFu) * (1.0f / 255.0f);
-    outG = static_cast<f32>((texel >> 8) & 0xFFu) * (1.0f / 255.0f);
-    outB = static_cast<f32>(texel & 0xFFu) * (1.0f / 255.0f);
+    const f32 ts = m.ts;
+    const f32 x = wu * ts - 0.5f;
+    const f32 y = wv * ts - 0.5f;
+    i32 xi = static_cast<i32>(x);
+    if (static_cast<f32>(xi) > x) {
+        --xi;
+    }
+    i32 yi = static_cast<i32>(y);
+    if (static_cast<f32>(yi) > y) {
+        --yi;
+    }
+    const f32 fx = x - static_cast<f32>(xi);
+    const f32 fy = y - static_cast<f32>(yi);
+    const u32 mask = m.mask;
+    const u32 x0 = static_cast<u32>(xi) & mask;
+    const u32 x1 = (x0 + 1u) & mask;
+    const u32 y0 = static_cast<u32>(yi) & mask;
+    const u32 y1 = (y0 + 1u) & mask;
+    f32 r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+    fetchScalarTexel(m, x0, y0, r00, g00, b00);
+    fetchScalarTexel(m, x1, y0, r10, g10, b10);
+    fetchScalarTexel(m, x0, y1, r01, g01, b01);
+    fetchScalarTexel(m, x1, y1, r11, g11, b11);
+    const f32 topR = r00 + (r10 - r00) * fx;
+    const f32 topG = g00 + (g10 - g00) * fx;
+    const f32 topB = b00 + (b10 - b00) * fx;
+    const f32 botR = r01 + (r11 - r01) * fx;
+    const f32 botG = g01 + (g11 - g01) * fx;
+    const f32 botB = b01 + (b11 - b01) * fx;
+    outR = topR + (botR - topR) * fy;
+    outG = topG + (botG - topG) * fy;
+    outB = topB + (botB - topB) * fy;
 }
+#endif
 
 inline ClipVertex mixClip(const ClipVertex &a, const ClipVertex &b, f32 t) noexcept
 {
@@ -169,9 +346,10 @@ inline ClipVertex mixClip(const ClipVertex &a, const ClipVertex &b, f32 t) noexc
     out.wx = a.wx + (b.wx - a.wx) * t;
     out.wy = a.wy + (b.wy - a.wy) * t;
     out.wz = a.wz + (b.wz - a.wz) * t;
-    out.flatLum = a.flatLum + (b.flatLum - a.flatLum) * t;
-    out.flatSpec = a.flatSpec + (b.flatSpec - a.flatSpec) * t;
-    out.flat = a.flat;
+    out.tx = a.tx + (b.tx - a.tx) * t;
+    out.ty = a.ty + (b.ty - a.ty) * t;
+    out.tz = a.tz + (b.tz - a.tz) * t;
+    out.tangentSign = a.tangentSign;
     return out;
 }
 
@@ -189,6 +367,16 @@ inline f32 fastRecip(f32 x) noexcept
 #endif
 }
 
+// One SSE sqrt instruction, no libm call and no errno check.
+inline f32 fastSqrt(f32 x) noexcept
+{
+#if defined(__SSE2__)
+    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));
+#else
+    return x > 0.0f ? std::sqrt(x) : 0.0f;
+#endif
+}
+
 // Unit normal without a square root and a divide: one SSE estimate plus one
 // Newton step. The vertex stage runs it three times per triangle.
 inline Vec3 normalizeFast(Vec3 v) noexcept
@@ -197,43 +385,101 @@ inline Vec3 normalizeFast(Vec3 v) noexcept
     if (lengthSquared < 1e-12f) {
         return Vec3(0.0f, 0.0f, 0.0f);
     }
-    const f32 inv = fastRecip(std::sqrt(lengthSquared));
+    const f32 inv = fastRecip(fastSqrt(lengthSquared));
     return Vec3(v.x * inv, v.y * inv, v.z * inv);
 }
 
-// One texel of a 64x64 atlas tile. The +16384 keeps the cast positive for the
-// negative coordinates a wrapped UV produces, and the mask does the wrap.
-inline u32 sampleTexel(const u32 *atlas, u32 tileBase, f32 u, f32 v) noexcept
+// ACES filmic tone map, Narkowicz fit. Linear HDR in, display-referred 0..1
+// out: highlights roll off smoothly instead of clipping at 1.
+inline f32 acesToneMap(f32 x) noexcept
 {
-    const i32 tx = static_cast<i32>(u * 64.0f + 16384.0f) & 63;
-    const i32 ty = static_cast<i32>(v * 64.0f + 16384.0f) & 63;
-    return atlas[tileBase + static_cast<u32>(ty) * renderer::kAtlasSize +
-                 static_cast<u32>(tx)];
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    constexpr f32 a = 2.51f;
+    constexpr f32 b = 0.03f;
+    constexpr f32 c = 2.43f;
+    constexpr f32 d = 0.59f;
+    constexpr f32 e = 0.14f;
+    const f32 mapped = (x * (a * x + b)) * fastRecip(x * (c * x + d) + e);
+    return clampf(mapped, 0.0f, 1.0f);
 }
 
-// Four texels averaged, for a face whose texture is smaller than a pixel. A
-// mip chain would be better, but a 2x2 box already removes most of the
-// shimmering of a distant tiled ground, and it costs four loads that stay in
-// the same cache line pair.
-inline u32 sampleTexelBox2(const u32 *atlas, u32 tileBase, f32 u, f32 v) noexcept
+// Common tone path: the 1024-entry table holds ACES(y) already encoded through
+// the exact sRGB table. The index is u = sqrt(y/(1+y)) with y the exposed
+// linear value, so one lookup replaces the rational tone curve and the power.
+inline f32 toneLookup(const f32 *lut, f32 linear, f32 exposure) noexcept
 {
-    const i32 tx = static_cast<i32>(u * 64.0f + 16384.0f) & 63;
-    const i32 ty = static_cast<i32>(v * 64.0f + 16384.0f) & 63;
-    const i32 tx1 = (tx + 1) & 63;
-    const i32 ty1 = (ty + 1) & 63;
-    const usize row0 = tileBase + static_cast<u32>(ty) * renderer::kAtlasSize;
-    const usize row1 = tileBase + static_cast<u32>(ty1) * renderer::kAtlasSize;
-    const u32 a = atlas[row0 + static_cast<u32>(tx)];
-    const u32 b = atlas[row0 + static_cast<u32>(tx1)];
-    const u32 c = atlas[row1 + static_cast<u32>(tx)];
-    const u32 d = atlas[row1 + static_cast<u32>(tx1)];
-    const u32 r = (((a >> 16) & 0xFFu) + ((b >> 16) & 0xFFu) + ((c >> 16) & 0xFFu) +
-                   ((d >> 16) & 0xFFu)) >> 2;
-    const u32 g = (((a >> 8) & 0xFFu) + ((b >> 8) & 0xFFu) + ((c >> 8) & 0xFFu) +
-                   ((d >> 8) & 0xFFu)) >> 2;
-    const u32 bl = ((a & 0xFFu) + (b & 0xFFu) + (c & 0xFFu) + (d & 0xFFu)) >> 2;
-    return (r << 16) | (g << 8) | bl;
+    const f32 y = linear * exposure;
+    if (y <= 0.0f) {
+        return lut[0];
+    }
+    const f32 t = 1.0f - fastRecip(1.0f + y);
+    const f32 u = fastSqrt(t);
+    const f32 pos = u * 1023.0f + 0.5f;
+    const u32 idx = pos >= 1023.0f ? 1023u : static_cast<u32>(pos);
+    return lut[idx];
 }
+
+// Tone maps and quantizes one pixel. The sqrt, reciprocal and table index run
+// on the three channels at once in one SSE vector; only the three table loads
+// are scalar. Each channel: u = sqrt(y/(1+y)), table[u] = ACES(y) in sRGB.
+inline u32 resolvePixel(const f32 *lut, f32 r, f32 g, f32 b, f32 exposure,
+                        f32 dither) noexcept
+{
+#if defined(__SSE2__)
+    __m128 v = _mm_set_ps(0.0f, b, g, r);
+    v = _mm_max_ps(_mm_mul_ps(v, _mm_set1_ps(exposure)), _mm_setzero_ps());
+    const __m128 denom = _mm_add_ps(v, _mm_set1_ps(1.0f));
+    __m128 inv = _mm_rcp_ps(denom);
+    inv = _mm_mul_ps(inv, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(denom, inv)));
+    const __m128 t = _mm_max_ps(_mm_sub_ps(_mm_set1_ps(1.0f), inv), _mm_setzero_ps());
+    const __m128 u = _mm_sqrt_ps(t);
+    __m128 pos = _mm_add_ps(_mm_mul_ps(u, _mm_set1_ps(1023.0f)), _mm_set1_ps(0.5f));
+    pos = _mm_min_ps(pos, _mm_set1_ps(1023.0f));
+    const __m128i index = _mm_cvttps_epi32(pos);
+    const i32 i0 = _mm_cvtsi128_si32(index);
+    const i32 i1 = _mm_cvtsi128_si32(_mm_shuffle_epi32(index, _MM_SHUFFLE(0, 0, 0, 1)));
+    const i32 i2 = _mm_cvtsi128_si32(_mm_shuffle_epi32(index, _MM_SHUFFLE(0, 0, 0, 2)));
+    // Quantize the three channels at once: add the dither bias, clamp to
+    // 0..255, truncate to integers, pack into 0x00RRGGBB.
+    __m128 e = _mm_set_ps(0.0f, lut[static_cast<u32>(i2)], lut[static_cast<u32>(i1)],
+                          lut[static_cast<u32>(i0)]);
+    e = _mm_add_ps(e, _mm_set1_ps(0.5f + dither));
+    e = _mm_max_ps(_mm_min_ps(e, _mm_set1_ps(255.0f)), _mm_setzero_ps());
+    const __m128i q = _mm_cvttps_epi32(e);
+    const u32 R = static_cast<u32>(_mm_cvtsi128_si32(q));
+    const u32 G = static_cast<u32>(
+        _mm_cvtsi128_si32(_mm_shuffle_epi32(q, _MM_SHUFFLE(0, 0, 0, 1))));
+    const u32 B = static_cast<u32>(
+        _mm_cvtsi128_si32(_mm_shuffle_epi32(q, _MM_SHUFFLE(0, 0, 0, 2))));
+    return (R << 16) | (G << 8) | B;
+#else
+    const u32 R = quantizeByte(toneLookup(lut, r, exposure), dither);
+    const u32 G = quantizeByte(toneLookup(lut, g, exposure), dither);
+    const u32 B = quantizeByte(toneLookup(lut, b, exposure), dither);
+    return (R << 16) | (G << 8) | B;
+#endif
+}
+
+#if defined(__SSE2__)
+// Tone encodes four pixels of one channel at once: 0..255 as floats.
+inline __m128 toneEncode4(const f32 *lut, __m128 v, f32 exposure) noexcept
+{
+    v = _mm_max_ps(_mm_mul_ps(v, _mm_set1_ps(exposure)), _mm_setzero_ps());
+    const __m128 denom = _mm_add_ps(v, _mm_set1_ps(1.0f));
+    __m128 inv = _mm_rcp_ps(denom);
+    inv = _mm_mul_ps(inv, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(denom, inv)));
+    const __m128 t = _mm_max_ps(_mm_sub_ps(_mm_set1_ps(1.0f), inv), _mm_setzero_ps());
+    const __m128 u = _mm_sqrt_ps(t);
+    __m128 pos = _mm_add_ps(_mm_mul_ps(u, _mm_set1_ps(1023.0f)), _mm_set1_ps(0.5f));
+    pos = _mm_min_ps(pos, _mm_set1_ps(1023.0f));
+    alignas(16) i32 index[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(index), _mm_cvttps_epi32(pos));
+    return _mm_set_ps(lut[static_cast<u32>(index[3])], lut[static_cast<u32>(index[2])],
+                      lut[static_cast<u32>(index[1])], lut[static_cast<u32>(index[0])]);
+}
+#endif
 
 // Floor division for a positive divisor: the rounding a scan line needs, since
 // C++ truncates toward zero.
@@ -273,43 +519,67 @@ inline bool rowSpan(i64 w, i64 step, i32 pxMin, i64 &lo, i64 &hi) noexcept
 
 // One triangle after setup. Every interpolant is a plane equation in screen
 // space, so the scan loop only adds: no edge function and no barycentric
-// multiply per pixel. Flat faces shade with one integer multiply per channel
-// (lightR, curve folded in); curved faces interpolate the normal and the world
-// position and run the Phong sum per pixel.
+// multiply per pixel. The pixel loop writes linear light (three floats) into
+// the HDR colour buffer. Flat faces shade with one multiply per channel;
+// curved faces interpolate the normal and the world position and run the
+// Phong sum per pixel.
 struct Span {
-    const u32 *atlas = nullptr;
-    u16 *depth = nullptr;
-    u32 *target = nullptr;
+    // Every mip level of this triangle's tile, prepared once per triangle.
+    MipLevel mips[renderer::kAtlasMipCount]{};
+    f32 mipBias = 0.0f;
+    i32 mipBiasFix = 0;
+    // Derivative and 1/w gradient vectors for the pixel loop, packed once per
+    // triangle: (du/dx, dv/dx, du/dy, dv/dy) and (diw/dx, diw/dx, diw/dy, diw/dy).
+    f32 duv4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    f32 diw4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    u32 maxAniso = 16;
+    f32 *depthF32 = nullptr;
+    u16 *depthU16 = nullptr;
+    // MSAA sample targets (null outside MSAA).
+    u32 *msaaColor = nullptr;
+    f32 *msaaDepthF32 = nullptr;
+    u16 *msaaDepthU16 = nullptr;
+    u32 samples = 1;
+    const f32 *toneLut = nullptr;
+    f32 exposure = 1.0f;
+    bool debugLinear = false;
+    bool debugEncode = false;
+    bool debugWire = false;
+    bool debugOverdraw = false;
+    u32 debugView = 0;
+    f32 invEdge0 = 0.0f;
+    f32 invEdge1 = 0.0f;
+    f32 invEdge2 = 0.0f;
+    f32 *colorR = nullptr;
+    f32 *colorG = nullptr;
+    f32 *colorB = nullptr;
+    u16 *overdraw = nullptr;
     u32 width = 0;
-    u32 tileBase = 0;
 
-    // Flat faces: one 8.8 light factor per channel and a specular add, all in
-    // the encoded (sRGB) space of the buffer.
-    u32 lightR = 0;
-    u32 lightG = 0;
-    u32 lightB = 0;
-    u32 spec = 0;
-    // Curved faces: tint, eye and specular strength for the per-pixel sum.
+    // PBR surface and the sorted light buffer of the frame.
     Vec3 base{1.0f, 1.0f, 1.0f};
     Vec3 camera{0.0f, 0.0f, 0.0f};
-    f32 specular = 0.0f;
+    Vec3 emissive{0.0f, 0.0f, 0.0f};
+    f32 roughness = 0.65f;
+    f32 metallic = 0.0f;
+    f32 normalStrength = 0.0f;
+    f32 tangentSign = 1.0f;
+    bool normalMap = false;
+    const renderer::LightBuffer *lights = nullptr;
+    const ShadowFrame *shadow = nullptr;
+    MipLevel normalMips[renderer::kAtlasMipCount]{};
     Vec3 skyLinear{0.0f, 0.0f, 0.0f};
-    u32 skyR = 0;
-    u32 skyG = 0;
-    u32 skyB = 0;
-    u32 fog = 0;
+    f32 fogT = 0.0f;
     bool fogVaries = false;
-    // The face draws its texture smaller than a pixel: average 2x2 texels so a
-    // distant tiled ground does not sparkle.
-    bool boxFilter = false;
-    // Fade toward the tile average with distance: from farStart metres the
-    // detail of the tile is below one pixel, so it turns into its average colour
-    // (what a mip level would give) instead of a moire pattern.
-    f32 farStart = 1.0e9f;
-    f32 farScale = 0.0f;
-    u32 averageColor = 0;
-    // Depth units pulled toward the eye for this face (see Surface::depthBias).
-    u16 depthBias = 0;
+    // Polygon offset: offset = polyFactor * depthSlope + polyUnits * depthUnit.
+    f32 polyFactor = 0.0f;
+    f32 polyUnits = 0.0f;
+    bool polyActive = false;
+    // |diw/dx|max in 1/m per pixel: slope scale for a linear view depth.
+    f32 diwAbsMax = 0.0f;
+    f32 depthUnitMeters = 1.0f;
+    f32 nearPlane = 0.1f;
+    f32 depth16Scale = 1.0f;
 
     i32 pxMin = 0;
     i32 pxMax = 0;
@@ -322,6 +592,7 @@ struct Span {
     f32 v = 0.0f;
     f32 nx = 0.0f, ny = 0.0f, nz = 0.0f;
     f32 wx = 0.0f, wy = 0.0f, wz = 0.0f;
+    f32 tx = 1.0f, ty = 0.0f, tz = 0.0f;
     f32 diwX = 0.0f, diwY = 0.0f;
     f32 duX = 0.0f, duY = 0.0f;
     f32 dvX = 0.0f, dvY = 0.0f;
@@ -331,27 +602,566 @@ struct Span {
     f32 dwxX = 0.0f, dwxY = 0.0f;
     f32 dwyX = 0.0f, dwyY = 0.0f;
     f32 dwzX = 0.0f, dwzY = 0.0f;
+    f32 dtxX = 0.0f, dtxY = 0.0f;
+    f32 dtyX = 0.0f, dtyY = 0.0f;
+    f32 dtzX = 0.0f, dtzY = 0.0f;
     i64 w0 = 0, w1 = 0, w2 = 0;
     i64 sx0 = 0, sx1 = 0, sx2 = 0;
     i64 sy0 = 0, sy1 = 0, sy2 = 0;
 };
 
-template <bool kCurved>
+// Texture filtering for one pixel: per-pixel UV derivatives, mip LOD, then
+// bilinear, trilinear or anisotropic taps. Kept out of the scan loop (noinline)
+// so the interpolants stay in registers and the loop does not spill 272 floats
+// to the stack on every pixel.
+inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f32 ru,
+                           f32 rv, f32 &outR, f32 &outG, f32 &outB) noexcept
+{
+    // Per-pixel UV derivatives: uv = (u/w) / (1/w), so the divided coordinate
+    // needs the w term in its derivative.
+    const f32 uvU = ru * viewDepth;
+    const f32 uvV = rv * viewDepth;
+#if defined(__SSE2__)
+    // Footprint vector in mip-0 texels per screen step:
+    // lanes (du/dx, dv/dx, du/dy, dv/dy). The two triangle vectors are
+    // preloaded once per triangle in Span.
+    const __m128 uv4 = _mm_set_ps(uvV, uvU, uvV, uvU);
+    const __m128 d4 = _mm_mul_ps(
+        _mm_sub_ps(_mm_loadu_ps(s.duv4), _mm_mul_ps(uv4, _mm_loadu_ps(s.diw4))),
+        _mm_set1_ps(viewDepth));
+    const __m128 sq = _mm_mul_ps(d4, d4);
+    const __m128 pairSum =
+        _mm_add_ps(sq, _mm_shuffle_ps(sq, sq, _MM_SHUFFLE(2, 3, 0, 1)));
+    // 0.5 * log2(footprint^2 * 4096) in 16.16 fixed point straight from the
+    // IEEE bits: ((bits - (127-12)*2^23) >> 8) + bias. No float conversion:
+    // the 64^2 texel scale is folded into the exponent offset.
+    const __m128i lodFixV = _mm_add_epi32(
+        _mm_srai_epi32(
+            _mm_sub_epi32(_mm_castps_si128(pairSum), _mm_set1_epi32(115 << 23)), 8),
+        _mm_set1_epi32(s.mipBiasFix));
+    const i32 lodA = _mm_cvtsi128_si32(lodFixV);
+    const i32 lodB =
+        _mm_cvtsi128_si32(_mm_shuffle_epi32(lodFixV, _MM_SHUFFLE(2, 2, 2, 2)));
+#else
+    const f32 dudx = (s.duX - uvU * s.diwX) * viewDepth;
+    const f32 dvdx = (s.dvX - uvV * s.diwX) * viewDepth;
+    const f32 dudy = (s.duY - uvU * s.diwY) * viewDepth;
+    const f32 dvdy = (s.dvY - uvV * s.diwY) * viewDepth;
+    const f32 axS = dudx * 64.0f;
+    const f32 ayS = dvdx * 64.0f;
+    const f32 bxS = dudy * 64.0f;
+    const f32 byS = dvdy * 64.0f;
+    const f32 maxLodF = static_cast<f32>(renderer::kAtlasMipCount - 1u);
+    f32 lodMajor = 0.5f * fastLog2(axS * axS + ayS * ayS) + s.mipBias;
+    f32 lodMinor = 0.5f * fastLog2(bxS * bxS + byS * byS) + s.mipBias;
+    lodMajor = lodMajor < 0.0f ? 0.0f : (lodMajor > maxLodF ? maxLodF : lodMajor);
+    lodMinor = lodMinor < 0.0f ? 0.0f : (lodMinor > maxLodF ? maxLodF : lodMinor);
+    const i32 lodA = static_cast<i32>(lodMajor * 65536.0f);
+    const i32 lodB = static_cast<i32>(lodMinor * 65536.0f);
+#endif
+    constexpr i32 kMaxLodFix = static_cast<i32>(renderer::kAtlasMipCount - 1u) << 16;
+    const i32 lodAc = lodA < 0 ? 0 : (lodA > kMaxLodFix ? kMaxLodFix : lodA);
+    const i32 lodBc = lodB < 0 ? 0 : (lodB > kMaxLodFix ? kMaxLodFix : lodB);
+    const i32 lodMajFix = lodAc > lodBc ? lodAc : lodBc;
+    const i32 lodMinFix = lodAc > lodBc ? lodBc : lodAc;
+    f32 tr = 0.0f;
+    f32 tg = 0.0f;
+    f32 tb = 0.0f;
+    const i32 ratioFix = lodMajFix - lodMinFix;
+    if (ratioFix < 49152) {  // 0.75 mip level in 16.16
+        // Near-isotropic footprint: one trilinear sample.
+        const u32 l0 = static_cast<u32>(lodMajFix >> 16);
+        const f32 frac = static_cast<f32>(lodMajFix & 0xFFFF) * (1.0f / 65536.0f);
+#if defined(__SSE2__)
+        __m128 tex;
+        if (frac < 0.02f || l0 + 1u >= renderer::kAtlasMipCount) {
+            tex = sampleBilinear(mips[l0], uvU, uvV);
+        } else {
+            const __m128 lo = sampleBilinear(mips[l0], uvU, uvV);
+            const __m128 hi = sampleBilinear(mips[l0 + 1u], uvU, uvV);
+            tex = _mm_add_ps(lo, _mm_mul_ps(_mm_sub_ps(hi, lo), _mm_set1_ps(frac)));
+        }
+        tr = _mm_cvtss_f32(tex);
+        tg = _mm_cvtss_f32(_mm_shuffle_ps(tex, tex, _MM_SHUFFLE(1, 1, 1, 1)));
+        tb = _mm_cvtss_f32(_mm_shuffle_ps(tex, tex, _MM_SHUFFLE(2, 2, 2, 2)));
+#else
+        if (frac < 0.02f || l0 + 1u >= renderer::kAtlasMipCount) {
+            sampleBilinear(mips[l0], uvU, uvV, tr, tg, tb);
+        } else {
+            f32 r0, g0, b0, r1, g1, b1;
+            sampleBilinear(mips[l0], uvU, uvV, r0, g0, b0);
+            sampleBilinear(mips[l0 + 1u], uvU, uvV, r1, g1, b1);
+            tr = r0 + (r1 - r0) * frac;
+            tg = g0 + (g1 - g0) * frac;
+            tb = b0 + (b1 - b0) * frac;
+        }
+#endif
+    } else {
+        // Grazing footprint: 2 to 16 taps along the major axis, each bilinear
+        // at the minor-axis mip (nearest mip, no second blend).
+        i32 shift = (ratioFix + 16384) >> 16;  // floor(ratio + 0.25)
+        shift = shift < 1 ? 1 : (shift > 4 ? 4 : shift);
+        u32 taps = 1u << static_cast<u32>(shift);
+        if (taps > s.maxAniso) {
+            taps = s.maxAniso;
+        }
+#if defined(__SSE2__)
+        const __m128 dpair =
+            (lodBc > lodAc) ? _mm_shuffle_ps(d4, d4, _MM_SHUFFLE(3, 2, 3, 2)) : d4;
+        const f32 duMajor = _mm_cvtss_f32(dpair);
+        const f32 dvMajor =
+            _mm_cvtss_f32(_mm_shuffle_ps(dpair, dpair, _MM_SHUFFLE(1, 1, 1, 1)));
+#else
+        const f32 duMajor = lodBc > lodAc ? dudy : dudx;
+        const f32 dvMajor = lodBc > lodAc ? dvdy : dvdx;
+#endif
+        const u32 mip = static_cast<u32>((lodMinFix + 32768) >> 16);
+        // Normalize by the number of taps really taken (maxAniso may clamp it).
+        const f32 invTaps = 1.0f / static_cast<f32>(taps);
+        const MipLevel &lv = mips[mip];
+#if defined(__SSE2__)
+        __m128 acc = _mm_setzero_ps();
+        for (u32 i = 0; i < taps; ++i) {
+            const f32 off = (static_cast<f32>(i) + 0.5f) * invTaps - 0.5f;
+            acc = _mm_add_ps(
+                acc, sampleBilinear(lv, uvU + off * duMajor, uvV + off * dvMajor));
+        }
+        const __m128 tex = _mm_mul_ps(acc, _mm_set1_ps(invTaps));
+        tr = _mm_cvtss_f32(tex);
+        tg = _mm_cvtss_f32(_mm_shuffle_ps(tex, tex, _MM_SHUFFLE(1, 1, 1, 1)));
+        tb = _mm_cvtss_f32(_mm_shuffle_ps(tex, tex, _MM_SHUFFLE(2, 2, 2, 2)));
+#else
+        f32 accR = 0.0f;
+        f32 accG = 0.0f;
+        f32 accB = 0.0f;
+        for (u32 i = 0; i < taps; ++i) {
+            const f32 off = (static_cast<f32>(i) + 0.5f) * invTaps - 0.5f;
+            f32 r;
+            f32 g;
+            f32 b;
+            sampleBilinear(lv, uvU + off * duMajor, uvV + off * dvMajor, r, g, b);
+            accR += r;
+            accG += g;
+            accB += b;
+        }
+        tr = accR * invTaps;
+        tg = accG * invTaps;
+        tb = accB * invTaps;
+#endif
+    }
+    outR = tr;
+    outG = tg;
+    outB = tb;
+}
+
+inline void sampleFiltered(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 &outR,
+                           f32 &outG, f32 &outB) noexcept
+{
+    sampleMipChain(s, s.mips, viewDepth, ru, rv, outR, outG, outB);
+}
+
+// Cascaded shadow lookup for one receiver point: pick the cascade from the
+// camera-space depth, apply a normal offset and a slope-scaled depth bias, then
+// run a 3x3 or 5x5 PCF kernel. Returns 1 (fully lit) outside every cascade, so
+// distant geometry keeps its unshadowed directional light.
+inline f32 shadowVisibility(const ShadowFrame &sh, f32 px, f32 py, f32 pz, f32 gnx,
+                            f32 gny, f32 gnz, f32 lx, f32 ly, f32 lz) noexcept
+{
+    if (!sh.active || sh.maps == nullptr || sh.cascades == nullptr || sh.count == 0u ||
+        sh.resolution == 0u) {
+        return 1.0f;
+    }
+    const f32 nDotL = gnx * lx + gny * ly + gnz * lz;
+    if (nDotL <= 0.0f) {
+        return 1.0f;
+    }
+    const f32 viewDepth = (px - sh.cameraPosition.x) * sh.cameraForward.x +
+                          (py - sh.cameraPosition.y) * sh.cameraForward.y +
+                          (pz - sh.cameraPosition.z) * sh.cameraForward.z;
+    if (viewDepth < 0.0f) {
+        return 1.0f;
+    }
+    u32 ci = 0u;
+    while (ci + 1u < sh.count && viewDepth > sh.cascades[ci].splitEnd) {
+        ++ci;
+    }
+    const ShadowCascade &c = sh.cascades[ci];
+    if (viewDepth > c.splitEnd) {
+        return 1.0f;
+    }
+
+    const f32 ndl = clampf(nDotL, 0.05f, 1.0f);
+    const f32 sinTheta = fastSqrt(std::fmax(0.0f, 1.0f - ndl * ndl));
+    const f32 tanTheta = sinTheta / ndl;
+    // Normal offset pushes the receiver along its geometric normal before the
+    // light projection, and the slope bias covers the remaining depth gradient
+    // of a plane seen at a grazing light angle.
+    const f32 normalOffset = c.texelWorld * (1.0f + 0.5f * (1.0f - ndl));
+    const f32 biasWorld = c.texelWorld * clampf(0.35f + 0.75f * tanTheta, 0.35f, 3.0f);
+    const Vec4 clip = transform(c.lightClip,
+                                Vec4(px + gnx * normalOffset, py + gny * normalOffset,
+                                     pz + gnz * normalOffset, 1.0f));
+    const f32 u = clip.x * 0.5f + 0.5f;
+    const f32 v = 0.5f - clip.y * 0.5f;
+    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
+        return 1.0f;
+    }
+    const f32 receiver = clip.z * 0.5f + 0.5f - biasWorld / c.zRange;
+    if (receiver <= 0.0f) {
+        return 1.0f;
+    }
+
+    const i32 res = static_cast<i32>(sh.resolution);
+    const f32 *plane = sh.maps + static_cast<usize>(ci) * sh.resolution * sh.resolution;
+    const i32 cx = static_cast<i32>(u * static_cast<f32>(res));
+    const i32 cy = static_cast<i32>(v * static_cast<f32>(res));
+    const i32 radius = sh.pcfTaps >= 5u ? 2 : 1;
+    i32 x0 = cx - radius;
+    i32 x1 = cx + radius;
+    i32 y0 = cy - radius;
+    i32 y1 = cy + radius;
+    x0 = x0 < 0 ? 0 : x0;
+    y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 >= res ? res - 1 : x1;
+    y1 = y1 >= res ? res - 1 : y1;
+    if (x0 > x1 || y0 > y1) {
+        return 1.0f;
+    }
+    u32 lit = 0u;
+    for (i32 yy = y0; yy <= y1; ++yy) {
+        const f32 *row = plane + static_cast<usize>(yy) * sh.resolution;
+        for (i32 xx = x0; xx <= x1; ++xx) {
+            lit += receiver <= row[xx] ? 1u : 0u;
+        }
+    }
+    const f32 total = static_cast<f32>((x1 - x0 + 1) * (y1 - y0 + 1));
+    return static_cast<f32>(lit) / total;
+}
+
+// Fixed hemisphere kernel for SSAO (16 points) and 16 rotations around the
+// normal, built once before main. Points are on a golden-angle spiral, z > 0,
+// with lengths growing toward the rim.
+struct SsaoTables {
+    f32 points[16][3]{};
+    f32 rotCos[16]{};
+    f32 rotSin[16]{};
+    SsaoTables() noexcept
+    {
+        for (u32 i = 0; i < 16u; ++i) {
+            const f32 t = (static_cast<f32>(i) + 0.5f) / 16.0f;
+            const f32 r = std::sqrt(1.0f - t * t);
+            const f32 angle = static_cast<f32>(i) * 2.39996323f + 0.4f;
+            const f32 scale = 0.10f + 0.90f * t * t;
+            points[i][0] = std::cos(angle) * r * scale;
+            points[i][1] = std::sin(angle) * r * scale;
+            points[i][2] = t * scale;
+        }
+        for (u32 i = 0; i < 16u; ++i) {
+            const f32 angle = static_cast<f32>(i) * (2.0f * kPi / 16.0f);
+            rotCos[i] = std::cos(angle);
+            rotSin[i] = std::sin(angle);
+        }
+    }
+};
+const SsaoTables g_ssao;
+
+inline Vec3 worldFromDepth(const ViewInfo &view, u32 width, u32 height, f32 px, f32 py,
+                           f32 depth, f32 tanHalf) noexcept
+{
+    const f32 ndcX = ((px + 0.5f) / static_cast<f32>(width)) * 2.0f - 1.0f;
+    const f32 ndcY = 1.0f - ((py + 0.5f) / static_cast<f32>(height)) * 2.0f;
+    if (view.orthographic) {
+        const f32 hw = view.orthoHalfHeight * view.aspect;
+        return view.position + view.right * (ndcX * hw) +
+               view.up * (ndcY * view.orthoHalfHeight) + view.forward * depth;
+    }
+    Vec3 dir = view.forward + view.right * (ndcX * tanHalf * view.aspect) +
+               view.up * (ndcY * tanHalf);
+    const f32 len = std::sqrt(dot(dir, dir));
+    if (len > 1e-6f) {
+        dir = dir * (1.0f / len);
+    }
+    const f32 cosF = dot(dir, view.forward);
+    const f32 t = cosF > 1e-4f ? depth / cosF : depth;
+    return view.position + dir * t;
+}
+
+inline bool projectWorld(const ViewInfo &view, u32 width, u32 height, const Vec3 &p,
+                         f32 tanHalf, f32 &sx, f32 &sy, f32 &viewZ) noexcept
+{
+    const Vec3 rel = p - view.position;
+    const f32 vx = dot(rel, view.right);
+    const f32 vy = dot(rel, view.up);
+    viewZ = dot(rel, view.forward);
+    if (viewZ <= view.nearPlane) {
+        return false;
+    }
+    f32 ndcX;
+    f32 ndcY;
+    if (view.orthographic) {
+        const f32 hh = view.orthoHalfHeight;
+        ndcX = vx / (hh * view.aspect);
+        ndcY = vy / hh;
+    } else {
+        ndcX = vx / (viewZ * tanHalf * view.aspect);
+        ndcY = vy / (viewZ * tanHalf);
+    }
+    sx = (ndcX * 0.5f + 0.5f) * static_cast<f32>(width);
+    sy = (0.5f - ndcY * 0.5f) * static_cast<f32>(height);
+    return sx >= 0.0f && sx < static_cast<f32>(width) && sy >= 0.0f &&
+           sy < static_cast<f32>(height);
+}
+
+// Cook-Torrance shading of one pixel: base color (tint * linear texture), TBN
+// normal mapping, ambient sky/ground with simple hemisphere occlusion, and the
+// sorted punctual light buffer (directional, point, spot).
+inline void shadePbr(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 inNx, f32 inNy,
+                     f32 inNz, f32 inTx, f32 inTy, f32 inTz, f32 px, f32 py, f32 pz,
+                     f32 tr, f32 tg, f32 tb, f32 &outR, f32 &outG, f32 &outB) noexcept
+{
+    f32 nLen = fastSqrt(inNx * inNx + inNy * inNy + inNz * inNz);
+    f32 nx = inNx;
+    f32 ny = inNy;
+    f32 nz = inNz;
+    if (nLen > 1e-6f) {
+        const f32 inv = 1.0f / nLen;
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+    } else {
+        nx = 0.0f;
+        ny = 1.0f;
+        nz = 0.0f;
+    }
+
+    // Geometric normal for the shadow bias: it stays smooth on curved faces
+    // and excludes the normal-map detail that must not drive self-shadowing.
+    const f32 gnx = nx;
+    const f32 gny = ny;
+    const f32 gnz = nz;
+
+    const Vec3 albedo(s.base.x * tr, s.base.y * tg, s.base.z * tb);
+    const f32 metallic = clampf(s.metallic, 0.0f, 1.0f);
+    const f32 rough = clampf(s.roughness, 0.045f, 1.0f);
+    if (s.debugView == 3u) {  // Albedo
+        outR = albedo.x;
+        outG = albedo.y;
+        outB = albedo.z;
+        return;
+    }
+    if (s.debugView == 6u) {  // Roughness
+        outR = rough;
+        outG = rough;
+        outB = rough;
+        return;
+    }
+
+    if (s.normalMap) {
+        f32 mr = 0.0f;
+        f32 mg = 0.0f;
+        f32 mb = 1.0f;
+        sampleMipChain(s, s.normalMips, viewDepth, ru, rv, mr, mg, mb);
+        // Tangent frame: Gram-Schmidt orthogonalisation, fallback for poles.
+        f32 tx = inTx;
+        f32 ty = inTy;
+        f32 tz = inTz;
+        const f32 tDotN = tx * nx + ty * ny + tz * nz;
+        tx -= nx * tDotN;
+        ty -= ny * tDotN;
+        tz -= nz * tDotN;
+        f32 tLen = fastSqrt(tx * tx + ty * ty + tz * tz);
+        if (tLen < 1e-5f) {
+            const f32 ax = std::fabs(ny) < 0.9f ? 0.0f : 1.0f;
+            const f32 ay = std::fabs(ny) < 0.9f ? 1.0f : 0.0f;
+            tx = ay * nz - 0.0f * ny;
+            ty = 0.0f * nx - ax * nz;
+            tz = ax * ny - ay * nx;
+            tLen = fastSqrt(tx * tx + ty * ty + tz * tz);
+        }
+        const f32 invT = tLen > 1e-6f ? 1.0f / tLen : 0.0f;
+        tx *= invT;
+        ty *= invT;
+        tz *= invT;
+        const f32 bx = (ny * tz - nz * ty) * s.tangentSign;
+        const f32 by = (nz * tx - nx * tz) * s.tangentSign;
+        const f32 bz = (nx * ty - ny * tx) * s.tangentSign;
+        mr *= s.normalStrength;
+        mg *= s.normalStrength;
+        const f32 mnx = tx * mr + bx * mg + nx * mb;
+        const f32 mny = ty * mr + by * mg + ny * mb;
+        const f32 mnz = tz * mr + bz * mg + nz * mb;
+        const f32 mLen = fastSqrt(mnx * mnx + mny * mny + mnz * mnz);
+        if (mLen > 1e-6f) {
+            const f32 inv = 1.0f / mLen;
+            nx = mnx * inv;
+            ny = mny * inv;
+            nz = mnz * inv;
+        }
+    }
+
+    if (s.debugView == 4u) {  // Normals
+        outR = nx * 0.5f + 0.5f;
+        outG = ny * 0.5f + 0.5f;
+        outB = nz * 0.5f + 0.5f;
+        return;
+    }
+
+    const f32 alpha = rough * rough;
+    const f32 alpha2 = alpha * alpha;
+    const Vec3 f0(0.04f + (albedo.x - 0.04f) * metallic,
+                  0.04f + (albedo.y - 0.04f) * metallic,
+                  0.04f + (albedo.z - 0.04f) * metallic);
+    const Vec3 diffuse(albedo.x * (1.0f - metallic), albedo.y * (1.0f - metallic),
+                       albedo.z * (1.0f - metallic));
+
+    const f32 vx0 = s.camera.x - px;
+    const f32 vy0 = s.camera.y - py;
+    const f32 vz0 = s.camera.z - pz;
+    const f32 vLen = fastSqrt(vx0 * vx0 + vy0 * vy0 + vz0 * vz0);
+    const f32 invV = vLen > 1e-6f ? 1.0f / vLen : 0.0f;
+    const f32 vx = vx0 * invV;
+    const f32 vy = vy0 * invV;
+    const f32 vz = vz0 * invV;
+    const f32 nDotV = std::fmax(nx * vx + ny * vy + nz * vz, 1e-4f);
+
+    Vec3 Lo(0.0f, 0.0f, 0.0f);
+    auto addLight = [&](f32 lx, f32 ly, f32 lz, f32 rr, f32 rg, f32 rb) noexcept {
+        const f32 nDotL = nx * lx + ny * ly + nz * lz;
+        if (nDotL <= 0.0f) {
+            return;
+        }
+        f32 hx = lx + vx;
+        f32 hy = ly + vy;
+        f32 hz = lz + vz;
+        const f32 hLen2 = hx * hx + hy * hy + hz * hz;
+        if (hLen2 < 1e-8f) {
+            return;
+        }
+        const f32 invH = 1.0f / fastSqrt(hLen2);
+        hx *= invH;
+        hy *= invH;
+        hz *= invH;
+        const f32 nDotH = clampf(nx * hx + ny * hy + nz * hz, 0.0f, 1.0f);
+        const f32 vDotH = clampf(vx * hx + vy * hy + vz * hz, 0.0f, 1.0f);
+        const f32 D = distributionGGX(nDotH, alpha2);
+        const f32 G = geometrySmith(nDotV, nDotL, alpha);
+        const f32 k = D * G / (4.0f * nDotV * nDotL + 1e-6f);
+        const f32 fR = fresnelSchlick(vDotH, f0.x);
+        const f32 fG = fresnelSchlick(vDotH, f0.y);
+        const f32 fB = fresnelSchlick(vDotH, f0.z);
+        const f32 invPi = 1.0f / kPi;
+        Lo.x += (diffuse.x * invPi + fR * k) * rr * nDotL;
+        Lo.y += (diffuse.y * invPi + fG * k) * rg * nDotL;
+        Lo.z += (diffuse.z * invPi + fB * k) * rb * nDotL;
+    };
+
+    if (s.lights != nullptr && s.lights->count > 0u) {
+        const renderer::LightBuffer &buffer = *s.lights;
+        for (u32 i = 0; i < buffer.count; ++i) {
+            const renderer::Light &light = buffer.lights[i];
+            f32 rr = light.color.x * light.intensity;
+            f32 rg = light.color.y * light.intensity;
+            f32 rb = light.color.z * light.intensity;
+            f32 lx = 0.0f;
+            f32 ly = 0.0f;
+            f32 lz = 0.0f;
+            if (light.type == renderer::LightType::Directional) {
+                lx = -light.direction.x;
+                ly = -light.direction.y;
+                lz = -light.direction.z;
+                if (s.shadow != nullptr && s.shadow->active && s.shadow->lightIndex == i) {
+                    const f32 visibility = shadowVisibility(*s.shadow, px, py, pz, gnx, gny,
+                                                            gnz, lx, ly, lz);
+                    if (visibility <= 0.0f) {
+                        continue;
+                    }
+                    rr *= visibility;
+                    rg *= visibility;
+                    rb *= visibility;
+                }
+            } else {
+                const f32 tox = light.position.x - px;
+                const f32 toy = light.position.y - py;
+                const f32 toz = light.position.z - pz;
+                const f32 d2 = tox * tox + toy * toy + toz * toz;
+                if (d2 < 1e-8f) {
+                    continue;
+                }
+                const f32 dist = fastSqrt(d2);
+                if (dist >= light.range) {
+                    continue;
+                }
+                const f32 ratio = dist / light.range;
+                const f32 r2 = ratio * ratio;
+                const f32 win = 1.0f - r2 * r2;
+                const f32 att = (win > 0.0f ? win * win : 0.0f) /
+                                (d2 > 0.01f ? d2 : 0.01f);
+                const f32 invD = 1.0f / dist;
+                lx = tox * invD;
+                ly = toy * invD;
+                lz = toz * invD;
+                if (light.type == renderer::LightType::Spot) {
+                    const f32 cosA = -(light.direction.x * lx + light.direction.y * ly +
+                                       light.direction.z * lz);
+                    const f32 denom = light.innerCos - light.outerCos;
+                    f32 t = denom > 1e-5f
+                                ? clampf((cosA - light.outerCos) / denom, 0.0f, 1.0f)
+                                : (cosA >= light.innerCos ? 1.0f : 0.0f);
+                    const f32 cone = t * t * (3.0f - 2.0f * t);
+                    if (cone <= 0.0f) {
+                        continue;
+                    }
+                    rr *= att * cone;
+                    rg *= att * cone;
+                    rb *= att * cone;
+                } else {
+                    rr *= att;
+                    rg *= att;
+                    rb *= att;
+                }
+            }
+            addLight(lx, ly, lz, rr, rg, rb);
+        }
+    } else {
+        // Fallback key light when the caller passes an empty buffer.
+        const Vec3 L = normalize(Vec3(kLightX, kLightY, kLightZ));
+        addLight(L.x, L.y, L.z, 2.2f, 2.134f, 2.046f);
+    }
+
+    // Ambient: hemispherical sky/ground irradiance and simple hemisphere
+    // occlusion derived from the normal elevation.
+    const Vec3 skyAmb(0.30f, 0.33f, 0.38f);
+    const Vec3 groundAmb(0.09f, 0.08f, 0.07f);
+    const f32 up = clampf(0.5f + 0.5f * ny, 0.0f, 1.0f);
+    const f32 hemiR = groundAmb.x + (skyAmb.x - groundAmb.x) * up;
+    const f32 hemiG = groundAmb.y + (skyAmb.y - groundAmb.y) * up;
+    const f32 hemiB = groundAmb.z + (skyAmb.z - groundAmb.z) * up;
+    const f32 ao = 0.55f + 0.45f * up;
+    // Simple sky reflection: smooth metal mirrors the hemisphere, rough metal
+    // fades toward diffuse; dielectric F0 (0.04) stays a faint rim.
+    const f32 ambSpec = (1.0f - 0.55f * rough) * ao;
+    outR = Lo.x + diffuse.x * hemiR * ao + f0.x * hemiR * ambSpec + s.emissive.x;
+    outG = Lo.y + diffuse.y * hemiG * ao + f0.y * hemiG * ambSpec + s.emissive.y;
+    outB = Lo.z + diffuse.z * hemiB * ao + f0.z * hemiB * ambSpec + s.emissive.z;
+}
+
+template <bool kDepth16, bool kMsaa>
 inline u32 rasterizeSpan(const Span &s) noexcept
 {
     u64 pixels = 0;
-    [[maybe_unused]] const Vec3 light = normalize(Vec3(kLightX, kLightY, kLightZ));
-    [[maybe_unused]] const bool shiny = s.specular > 0.001f;
 
     f32 iw = s.iw;
     f32 u = s.u;
     f32 v = s.v;
-    [[maybe_unused]] f32 nx = s.nx;
-    [[maybe_unused]] f32 ny = s.ny;
-    [[maybe_unused]] f32 nz = s.nz;
-    [[maybe_unused]] f32 wx = s.wx;
-    [[maybe_unused]] f32 wy = s.wy;
-    [[maybe_unused]] f32 wz = s.wz;
+    f32 nx = s.nx;
+    f32 ny = s.ny;
+    f32 nz = s.nz;
+    f32 wx = s.wx;
+    f32 wy = s.wy;
+    f32 wz = s.wz;
+    f32 tx = s.tx;
+    f32 ty = s.ty;
+    f32 tz = s.tz;
     i64 w0 = s.w0;
     i64 w1 = s.w1;
     i64 w2 = s.w2;
@@ -360,17 +1170,43 @@ inline u32 rasterizeSpan(const Span &s) noexcept
         f32 riw = iw;
         f32 ru = u;
         f32 rv = v;
-        [[maybe_unused]] f32 rnx = nx;
-        [[maybe_unused]] f32 rny = ny;
-        [[maybe_unused]] f32 rnz = nz;
-        [[maybe_unused]] f32 rwx = wx;
-        [[maybe_unused]] f32 rwy = wy;
-        [[maybe_unused]] f32 rwz = wz;
+        f32 rnx = nx;
+        f32 rny = ny;
+        f32 rnz = nz;
+        f32 rwx = wx;
+        f32 rwy = wy;
+        f32 rwz = wz;
+        f32 rtx = tx;
+        f32 rty = ty;
+        f32 rtz = tz;
         i64 rw0 = w0;
         i64 rw1 = w1;
         i64 rw2 = w2;
-        u16 *depthRow = s.depth + static_cast<usize>(y) * s.width;
-        u32 *colorRow = s.target + static_cast<usize>(y) * s.width;
+        using DepthT = std::conditional_t<kDepth16, u16, f32>;
+        const usize rowPixels = static_cast<usize>(y) * s.width;
+        DepthT *depthRow = [&]() noexcept {
+            if constexpr (kMsaa) {
+                if constexpr (kDepth16) {
+                    return s.msaaDepthU16 + rowPixels * s.samples;
+                } else {
+                    return s.msaaDepthF32 + rowPixels * s.samples;
+                }
+            } else {
+                if constexpr (kDepth16) {
+                    return s.depthU16 + rowPixels;
+                } else {
+                    return s.depthF32 + rowPixels;
+                }
+            }
+        }();
+        u32 *msaaColorRow =
+            kMsaa ? s.msaaColor + rowPixels * s.samples : nullptr;
+        u16 *overdrawRow =
+            s.overdraw != nullptr ? s.overdraw + rowPixels : nullptr;
+        const usize rowBase = rowPixels;
+        f32 *rowR = s.colorR + rowBase;
+        f32 *rowG = s.colorG + rowBase;
+        f32 *rowB = s.colorB + rowBase;
 
         // ---- Exact span of the row. The three edge equations say where the
         // triangle starts and stops, so the loop runs over the pixels it covers
@@ -378,179 +1214,222 @@ inline u32 rasterizeSpan(const Span &s) noexcept
         // visits its own area, not ten times that.
         i64 lo = s.pxMin;
         i64 hi = s.pxMax;
-        if (!rowSpan(rw0, s.sx0, s.pxMin, lo, hi) ||
-            !rowSpan(rw1, s.sx1, s.pxMin, lo, hi) ||
-            !rowSpan(rw2, s.sx2, s.pxMin, lo, hi) || lo > hi) {
-            lo = 1;
-            hi = 0;
+        i64 ew0 = rw0;
+        i64 ew1 = rw1;
+        i64 ew2 = rw2;
+        if constexpr (kMsaa) {
+            // MSAA keeps the bounding box: a sample can sit outside the pixel
+            // centre, so the exact-centre row span would cut covered pixels.
+            lo = s.pxMin;
+            hi = s.pxMax;
         } else {
-            pixels += static_cast<u64>(hi - lo + 1);
+            if (!rowSpan(rw0, s.sx0, s.pxMin, lo, hi) ||
+                !rowSpan(rw1, s.sx1, s.pxMin, lo, hi) ||
+                !rowSpan(rw2, s.sx2, s.pxMin, lo, hi) || lo > hi) {
+                lo = 1;
+                hi = 0;
+            } else {
+                pixels += static_cast<u64>(hi - lo + 1);
+            }
         }
-        if (lo > s.pxMin && lo <= hi) {
-            const f32 skip = static_cast<f32>(lo - s.pxMin);
-            riw += s.diwX * skip;
-            ru += s.duX * skip;
-            rv += s.dvX * skip;
-            if constexpr (kCurved) {
+        if constexpr (!kMsaa) {
+            if (lo > s.pxMin && lo <= hi) {
+                const f32 skip = static_cast<f32>(lo - s.pxMin);
+                riw += s.diwX * skip;
+                ru += s.duX * skip;
+                rv += s.dvX * skip;
                 rnx += s.dnxX * skip;
                 rny += s.dnyX * skip;
                 rnz += s.dnzX * skip;
                 rwx += s.dwxX * skip;
                 rwy += s.dwyX * skip;
                 rwz += s.dwzX * skip;
+                rtx += s.dtxX * skip;
+                rty += s.dtyX * skip;
+                rtz += s.dtzX * skip;
+                if (s.debugWire) {
+                    const i64 iskip = lo - s.pxMin;
+                    ew0 += s.sx0 * iskip;
+                    ew1 += s.sx1 * iskip;
+                    ew2 += s.sx2 * iskip;
+                }
             }
         }
 
         for (i32 x = static_cast<i32>(lo); x <= static_cast<i32>(hi); ++x) {
             {
-                // Depth is the distance to the eye, in linear steps of 3.8 mm
-                // over 250 m. The usual 16-bit NDC z spends almost every level
-                // near the eye and fights at 50 m: this one keeps the road on
-                // the ground and the hills on the grass.
+                // Depth is the view depth in metres (f32), or a linear 0..65534
+                // ramp between the camera near and far planes for u16. Both
+                // modes apply the same material polygon offset in metres:
+                // slope = d(viewDepth)/dpixel = viewDepth^2 * |diw|.
                 const f32 viewDepth = fastRecip(riw);
-                const f32 depthMeters = viewDepth * (65535.0f / 250.0f);
-                const f32 biased = depthMeters - static_cast<f32>(s.depthBias);
-                const u16 depth = static_cast<u16>(biased > 0.0f ? biased : 0.0f);
-                if (depth <= depthRow[x]) {
-                    u32 texel = s.boxFilter
-                                    ? sampleTexelBox2(s.atlas, s.tileBase, ru * viewDepth,
-                                                      rv * viewDepth)
-                                    : sampleTexel(s.atlas, s.tileBase, ru * viewDepth,
-                                                  rv * viewDepth);
-                    if (s.farScale > 0.0f) {
-                        const f32 far = (viewDepth - s.farStart) * s.farScale;
-                        if (far > 0.0f) {
-                            const f32 t = far > 1.0f ? 1.0f : far;
-                            const u32 avg = s.averageColor;
-                            const u32 r = static_cast<u32>(
-                                static_cast<f32>((texel >> 16) & 0xFFu) * (1.0f - t) +
-                                static_cast<f32>((avg >> 16) & 0xFFu) * t);
-                            const u32 g = static_cast<u32>(
-                                static_cast<f32>((texel >> 8) & 0xFFu) * (1.0f - t) +
-                                static_cast<f32>((avg >> 8) & 0xFFu) * t);
-                            const u32 b = static_cast<u32>(
-                                static_cast<f32>(texel & 0xFFu) * (1.0f - t) +
-                                static_cast<f32>(avg & 0xFFu) * t);
-                            texel = (r << 16) | (g << 8) | b;
+                f32 biased = viewDepth;
+                if (s.polyActive) {
+                    const f32 slope = s.diwAbsMax * viewDepth * viewDepth;
+                    biased += s.polyFactor * slope + s.polyUnits * s.depthUnitMeters;
+                }
+                DepthT depth;
+                if constexpr (kDepth16) {
+                    const f32 scaled = (biased - s.nearPlane) * s.depth16Scale;
+                    depth = scaled <= 0.0f
+                                ? static_cast<u16>(0)
+                                : (scaled >= kDepth16Max
+                                       ? static_cast<u16>(65534u)
+                                       : static_cast<u16>(scaled));
+                } else {
+                    depth = biased <= 0.0f ? 0.0f : biased;
+                }
+                u32 passMask = 1u;
+                DepthT sampleDepth[4];
+                if constexpr (kMsaa) {
+                    // Per-sample coverage from the three edge equations at the
+                    // rotated-grid positions, then one depth test per sample.
+                    passMask = 0u;
+                    const f32 dviewDx = -s.diwX * viewDepth * viewDepth;
+                    const f32 dviewDy = -s.diwY * viewDepth * viewDepth;
+                    const i32 *offX = s.samples == 2u ? kMsaa2X8 : kMsaa4X8;
+                    const i32 *offY = s.samples == 2u ? kMsaa2Y8 : kMsaa4Y8;
+                    for (u32 si = 0; si < s.samples; ++si) {
+                        const i32 dx8 = offX[si];
+                        const i32 dy8 = offY[si];
+                        const i64 c0 = ew0 * 8 + static_cast<i64>(dx8) * s.sx0 +
+                                       static_cast<i64>(dy8) * s.sy0;
+                        const i64 c1 = ew1 * 8 + static_cast<i64>(dx8) * s.sx1 +
+                                       static_cast<i64>(dy8) * s.sy1;
+                        const i64 c2 = ew2 * 8 + static_cast<i64>(dx8) * s.sx2 +
+                                       static_cast<i64>(dy8) * s.sy2;
+                        if (c0 < 0 || c1 < 0 || c2 < 0) {
+                            continue;
+                        }
+                        const f32 bs = biased + (static_cast<f32>(dx8) * 0.125f) * dviewDx +
+                                       (static_cast<f32>(dy8) * 0.125f) * dviewDy;
+                        DepthT sd;
+                        if constexpr (kDepth16) {
+                            const f32 scaled = (bs - s.nearPlane) * s.depth16Scale;
+                            sd = scaled <= 0.0f
+                                     ? static_cast<u16>(0)
+                                     : (scaled >= kDepth16Max
+                                            ? static_cast<u16>(65534u)
+                                            : static_cast<u16>(scaled));
+                        } else {
+                            sd = bs <= 0.0f ? 0.0f : bs;
+                        }
+                        if (sd < depthRow[static_cast<usize>(x) * s.samples + si]) {
+                            passMask |= 1u << si;
+                            sampleDepth[si] = sd;
                         }
                     }
-                    u32 pixel = 0;
-
-                    if constexpr (kCurved) {
-                        // Per-pixel lighting: the normal and the world position
-                        // arrive divided by w, one multiply by the depth gives
-                        // them back. A coarse sphere then still reads as round
-                        // metal instead of a faceted ball.
-                        f32 ax = rnx * viewDepth;
-                        f32 ay = rny * viewDepth;
-                        f32 az = rnz * viewDepth;
-                        const f32 normalLength = std::sqrt(ax * ax + ay * ay + az * az);
-                        if (normalLength > 1e-6f) {
-                            const f32 invNormal = 1.0f / normalLength;
-                            ax *= invNormal;
-                            ay *= invNormal;
-                            az *= invNormal;
+                }
+                bool shade;
+                if (s.debugOverdraw && overdrawRow != nullptr) {
+                    if constexpr (kMsaa) {
+                        if (passMask != 0u && overdrawRow[x] < 65535u) {
+                            ++overdrawRow[x];
                         }
-                        const f32 nDotL = ax * light.x + ay * light.y + az * light.z;
-                        const f32 diffuse = nDotL > 0.0f ? nDotL : 0.0f;
-                        const f32 ambient = 0.33f + 0.20f * (0.5f + 0.5f * ay);
-                        const f32 lum = ambient + 0.68f * diffuse;
-
-                        f32 highlight = 0.0f;
-                        if (shiny && diffuse > 0.0f) {
-                            const f32 ex = s.camera.x - rwx * viewDepth;
-                            const f32 ey = s.camera.y - rwy * viewDepth;
-                            const f32 ez = s.camera.z - rwz * viewDepth;
-                            const f32 viewLength = std::sqrt(ex * ex + ey * ey + ez * ez);
-                            if (viewLength > 1e-5f) {
-                                const f32 invView = 1.0f / viewLength;
-                                f32 hx = ex * invView + light.x;
-                                f32 hy = ey * invView + light.y;
-                                f32 hz = ez * invView + light.z;
-                                const f32 halfLength =
-                                    std::sqrt(hx * hx + hy * hy + hz * hz);
-                                if (halfLength > 1e-5f) {
-                                    const f32 d = (ax * hx + ay * hy + az * hz) / halfLength;
-                                    // No visible highlight below 0.55, and no
-                                    // denormal squarings either.
-                                    if (d > 0.55f) {
-                                        f32 p = d * d;
-                                        p *= p;
-                                        p *= p;
-                                        p *= p;
-                                        p *= p;
-                                        p *= p;
-                                        highlight = s.specular * p;
-                                    }
-                                }
+                    } else if (overdrawRow[x] < 65535u) {
+                        ++overdrawRow[x];
+                    }
+                    shade = false;
+                } else if constexpr (kMsaa) {
+                    shade = passMask != 0u;
+                } else {
+                    shade = depth < depthRow[x];
+                }
+                if (shade) {
+                    f32 tr;
+                    f32 tg;
+                    f32 tb;
+                    sampleFiltered(s, viewDepth, ru, rv, tr, tg, tb);
+                    f32 rr = 0.0f;
+                    f32 gg = 0.0f;
+                    f32 bb = 0.0f;
+                    if (s.debugWire) {
+                        const f32 d0 = static_cast<f32>(ew0) * s.invEdge0;
+                        const f32 d1 = static_cast<f32>(ew1) * s.invEdge1;
+                        const f32 d2 = static_cast<f32>(ew2) * s.invEdge2;
+                        f32 dist = d0 < d1 ? d0 : d1;
+                        dist = dist < d2 ? dist : d2;
+                        if (dist < 0.0f) {
+                            dist = 0.0f;
+                        }
+                        const f32 edge = clampf((1.3f - dist) / 0.8f, 0.0f, 1.0f);
+                        const f32 lum = 0.2126f * s.base.x * tr + 0.7152f * s.base.y * tg +
+                                        0.0722f * s.base.z * tb;
+                        const f32 face = 0.035f + 0.16f * clampf(lum, 0.0f, 1.0f);
+                        rr = face + (0.78f - face) * edge;
+                        gg = face + (0.88f - face) * edge;
+                        bb = face + (1.0f - face) * edge;
+                    } else {
+                        // Per-pixel PBR: the interpolated normal, tangent and world
+                        // position arrive divided by w; one multiply by the view
+                        // depth gives them back.
+                        shadePbr(s, viewDepth, ru, rv, rnx * viewDepth, rny * viewDepth,
+                                 rnz * viewDepth, rtx * viewDepth, rty * viewDepth,
+                                 rtz * viewDepth, rwx * viewDepth, rwy * viewDepth,
+                                 rwz * viewDepth, tr, tg, tb, rr, gg, bb);
+                        if (s.debugView <= 2u) {
+                            f32 fog = s.fogT;
+                            if (s.fogVaries) {
+                                fog = clampf((viewDepth - 70.0f) * (1.0f / 130.0f), 0.0f,
+                                             0.85f);
+                            }
+                            if (fog > 0.0f) {
+                                rr = lerp(rr, s.skyLinear.x, fog);
+                                gg = lerp(gg, s.skyLinear.y, fog);
+                                bb = lerp(bb, s.skyLinear.z, fog);
                             }
                         }
-
-                        const f32 tr = static_cast<f32>((texel >> 16) & 0xFFu) *
-                                       (1.0f / 255.0f);
-                        const f32 tg = static_cast<f32>((texel >> 8) & 0xFFu) *
-                                       (1.0f / 255.0f);
-                        const f32 tb = static_cast<f32>(texel & 0xFFu) *
-                                       (1.0f / 255.0f);
-                        const f32 rr = s.base.x * tr * lum + highlight;
-                        const f32 gg = s.base.y * tg * lum + highlight;
-                        const f32 bb = s.base.z * tb * lum + highlight;
-                        const f32 fog = clampf((viewDepth - 70.0f) * (1.0f / 130.0f),
-                                               0.0f, 0.85f);
-                        pixel = packRgb(lerp(rr, s.skyLinear.x, fog),
-                                        lerp(gg, s.skyLinear.y, fog),
-                                        lerp(bb, s.skyLinear.z, fog));
-                    } else {
-                        // Shading in integer space: lightR already carries the
-                        // sRGB curve, so this matches the per-pixel path.
-                        u32 r = (((texel >> 16) & 0xFFu) * s.lightR) >> 8;
-                        u32 g = (((texel >> 8) & 0xFFu) * s.lightG) >> 8;
-                        u32 b = ((texel & 0xFFu) * s.lightB) >> 8;
-                        r += s.spec;
-                        g += s.spec;
-                        b += s.spec;
-                        r = r > 255u ? 255u : r;
-                        g = g > 255u ? 255u : g;
-                        b = b > 255u ? 255u : b;
-
-                        u32 fog = s.fog;
-                        if (s.fogVaries) {
-                            const f32 t = (viewDepth - 70.0f) * (217.0f / 130.0f);
-                            fog = static_cast<u32>(t < 0.0f ? 0.0f
-                                                           : (t > 217.0f ? 217.0f : t));
-                        }
-                        if (fog != 0u) {
-                            // 0..217 in 8 bits: fog never hides a face
-                            // completely, so the shift blend stays in range.
-                            const i32 f = static_cast<i32>(fog);
-                            r = static_cast<u32>(static_cast<i32>(r) +
-                                                 (((static_cast<i32>(s.skyR) -
-                                                    static_cast<i32>(r)) * f) >> 8));
-                            g = static_cast<u32>(static_cast<i32>(g) +
-                                                 (((static_cast<i32>(s.skyG) -
-                                                    static_cast<i32>(g)) * f) >> 8));
-                            b = static_cast<u32>(static_cast<i32>(b) +
-                                                 (((static_cast<i32>(s.skyB) -
-                                                    static_cast<i32>(b)) * f) >> 8));
-                        }
-                        pixel = (r << 16) | (g << 8) | b;
                     }
 
-                    colorRow[x] = pixel;
-                    depthRow[x] = depth;
+                    if constexpr (kMsaa) {
+                        const f32 dither =
+                            bayerOffset(static_cast<u32>(x), static_cast<u32>(y));
+                        u32 pixel;
+                        if (s.debugEncode) {
+                            const u32 R = encodeSrgb(rr * s.exposure, dither);
+                            const u32 G = encodeSrgb(gg * s.exposure, dither);
+                            const u32 B = encodeSrgb(bb * s.exposure, dither);
+                            pixel = (R << 16) | (G << 8) | B;
+                        } else {
+                            pixel = resolvePixel(s.toneLut, rr, gg, bb, s.exposure, dither);
+                        }
+                        const usize base = static_cast<usize>(x) * s.samples;
+                        for (u32 si = 0; si < s.samples; ++si) {
+                            if ((passMask & (1u << si)) != 0u) {
+                                msaaColorRow[base + si] = pixel;
+                                depthRow[base + si] = sampleDepth[si];
+                            }
+                        }
+                        ++pixels;
+                    } else {
+                        rowR[x] = rr;
+                        rowG[x] = gg;
+                        rowB[x] = bb;
+                        depthRow[x] = depth;
+                    }
                 }
+            }
+            if constexpr (kMsaa) {
+                ew0 += s.sx0;
+                ew1 += s.sx1;
+                ew2 += s.sx2;
+            } else if (s.debugWire) {
+                ew0 += s.sx0;
+                ew1 += s.sx1;
+                ew2 += s.sx2;
             }
             riw += s.diwX;
             ru += s.duX;
             rv += s.dvX;
-            if constexpr (kCurved) {
-                rnx += s.dnxX;
-                rny += s.dnyX;
-                rnz += s.dnzX;
-                rwx += s.dwxX;
-                rwy += s.dwyX;
-                rwz += s.dwzX;
-            }
+            rnx += s.dnxX;
+            rny += s.dnyX;
+            rnz += s.dnzX;
+            rwx += s.dwxX;
+            rwy += s.dwyX;
+            rwz += s.dwzX;
+            rtx += s.dtxX;
+            rty += s.dtyX;
+            rtz += s.dtzX;
         }
 
         w0 += s.sy0;
@@ -559,32 +1438,270 @@ inline u32 rasterizeSpan(const Span &s) noexcept
         iw += s.diwY;
         u += s.duY;
         v += s.dvY;
-        if constexpr (kCurved) {
-            nx += s.dnxY;
-            ny += s.dnyY;
-            nz += s.dnzY;
-            wx += s.dwxY;
-            wy += s.dwyY;
-            wz += s.dwzY;
-        }
+        nx += s.dnxY;
+        ny += s.dnyY;
+        nz += s.dnzY;
+        wx += s.dwxY;
+        wy += s.dwyY;
+        wz += s.dwzY;
+        tx += s.dtxY;
+        ty += s.dtyY;
+        tz += s.dtzY;
     }
 
     return static_cast<u32>(pixels);
 }
 
+// ---- Shadow map depth rasterizer ------------------------------------------
+// Depth-only triangle: clip against the light's near/far planes, project to the
+// cascade map and scan with the same fixed-point edges as the main rasterizer.
+// No attributes, no shading, no texture: only the depth plane is advanced.
+struct ShadowVert {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 z = 0.0f; // NDC depth in [-1, 1]
+};
+
+inline void shadowRasterTriangle(const ShadowVert &a, const ShadowVert &b,
+                                 const ShadowVert &c, f32 *depth, i32 res) noexcept
+{
+    auto toFixed = [](f32 v) noexcept -> i32 {
+        return static_cast<i32>(std::floor(v * static_cast<f32>(kSubPixelScale)));
+    };
+    i32 x0 = toFixed((a.x * 0.5f + 0.5f) * static_cast<f32>(res));
+    i32 y0 = toFixed((0.5f - a.y * 0.5f) * static_cast<f32>(res));
+    i32 x1 = toFixed((b.x * 0.5f + 0.5f) * static_cast<f32>(res));
+    i32 y1 = toFixed((0.5f - b.y * 0.5f) * static_cast<f32>(res));
+    i32 x2 = toFixed((c.x * 0.5f + 0.5f) * static_cast<f32>(res));
+    i32 y2 = toFixed((0.5f - c.y * 0.5f) * static_cast<f32>(res));
+
+    i64 area = edgeFunction(x0, y0, x1, y1, x2, y2);
+    if (area == 0) {
+        return;
+    }
+    f32 d0 = clampf(a.z * 0.5f + 0.5f, 0.0f, 1.0f);
+    f32 d1 = clampf(b.z * 0.5f + 0.5f, 0.0f, 1.0f);
+    f32 d2 = clampf(c.z * 0.5f + 0.5f, 0.0f, 1.0f);
+    if (area < 0) {
+        const i32 tx = x1;
+        const i32 ty = y1;
+        x1 = x2;
+        y1 = y2;
+        x2 = tx;
+        y2 = ty;
+        const f32 td = d1;
+        d1 = d2;
+        d2 = td;
+        area = -area;
+    }
+
+    const i32 minX = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    const i32 maxX = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    const i32 minY = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    const i32 maxY = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+    i32 pxMin = (minX >> kSubPixelBits) < 0 ? 0 : (minX >> kSubPixelBits);
+    i32 pxMax = (maxX >> kSubPixelBits) >= res ? res - 1 : (maxX >> kSubPixelBits);
+    i32 pyMin = (minY >> kSubPixelBits) < 0 ? 0 : (minY >> kSubPixelBits);
+    i32 pyMax = (maxY >> kSubPixelBits) >= res ? res - 1 : (maxY >> kSubPixelBits);
+    if (pxMin > pxMax || pyMin > pyMax) {
+        return;
+    }
+
+    const i64 sx0 = -static_cast<i64>(y2 - y1) * kSubPixelScale;
+    const i64 sx1 = -static_cast<i64>(y0 - y2) * kSubPixelScale;
+    const i64 sx2 = -static_cast<i64>(y1 - y0) * kSubPixelScale;
+    const i64 sy0 = static_cast<i64>(x2 - x1) * kSubPixelScale;
+    const i64 sy1 = static_cast<i64>(x0 - x2) * kSubPixelScale;
+    const i64 sy2 = static_cast<i64>(x1 - x0) * kSubPixelScale;
+    const i32 sampleX = pxMin * kSubPixelScale + kSubPixelScale / 2;
+    const i32 sampleY = pyMin * kSubPixelScale + kSubPixelScale / 2;
+    i64 w0 = edgeFunction(x1, y1, x2, y2, sampleX, sampleY);
+    i64 w1 = edgeFunction(x2, y2, x0, y0, sampleX, sampleY);
+    i64 w2 = edgeFunction(x0, y0, x1, y1, sampleX, sampleY);
+    const f32 invArea = 1.0f / static_cast<f32>(area);
+    const f32 dzdx = (static_cast<f32>(sx0) * d0 + static_cast<f32>(sx1) * d1 +
+                      static_cast<f32>(sx2) * d2) *
+                     invArea;
+
+    for (i32 y = pyMin; y <= pyMax; ++y) {
+        i64 lo = pxMin;
+        i64 hi = pxMax;
+        if (rowSpan(w0, sx0, pxMin, lo, hi) && rowSpan(w1, sx1, pxMin, lo, hi) &&
+            rowSpan(w2, sx2, pxMin, lo, hi) && lo <= hi) {
+            if (lo > pxMin) {
+                const i64 skip = lo - pxMin;
+                w0 += sx0 * skip;
+                w1 += sx1 * skip;
+                w2 += sx2 * skip;
+            }
+            f32 z = (static_cast<f32>(w0) * d0 + static_cast<f32>(w1) * d1 +
+                     static_cast<f32>(w2) * d2) *
+                    invArea;
+            f32 *row = depth + static_cast<usize>(y) * static_cast<usize>(res);
+            for (i64 x = lo; x <= hi; ++x) {
+                if (z < row[x]) {
+                    row[x] = z;
+                }
+                z += dzdx;
+            }
+            // Restore the row-start edge values for the next row's stepping.
+            if (lo > pxMin) {
+                const i64 skip = lo - pxMin;
+                w0 -= sx0 * skip;
+                w1 -= sx1 * skip;
+                w2 -= sx2 * skip;
+            }
+        }
+        w0 += sy0;
+        w1 += sy1;
+        w2 += sy2;
+    }
+}
+
+// Clips a triangle to the light depth range and fans the result into the depth
+// rasterizer. Orthographic light projection keeps w = 1, so only z is clipped.
+inline void shadowClipAndRaster(const Vec4 in[3], f32 *depth, i32 res) noexcept
+{
+    ShadowVert poly[16];
+    ShadowVert tmp[16];
+    for (u32 i = 0; i < 3u; ++i) {
+        poly[i] = ShadowVert{in[i].x, in[i].y, in[i].z};
+    }
+    u32 count = 3u;
+    for (u32 pass = 0; pass < 2u && count >= 3u; ++pass) {
+        const f32 limit = pass == 0u ? -1.0f : 1.0f;
+        const bool keepGreater = pass == 0u;
+        u32 out = 0u;
+        for (u32 i = 0; i < count; ++i) {
+            const ShadowVert &a = poly[i];
+            const ShadowVert &b = poly[(i + 1u) % count];
+            const f32 da = keepGreater ? a.z - limit : limit - a.z;
+            const f32 db = keepGreater ? b.z - limit : limit - b.z;
+            if (da >= 0.0f) {
+                tmp[out++] = a;
+            }
+            if ((da >= 0.0f) != (db >= 0.0f)) {
+                const f32 t = da / (da - db);
+                tmp[out++] = ShadowVert{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                                        a.z + (b.z - a.z) * t};
+            }
+        }
+        count = out;
+        for (u32 i = 0; i < count; ++i) {
+            poly[i] = tmp[i];
+        }
+    }
+    if (count < 3u) {
+        return;
+    }
+    for (u32 fan = 1u; fan + 1u < count; ++fan) {
+        shadowRasterTriangle(poly[0], poly[fan], poly[fan + 1u], depth, res);
+    }
+}
+
 } // namespace
 
-bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height) noexcept
+bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height,
+                     AntiAliasing aa, const renderer::ShadowConfig &shadows,
+                     const PostConfig &post) noexcept
 {
     if (width == 0 || height == 0) {
         return false;
     }
-    // 16-bit depth halves the bandwidth of a 32-bit Z buffer and still gives
-    // 65k levels, enough at a small internal resolution.
-    depth_ = arena.allocateArray<u16>(static_cast<usize>(width) * height);
-    if (depth_ == nullptr) {
+    aa_ = aa;
+    samples_ = aa == AntiAliasing::Msaa4 ? 4u : (aa == AntiAliasing::Msaa2 ? 2u : 1u);
+    // Low-memory option: APEX_DEPTH16=1 stores u16 linear depth instead of f32
+    // metres. Only the selected buffers are allocated in the arena.
+    depth16_ = false;
+    if (const char *setting = std::getenv("APEX_DEPTH16")) {
+        depth16_ = std::atoi(setting) != 0;
+    }
+    // Shadow maps: allocate four planes at the requested resolution so the
+    // cascade count can change at run time without reallocating. Quality Off
+    // skips the allocation entirely.
+    shadowResolution_ = shadows.resolution < 256u ? 256u
+                        : (shadows.resolution > 2048u ? 2048u : shadows.resolution);
+    shadowQuality_ = shadows.quality;
+    shadowCascadeCount_ = renderer::shadowCascadeCount(shadowQuality_);
+    shadowPcfTaps_ = shadowCascadeCount_ > 0u ? renderer::shadowPcfTaps(shadowQuality_) : 0u;
+    shadowStaticBake_ = shadows.staticBake;
+    shadowMapsValid_ = false;
+    shadowHash_ = 0u;
+    shadowMapCount_ = 0u;
+    shadowAllocatedResolution_ = 0u;
+    shadowMaps_ = nullptr;
+    if (shadowCascadeCount_ > 0u) {
+        const usize shadowTexels = static_cast<usize>(renderer::kMaxShadowCascades) *
+                                   shadowResolution_ * shadowResolution_;
+        shadowMaps_ = arena.allocateArray<f32>(shadowTexels);
+        if (shadowMaps_ == nullptr) {
+            return false;
+        }
+        shadowMapCount_ = renderer::kMaxShadowCascades;
+        shadowAllocatedResolution_ = shadowResolution_;
+    }
+    bloomQuality_ = post.bloomQuality > 3u ? 3u : post.bloomQuality;
+    ssaoQuality_ = post.ssaoQuality > 3u ? 3u : post.ssaoQuality;
+    bloomThreshold_ = post.bloomThreshold >= 0.0f ? post.bloomThreshold : 0.5f;
+    bloomIntensity_ = post.bloomIntensity >= 0.0f ? post.bloomIntensity : 0.75f;
+    ssaoRadius_ = post.ssaoRadius > 0.01f ? post.ssaoRadius : 0.6f;
+    ssaoStrength_ = clampf(post.ssaoStrength, 0.0f, 1.0f);
+    const usize pixels = static_cast<usize>(width) * height;
+    if (samples_ > 1u) {
+        // MSAA stores tone-mapped colours and depths per sample; the planar HDR
+        // buffer and the FXAA row scratch are not needed.
+        msaaColor_ = arena.allocateArray<u32>(pixels * samples_);
+        if (depth16_) {
+            msaaDepthU16_ = arena.allocateArray<u16>(pixels * samples_);
+        } else {
+            msaaDepthF32_ = arena.allocateArray<f32>(pixels * samples_);
+        }
+    } else {
+        if (depth16_) {
+            depthU16_ = arena.allocateArray<u16>(pixels);
+        } else {
+            depthF32_ = arena.allocateArray<f32>(pixels);
+        }
+        // Linear HDR colour buffer, planar: one f32 plane per channel (R, G, B).
+        color_ = arena.allocateArray<f32>(pixels * 3u);
+    }
+    i32 *bounds = arena.allocateArray<i32>(static_cast<usize>(height) * 2u);
+    // Post-process buffers, always allocated so quality can be changed at run
+    // time without reallocating. Bloom uses 1/4 and 1/8 interleaved RGB f32
+    // pyramids with a second buffer for the separable blur; SSAO uses two
+    // half-resolution f32 planes; overdraw is a u16 per-pixel counter.
+    qWidth_ = (width + 3u) / 4u;
+    qHeight_ = (height + 3u) / 4u;
+    eWidth_ = (width + 7u) / 8u;
+    eHeight_ = (height + 7u) / 8u;
+    aoWidth_ = (width + 1u) / 2u;
+    aoHeight_ = (height + 1u) / 2u;
+    bloomQ0_ = arena.allocateArray<f32>(static_cast<usize>(qWidth_) * qHeight_ * 3u);
+    bloomQ1_ = arena.allocateArray<f32>(static_cast<usize>(qWidth_) * qHeight_ * 3u);
+    bloomE0_ = arena.allocateArray<f32>(static_cast<usize>(eWidth_) * eHeight_ * 3u);
+    bloomE1_ = arena.allocateArray<f32>(static_cast<usize>(eWidth_) * eHeight_ * 3u);
+    ao_ = arena.allocateArray<f32>(static_cast<usize>(aoWidth_) * aoHeight_);
+    aoBlur_ = arena.allocateArray<f32>(static_cast<usize>(aoWidth_) * aoHeight_);
+    overdraw_ = arena.allocateArray<u16>(pixels);
+    bool buffersReady = bounds != nullptr;
+    buffersReady = buffersReady && bloomQ0_ != nullptr && bloomQ1_ != nullptr &&
+                   bloomE0_ != nullptr && bloomE1_ != nullptr && ao_ != nullptr &&
+                   aoBlur_ != nullptr && overdraw_ != nullptr;
+    if (samples_ > 1u) {
+        buffersReady = buffersReady && msaaColor_ != nullptr;
+        buffersReady = buffersReady &&
+                       (depth16_ ? msaaDepthU16_ != nullptr : msaaDepthF32_ != nullptr);
+    } else {
+        buffersReady = buffersReady && color_ != nullptr;
+        buffersReady = buffersReady &&
+                       (depth16_ ? depthU16_ != nullptr : depthF32_ != nullptr);
+
+    }
+    if (!buffersReady) {
         return false;
     }
+    rowMinX_ = bounds;
+    rowMaxX_ = bounds + height;
     width_ = width;
     height_ = height;
     scissorWidth_ = static_cast<i32>(width);
@@ -615,12 +1732,338 @@ bool CpuRaster::init(memory::ArenaAllocator &arena, u32 width, u32 height) noexc
         }
     }
 
+    // Anisotropic filter cap: 1, 2, 4, 8 or 16 taps per pixel (APEX_ANISO).
+    if (const char *setting = std::getenv("APEX_ANISO")) {
+        const int parsed = std::atoi(setting);
+        u32 taps = 1u;
+        while (taps < 16u && static_cast<int>(taps + 1u) <= parsed) {
+            taps <<= 1;
+        }
+        maxAniso_ = taps;
+    }
+
+    if (aa_ == AntiAliasing::Fxaa) {
+        const usize bands = static_cast<usize>(workers + 1u);
+        const usize w = static_cast<usize>(width);
+        fxaaRows_ = arena.allocateArray<u16>(bands * 2u * w);
+        fxaaPix_ = arena.allocateArray<u32>(bands * 3u * w);
+        fxaaStash_ = arena.allocateArray<u32>(bands * 2u * w);
+        if (fxaaRows_ == nullptr || fxaaPix_ == nullptr || fxaaStash_ == nullptr) {
+            return false;
+        }
+    }
     for (u32 i = 0; i < workers; ++i) {
         workers_[i] = std::thread([this, i] { worker(i); });
     }
     workerCount_ = workers;
-    std::printf("[ApexCore] render threads: %u\n", static_cast<unsigned>(workers + 1u));
+    const char *aaName = aa_ == AntiAliasing::Off
+                             ? "off"
+                             : (aa_ == AntiAliasing::Fxaa
+                                    ? "fxaa"
+                                    : (aa_ == AntiAliasing::Msaa2 ? "msaa2" : "msaa4"));
+    std::printf("[ApexCore] render threads: %u | depth: %s | aa: %s\n",
+                static_cast<unsigned>(workers + 1u),
+                depth16_ ? "u16 linear (low memory)" : "f32 linear", aaName);
     return true;
+}
+
+void CpuRaster::setBloomQuality(u32 quality) noexcept
+{
+    bloomQuality_ = quality > 3u ? 3u : quality;
+}
+
+void CpuRaster::setSsaoQuality(u32 quality) noexcept
+{
+    ssaoQuality_ = quality > 3u ? 3u : quality;
+}
+
+void CpuRaster::setBloomSettings(f32 threshold, f32 intensity) noexcept
+{
+    if (threshold >= 0.0f) {
+        bloomThreshold_ = threshold;
+    }
+    if (intensity >= 0.0f) {
+        bloomIntensity_ = intensity;
+    }
+}
+
+void CpuRaster::setSsaoSettings(f32 radius, f32 strength) noexcept
+{
+    if (radius > 0.01f) {
+        ssaoRadius_ = radius;
+    }
+    ssaoStrength_ = clampf(strength, 0.0f, 1.0f);
+}
+
+PostConfig CpuRaster::postConfig() const noexcept
+{
+    PostConfig config;
+    config.bloomQuality = bloomQuality_;
+    config.ssaoQuality = ssaoQuality_;
+    config.bloomThreshold = bloomThreshold_;
+    config.bloomIntensity = bloomIntensity_;
+    config.ssaoRadius = ssaoRadius_;
+    config.ssaoStrength = ssaoStrength_;
+    return config;
+}
+
+void CpuRaster::setShadowResolution(u32 resolution) noexcept
+{
+    if (shadowMaps_ == nullptr || shadowAllocatedResolution_ == 0u) {
+        return;
+    }
+    u32 clamped = resolution < 256u ? 256u : (resolution > 2048u ? 2048u : resolution);
+    if (clamped > shadowAllocatedResolution_) {
+        clamped = shadowAllocatedResolution_;
+    }
+    if (clamped != shadowResolution_) {
+        shadowResolution_ = clamped;
+        shadowMapsValid_ = false;
+    }
+}
+
+void CpuRaster::setShadowQuality(renderer::ShadowQuality quality) noexcept
+{
+    if (quality == renderer::ShadowQuality::Off) {
+        shadowQuality_ = quality;
+        shadowCascadeCount_ = 0u;
+        shadowPcfTaps_ = 0u;
+        shadowMapsValid_ = false;
+        shadowFrame_.active = false;
+        return;
+    }
+    if (shadowMaps_ == nullptr) {
+        return;
+    }
+    shadowQuality_ = quality;
+    shadowCascadeCount_ = renderer::shadowCascadeCount(quality);
+    shadowPcfTaps_ = renderer::shadowPcfTaps(quality);
+    shadowMapsValid_ = false;
+}
+
+void CpuRaster::setShadowStaticBake(bool enabled) noexcept
+{
+    if (shadowStaticBake_ != enabled) {
+        shadowStaticBake_ = enabled;
+        shadowMapsValid_ = false;
+    }
+}
+
+renderer::ShadowConfig CpuRaster::shadowConfig() const noexcept
+{
+    renderer::ShadowConfig config;
+    config.resolution = shadowResolution_;
+    config.quality = shadowQuality_;
+    config.staticBake = shadowStaticBake_;
+    return config;
+}
+
+// Builds the light matrices of every cascade for the current camera and the
+// directional light. Each cascade gets a square orthographic box around its
+// camera frustum slice, snapped to its own texel grid, plus padding for
+// casters just outside the slice. The z range is padded toward the light so
+// tall or off-slice objects still reach the map.
+void CpuRaster::buildShadowCascades(const ViewInfo &view,
+                                    const renderer::Light &light) noexcept
+{
+    const u32 count = shadowCascadeCount_;
+    if (count == 0u || shadowResolution_ == 0u) {
+        return;
+    }
+    Vec3 dir = normalize(light.direction);
+    if (dot(dir, dir) < 1e-8f) {
+        dir = Vec3(0.0f, -1.0f, 0.0f);
+    }
+    Vec3 upRef(0.0f, 1.0f, 0.0f);
+    if (std::fabs(dir.y) > 0.95f) {
+        upRef = Vec3(0.0f, 0.0f, 1.0f);
+    }
+    Vec3 s = normalize(cross(dir, upRef));
+    if (dot(s, s) < 1e-8f) {
+        s = Vec3(1.0f, 0.0f, 0.0f);
+    }
+    const Vec3 u = cross(s, dir);
+
+    const Vec3 fwd = normalize(view.forward);
+    const Vec3 right = normalize(view.right);
+    const Vec3 up = normalize(view.up);
+    const f32 tanHalf = std::tan(view.fovY * 0.5f);
+    auto sliceCorners = [&](f32 n, f32 far, Vec3 out[8]) noexcept {
+        const f32 hhN = view.orthographic ? view.orthoHalfHeight : tanHalf * n;
+        const f32 hhF = view.orthographic ? view.orthoHalfHeight : tanHalf * far;
+        const f32 hwN = hhN * view.aspect;
+        const f32 hwF = hhF * view.aspect;
+        const Vec3 cN = view.position + fwd * n;
+        const Vec3 cF = view.position + fwd * far;
+        out[0] = cN - right * hwN - up * hhN;
+        out[1] = cN + right * hwN - up * hhN;
+        out[2] = cN + right * hwN + up * hhN;
+        out[3] = cN - right * hwN + up * hhN;
+        out[4] = cF - right * hwF - up * hhF;
+        out[5] = cF + right * hwF - up * hhF;
+        out[6] = cF + right * hwF + up * hhF;
+        out[7] = cF - right * hwF + up * hhF;
+    };
+
+    const f32 camNear = std::fmax(view.nearPlane, 0.05f);
+    const f32 camFar = std::fmin(view.farPlane, 160.0f);
+    const f32 safeFar = camFar > camNear + 0.5f ? camFar : camNear + 0.5f;
+    const f32 lambda = 0.80f;
+    const f32 resF = static_cast<f32>(shadowResolution_);
+    f32 previous = camNear;
+    for (u32 i = 0; i < count; ++i) {
+        const f32 p = static_cast<f32>(i + 1u) / static_cast<f32>(count);
+        f32 split = lambda * camNear * std::pow(safeFar / camNear, p) +
+                    (1.0f - lambda) * (camNear + (safeFar - camNear) * p);
+        if (i + 1u == count) {
+            split = safeFar;
+        }
+        Vec3 corners[8];
+        sliceCorners(previous, split, corners);
+        const Vec3 nearCentre = view.position + fwd * previous;
+        const Vec3 farCentre = view.position + fwd * split;
+        const Vec3 centre = (nearCentre + farCentre) * 0.5f;
+        f32 radius = 0.0f;
+        for (u32 k = 0; k < 8u; ++k) {
+            const Vec3 d = corners[k] - centre;
+            radius = std::fmax(radius, fastSqrt(dot(d, d)));
+        }
+        const f32 halfExtent = radius * 1.20f + 0.5f;
+        const f32 texel = 2.0f * halfExtent / resF;
+        const f32 cx = std::floor(dot(s, centre) / texel + 0.5f) * texel;
+        const f32 cy = std::floor(dot(u, centre) / texel + 0.5f) * texel;
+        f32 minD = 1e30f;
+        f32 maxD = -1e30f;
+        for (u32 k = 0; k < 8u; ++k) {
+            const f32 d = dot(dir, corners[k]);
+            minD = std::fmin(minD, d);
+            maxD = std::fmax(maxD, d);
+        }
+        const f32 zMin = minD - (110.0f + radius * 1.5f);
+        const f32 zMax = maxD + (20.0f + radius * 0.5f);
+        const f32 zRange = std::fmax(zMax - zMin, 1.0f);
+        const f32 invExtent = 1.0f / halfExtent;
+        const f32 zScale = 2.0f / zRange;
+        Mat4 m{};
+        m.m[0] = s.x * invExtent;
+        m.m[4] = s.y * invExtent;
+        m.m[8] = s.z * invExtent;
+        m.m[12] = -cx * invExtent;
+        m.m[1] = u.x * invExtent;
+        m.m[5] = u.y * invExtent;
+        m.m[9] = u.z * invExtent;
+        m.m[13] = -cy * invExtent;
+        m.m[2] = dir.x * zScale;
+        m.m[6] = dir.y * zScale;
+        m.m[10] = dir.z * zScale;
+        m.m[14] = -zMin * zScale - 1.0f;
+        m.m[15] = 1.0f;
+        ShadowCascade &c = shadowCascades_[i];
+        c.lightClip = m;
+        c.texelWorld = texel;
+        c.zRange = zRange;
+        c.splitEnd = split;
+        previous = split;
+    }
+}
+
+u64 CpuRaster::shadowSceneHash(const Job &job) const noexcept
+{
+    u64 hash = 1469598103934665603ull;
+    auto mixWord = [&](u32 word) noexcept {
+        hash ^= static_cast<u64>(word);
+        hash *= 1099511628211ull;
+    };
+    auto mixFloat = [&](f32 value) noexcept {
+        u32 bits = 0u;
+        std::memcpy(&bits, &value, sizeof(bits));
+        mixWord(bits);
+    };
+    mixWord(shadowResolution_);
+    mixWord(shadowCascadeCount_);
+    mixWord(shadowPcfTaps_);
+    for (u32 c = 0; c < shadowCascadeCount_ && c < renderer::kMaxShadowCascades; ++c) {
+        for (u32 i = 0; i < 16u; ++i) {
+            mixFloat(shadowCascades_[c].lightClip.m[i]);
+        }
+        mixFloat(shadowCascades_[c].texelWorld);
+        mixFloat(shadowCascades_[c].zRange);
+        mixFloat(shadowCascades_[c].splitEnd);
+    }
+    mixWord(job.count);
+    for (u32 i = 0; i < job.count; ++i) {
+        const renderer::RenderCommand &cmd = job.commands[i];
+        mixWord(cmd.type);
+        mixWord(cmd.mesh);
+        mixWord(cmd.firstIndex);
+        mixWord(cmd.indexCount);
+        mixWord(cmd.firstVertex);
+        for (u32 k = 0; k < 16u; ++k) {
+            mixFloat(cmd.model[k]);
+        }
+    }
+    return hash;
+}
+
+void CpuRaster::renderShadowMap(const Job &job, u32 cascade) noexcept
+{
+    if (job.shadow == nullptr || job.geometry == nullptr || shadowMaps_ == nullptr) {
+        return;
+    }
+    const ShadowFrame &sf = *job.shadow;
+    if (cascade >= sf.count || sf.resolution == 0u ||
+        cascade >= renderer::kMaxShadowCascades) {
+        return;
+    }
+    const ShadowCascade &c = sf.cascades[cascade];
+    const i32 res = static_cast<i32>(sf.resolution);
+    const usize texels = static_cast<usize>(res) * static_cast<usize>(res);
+    f32 *depth = shadowMaps_ + static_cast<usize>(cascade) * texels;
+    for (usize i = 0; i < texels; ++i) {
+        depth[i] = 1.0f;
+    }
+
+    const renderer::Geometry &geometry = *job.geometry;
+    for (u32 ci = 0; ci < job.count; ++ci) {
+        const renderer::RenderCommand &command = job.commands[ci];
+        if (static_cast<renderer::CommandType>(command.type) !=
+            renderer::CommandType::DrawIndexed) {
+            continue;
+        }
+        if (command.mesh >= renderer::kMeshCount) {
+            continue;
+        }
+        const renderer::MeshRange &range = geometry.meshes[command.mesh];
+        if (range.indexCount == 0u) {
+            continue;
+        }
+        const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
+        const Mat4 mvp = c.lightClip * model;
+        const u32 base = command.firstVertex;
+        for (u32 i = 0; i + 2u < command.indexCount; i += 3u) {
+            const u32 i0 = geometry.indices[command.firstIndex + i + 0u] + base;
+            const u32 i1 = geometry.indices[command.firstIndex + i + 1u] + base;
+            const u32 i2 = geometry.indices[command.firstIndex + i + 2u] + base;
+            const renderer::Vertex *v0 = &geometry.vertices[i0];
+            const renderer::Vertex *v1 = &geometry.vertices[i1];
+            const renderer::Vertex *v2 = &geometry.vertices[i2];
+            const Vec4 in[3] = {
+                transform(mvp, Vec4(v0->position.x, v0->position.y, v0->position.z, 1.0f)),
+                transform(mvp, Vec4(v1->position.x, v1->position.y, v1->position.z, 1.0f)),
+                transform(mvp, Vec4(v2->position.x, v2->position.y, v2->position.z, 1.0f)),
+            };
+            // Whole triangle outside one clipping plane: skip without clipping.
+            if ((in[0].x < -1.0f && in[1].x < -1.0f && in[2].x < -1.0f) ||
+                (in[0].x > 1.0f && in[1].x > 1.0f && in[2].x > 1.0f) ||
+                (in[0].y < -1.0f && in[1].y < -1.0f && in[2].y < -1.0f) ||
+                (in[0].y > 1.0f && in[1].y > 1.0f && in[2].y > 1.0f) ||
+                (in[0].z < -1.0f && in[1].z < -1.0f && in[2].z < -1.0f) ||
+                (in[0].z > 1.0f && in[1].z > 1.0f && in[2].z > 1.0f)) {
+                continue;
+            }
+            shadowClipAndRaster(in, depth, res);
+        }
+    }
 }
 
 void CpuRaster::shutdown() noexcept
@@ -704,94 +2147,665 @@ void CpuRaster::worker(u32 index) noexcept
 }
 
 void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 *target,
-                        const renderer::Geometry &geometry, const u32 *atlas,
-                        Vec3 skyColor, Vec3 cameraPosition) noexcept
+                        const renderer::Geometry &geometry, const renderer::LinearAtlas *atlas,
+                        const renderer::LightBuffer &lights, Vec3 skyColor,
+                        const ViewInfo &view) noexcept
 {
-    if (depth_ == nullptr || target == nullptr) {
+    const Vec3 cameraPosition = view.position;
+    f32 nearPlane = view.nearPlane;
+    f32 farPlane = view.farPlane;
+    const bool msaa = samples_ > 1u;
+    if (msaa) {
+        if (msaaColor_ == nullptr ||
+            (depth16_ ? msaaDepthU16_ == nullptr : msaaDepthF32_ == nullptr)) {
+            return;
+        }
+    } else if (color_ == nullptr ||
+               (depth16_ ? depthU16_ == nullptr : depthF32_ == nullptr) ||
+               (aa_ == AntiAliasing::Fxaa &&
+                (fxaaRows_ == nullptr || fxaaPix_ == nullptr || fxaaStash_ == nullptr))) {
         return;
     }
+    if (target == nullptr || atlas == nullptr) {
+        return;
+    }
+    if (nearPlane <= 0.0f || farPlane <= nearPlane) {
+        nearPlane = 0.1f;
+        farPlane = 1200.0f;
+    }
 
-    // Tile averages, once per program: sixteen small sums that turn a distant
-    // ground into a smooth colour instead of a moire pattern.
-    if (!averagesReady_) {
-        const u32 tileSize = renderer::kTileSize;
-        const u32 count = tileSize * tileSize;
-        for (u32 tile = 0; tile < 16u; ++tile) {
-            const u32 tileX = (tile % 4u) * tileSize;
-            const u32 tileY = (tile / 4u) * tileSize;
-            u64 r = 0;
-            u64 g = 0;
-            u64 b = 0;
-            for (u32 y = 0; y < tileSize; ++y) {
-                for (u32 x = 0; x < tileSize; ++x) {
-                    const u32 texel = atlas[(tileY + y) * renderer::kAtlasSize + tileX + x];
-                    r += (texel >> 16) & 0xFFu;
-                    g += (texel >> 8) & 0xFFu;
-                    b += texel & 0xFFu;
-                }
-            }
-            tileAverage_[tile] = (static_cast<u32>(r / count) << 16) |
-                                 (static_cast<u32>(g / count) << 8) |
-                                 static_cast<u32>(b / count);
-        }
-        averagesReady_ = true;
+    if (lutDirty_) {
+        buildToneLut();
+        lutDirty_ = false;
     }
 
     Job job;
     job.commands = commands;
     job.count = count;
     job.target = target;
+    job.colorTarget = msaa ? nullptr : target;
+    job.fxaaPix = fxaaPix_;
+    job.fxaaStash = fxaaStash_;
+    job.fxaaRows = fxaaRows_;
+    job.color = color_;
+    job.depthF32 = depthF32_;
+    job.depthU16 = depthU16_;
+    job.msaaColor = msaaColor_;
+    job.msaaDepthF32 = msaaDepthF32_;
+    job.msaaDepthU16 = msaaDepthU16_;
+    job.samples = samples_;
+    job.depth16 = depth16_;
+    job.nearPlane = nearPlane;
+    job.farPlane = farPlane;
     job.geometry = &geometry;
     job.atlas = atlas;
+    job.lights = &lights;
     job.sky = skyColor;
     job.camera = cameraPosition;
     job.width = width_;
     job.height = height_;
+    job.exposure = exposure_;
+    job.debugView = static_cast<u32>(debugView_);
+    job.maxAniso = maxAniso_;
+    job.toneLut = toneLut_;
+    job.view = &view;
+    job.ao = ao_;
+    job.aoBlur = aoBlur_;
+    job.aoWidth = aoWidth_;
+    job.aoHeight = aoHeight_;
+    job.bloomQ0 = bloomQ0_;
+    job.bloomQ1 = bloomQ1_;
+    job.bloomE0 = bloomE0_;
+    job.bloomE1 = bloomE1_;
+    job.qWidth = qWidth_;
+    job.qHeight = qHeight_;
+    job.eWidth = eWidth_;
+    job.eHeight = eHeight_;
+    job.overdraw = overdraw_;
+    job.bloomQuality = bloomQuality_;
+    job.ssaoQuality = ssaoQuality_;
+    job.bloomThreshold = bloomThreshold_;
+    job.bloomIntensity = bloomIntensity_;
+    job.ssaoRadius = ssaoRadius_;
+    job.ssaoStrength = ssaoStrength_;
+    const bool debugMode = job.debugView >= 3u;
+    const bool postAllowed = !msaa && !debugMode;
+    job.bloomActive = postAllowed && bloomQuality_ > 0u && bloomQ0_ != nullptr &&
+                      bloomQ1_ != nullptr && bloomE0_ != nullptr && bloomE1_ != nullptr &&
+                      color_ != nullptr;
+    job.ssaoActive = postAllowed && ssaoQuality_ > 0u && ao_ != nullptr &&
+                     aoBlur_ != nullptr &&
+                     (depth16_ ? depthU16_ != nullptr : depthF32_ != nullptr);
+
+    // Shadow pass setup: the strongest directional light in the sorted buffer
+    // owns the cascaded map. With no directional light the shadow frame stays
+    // inactive and the main pass is unchanged.
+    bool shadowActive = false;
+    if (shadowMaps_ != nullptr && shadowResolution_ > 0u && shadowCascadeCount_ > 0u &&
+        lights.count > 0u) {
+        u32 directional = 0u;
+        bool found = false;
+        for (u32 i = 0; i < lights.count; ++i) {
+            if (lights.lights[i].type == renderer::LightType::Directional) {
+                directional = i;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            buildShadowCascades(view, lights.lights[directional]);
+            shadowFrame_.maps = shadowMaps_;
+            shadowFrame_.cascades = shadowCascades_;
+            shadowFrame_.count = shadowCascadeCount_;
+            shadowFrame_.resolution = shadowResolution_;
+            shadowFrame_.pcfTaps = shadowPcfTaps_;
+            shadowFrame_.lightIndex = directional;
+            shadowFrame_.cameraPosition = view.position;
+            shadowFrame_.cameraForward = view.forward;
+            shadowFrame_.active = true;
+            shadowActive = true;
+        }
+    }
+    if (!shadowActive) {
+        shadowFrame_.active = false;
+    }
+    job.shadow = shadowActive ? &shadowFrame_ : nullptr;
 
     for (u32 i = 0; i < kMaxWorkers + 1u; ++i) {
         bandTriangles_[i] = 0;
         bandPixels_[i] = 0;
     }
 
-    if (workerCount_ == 0) {
-        bandCount_ = 1;
-        renderBand(job, 0, 1);
-        return;
-    }
-
     const u32 bands = workerCount_ + 1u;
     bandCount_ = bands;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        job_ = job;
-        bands_ = bands;
-        pending_ = workerCount_;
-        ++generation_;
+    auto dispatch = [&](const Job &passJob) noexcept {
+        if (workerCount_ == 0) {
+            bandCount_ = 1;
+            renderBand(passJob, 0, 1);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job_ = passJob;
+            bands_ = bands;
+            pending_ = workerCount_;
+            ++generation_;
+        }
+        wake_.notify_all();
+        renderBand(passJob, 0, bands);
+        std::unique_lock<std::mutex> lock(mutex_);
+        done_.wait(lock, [this] { return pending_ == 0u; });
+    };
+
+    // Shadow depth pass. In static bake mode the maps are reused while the
+    // camera, light and command buffer hash do not change.
+    bool runShadowPass = shadowActive;
+    u64 shadowHash = 0u;
+    if (shadowActive && shadowStaticBake_) {
+        shadowHash = shadowSceneHash(job);
+        if (shadowMapsValid_ && shadowHash == shadowHash_) {
+            runShadowPass = false;
+        }
     }
-    wake_.notify_all();
+    if (runShadowPass) {
+        job.pass = 3;
+        dispatch(job);
+        job.pass = 0;
+        if (shadowActive) {
+            shadowMapsValid_ = shadowStaticBake_;
+            shadowHash_ = shadowHash;
+        }
+    } else if (shadowActive && !shadowStaticBake_) {
+        shadowMapsValid_ = false;
+    }
 
-    renderBand(job, 0, bands);
+    dispatch(job);
+    if (msaa) {
+        job.pass = 2;
+        dispatch(job);
+    } else {
+        if (job.ssaoActive) {
+            job.pass = 4;
+            dispatch(job);
+            job.pass = 5;
+            dispatch(job);
+        }
+        if (job.bloomActive) {
+            job.pass = 6;
+            dispatch(job);
+            job.pass = 7;
+            dispatch(job);
+            job.pass = 8;
+            dispatch(job);
+            job.pass = 9;
+            dispatch(job);
+            job.pass = 10;
+            dispatch(job);
+            job.pass = 11;
+            dispatch(job);
+        }
+        job.pass = 12;
+        dispatch(job);
+        if (aa_ == AntiAliasing::Fxaa && job.debugView <= 2u) {
+        // Boundary pairs read neighbours owned by two bands, including the two
+        // interior rows stashed before those bands rewrote them. The main
+        // thread finishes the boundary rows once all bands are complete.
+        const i32 sy0 = scissorY_;
+        const i32 sy1 = scissorY_ + scissorHeight_;
+        if (bands >= 2u && job.fxaaPix != nullptr && job.fxaaStash != nullptr &&
+            job.fxaaRows != nullptr) {
+            const u32 width = job.width;
+            const usize rowBytes = static_cast<usize>(width) * sizeof(u32);
+            u32 *m0 = job.fxaaPix;
+            u32 *m1 = m0 + width;
+            u32 *m2 = m1 + width;
+            u32 *m3 = m2 + width;
+            u16 *rowU = job.fxaaRows;
+            u16 *rowD = rowU + width;
+            for (u32 bi = 0; bi + 1u < bands; ++bi) {
+                const i32 b = static_cast<i32>(
+                    static_cast<u64>(height_) * (bi + 1u) / bands);
+                if (b <= sy0 || b >= sy1) {
+                    continue;
+                }
+                const i32 a = b - 1;
+                if (a - 1 < sy0) {
+                    std::memcpy(m0, job.target + static_cast<usize>(sy0) * width,
+                                rowBytes);
+                } else {
+                    std::memcpy(m0,
+                                job.fxaaStash +
+                                    (static_cast<usize>(bi) * 2u + 1u) * width,
+                                rowBytes);
+                }
+                std::memcpy(m1, job.target + static_cast<usize>(a) * width, rowBytes);
+                std::memcpy(m2, job.target + static_cast<usize>(b) * width, rowBytes);
+                if (b + 1 >= sy1) {
+                    std::memcpy(m3,
+                                job.target + static_cast<usize>(sy1 - 1) * width,
+                                rowBytes);
+                } else {
+                    std::memcpy(m3,
+                                job.fxaaStash +
+                                    (static_cast<usize>(bi + 1u) * 2u + 0u) * width,
+                                rowBytes);
+                }
+                fxaaProcessRow(a, m1, job.target + static_cast<usize>(a) * width,
+                               m0, m2, rowU, rowD);
+                fxaaProcessRow(b, m2, job.target + static_cast<usize>(b) * width,
+                               m1, m3, rowU, rowD);
+            }
+        }
+    }
+    }
+}
 
-    std::unique_lock<std::mutex> lock(mutex_);
-    done_.wait(lock, [this] { return pending_ == 0u; });
+void CpuRaster::ssaoComputeBand(const Job &job, u32 top, u32 bottom) noexcept
+{
+    if (job.view == nullptr || job.ao == nullptr || job.aoWidth == 0u ||
+        job.aoHeight == 0u) {
+        return;
+    }
+    const ViewInfo &view = *job.view;
+    const u32 w = job.width;
+    const u32 h = job.height;
+    const u32 aow = job.aoWidth;
+    const f32 tanHalf = std::tan(view.fovY * 0.5f);
+    const f32 radius = job.ssaoRadius > 0.01f ? job.ssaoRadius : 0.6f;
+    const f32 strength = clampf(job.ssaoStrength, 0.0f, 1.0f);
+    const u32 sampleCount = job.ssaoQuality <= 1u ? 4u : (job.ssaoQuality == 2u ? 8u : 16u);
+    auto readDepth = [&](i32 sx, i32 sy, f32 &out) noexcept -> bool {
+        if (sx < 0 || sy < 0 || sx >= static_cast<i32>(w) || sy >= static_cast<i32>(h)) {
+            return false;
+        }
+        const usize idx = static_cast<usize>(sy) * w + static_cast<usize>(sx);
+        if (job.depth16) {
+            const u16 raw = job.samples > 1u ? job.msaaDepthU16[idx * job.samples]
+                                             : job.depthU16[idx];
+            if (raw == 0xFFFFu) {
+                return false;
+            }
+            out = job.nearPlane + (static_cast<f32>(raw) / kDepth16Max) *
+                                      (job.farPlane - job.nearPlane);
+        } else {
+            const f32 raw = job.samples > 1u ? job.msaaDepthF32[idx * job.samples]
+                                             : job.depthF32[idx];
+            if (raw >= kDepthClear) {
+                return false;
+            }
+            out = raw;
+        }
+        return true;
+    };
+    for (u32 ay = top; ay < bottom; ++ay) {
+        i32 fy = static_cast<i32>(ay * 2u);
+        if (fy >= static_cast<i32>(h)) {
+            fy = static_cast<i32>(h) - 1;
+        }
+        for (u32 ax = 0; ax < aow; ++ax) {
+            i32 fx = static_cast<i32>(ax * 2u);
+            if (fx >= static_cast<i32>(w)) {
+                fx = static_cast<i32>(w) - 1;
+            }
+            const usize outIndex = static_cast<usize>(ay) * aow + ax;
+            f32 depth = 0.0f;
+            if (!readDepth(fx, fy, depth) || depth <= 0.0f) {
+                job.ao[outIndex] = 1.0f;
+                continue;
+            }
+            const Vec3 p0 = worldFromDepth(view, w, h, static_cast<f32>(fx),
+                                           static_cast<f32>(fy), depth, tanHalf);
+            auto neighbour = [&](i32 sx, i32 sy) noexcept -> Vec3 {
+                f32 nd;
+                if (readDepth(sx, sy, nd) && nd > 0.0f) {
+                    return worldFromDepth(view, w, h, static_cast<f32>(sx),
+                                          static_cast<f32>(sy), nd, tanHalf);
+                }
+                return p0;
+            };
+            const Vec3 pR = neighbour(fx + 1, fy);
+            const Vec3 pL = neighbour(fx - 1, fy);
+            const Vec3 pD = neighbour(fx, fy + 1);
+            const Vec3 pU = neighbour(fx, fy - 1);
+            const Vec3 tx = pR - pL;
+            const Vec3 ty = pD - pU;
+            Vec3 n = cross(ty, tx);
+            const f32 nLen = fastSqrt(dot(n, n));
+            if (nLen > 1e-8f) {
+                n = n * (1.0f / nLen);
+            } else {
+                n = normalize(view.position - p0);
+                if (dot(n, n) < 1e-8f) {
+                    n = -view.forward;
+                }
+            }
+            if (dot(n, view.position - p0) < 0.0f) {
+                n = -n;
+            }
+            const Vec3 ref = std::fabs(n.y) < 0.99f ? Vec3(0.0f, 1.0f, 0.0f)
+                                                     : Vec3(1.0f, 0.0f, 0.0f);
+            Vec3 tang = normalize(cross(ref, n));
+            if (dot(tang, tang) < 1e-8f) {
+                tang = Vec3(1.0f, 0.0f, 0.0f);
+            }
+            const Vec3 bitang = cross(n, tang);
+            const u32 hash = (ax * 73856093u) ^ (ay * 19349663u);
+            const u32 rot = (hash >> 3) & 15u;
+            const f32 ca = g_ssao.rotCos[rot];
+            const f32 sa = g_ssao.rotSin[rot];
+            const Vec3 rt = tang * ca + bitang * sa;
+            const Vec3 rb = bitang * ca - tang * sa;
+            const Vec3 origin = p0 + n * (radius * 0.025f);
+            const f32 bias = std::fmax(0.015f, depth * 0.0015f);
+            f32 occ = 0.0f;
+            for (u32 s = 0; s < sampleCount; ++s) {
+                const f32 kx = g_ssao.points[s][0];
+                const f32 ky = g_ssao.points[s][1];
+                const f32 kz = g_ssao.points[s][2];
+                const Vec3 sp = origin + rt * (kx * radius) + rb * (ky * radius) +
+                                n * (kz * radius);
+                f32 sx = 0.0f;
+                f32 sy = 0.0f;
+                f32 svz = 0.0f;
+                if (!projectWorld(view, w, h, sp, tanHalf, sx, sy, svz)) {
+                    continue;
+                }
+                const i32 ix = static_cast<i32>(sx);
+                const i32 iy = static_cast<i32>(sy);
+                f32 sceneDepth = 0.0f;
+                if (!readDepth(ix, iy, sceneDepth)) {
+                    continue;
+                }
+                const f32 range = std::fabs(depth - sceneDepth);
+                const f32 rangeCheck =
+                    clampf(radius / std::fmax(range, 0.0001f), 0.0f, 1.0f);
+                if (svz > sceneDepth + bias) {
+                    occ += rangeCheck;
+                }
+            }
+            const f32 ao = 1.0f - strength * (occ / static_cast<f32>(sampleCount));
+            job.ao[outIndex] = clampf(ao, 0.0f, 1.0f);
+        }
+    }
+}
+
+void CpuRaster::ssaoBlurBand(const Job &job, u32 top, u32 bottom) noexcept
+{
+    if (job.ao == nullptr || job.aoBlur == nullptr || job.aoWidth == 0u ||
+        job.aoHeight == 0u) {
+        return;
+    }
+    const u32 w = job.aoWidth;
+    const u32 h = job.aoHeight;
+    const u32 radius = job.ssaoQuality >= 3u ? 2u : 1u;
+    static const f32 kWeight1[3] = {0.25f, 0.5f, 0.25f};
+    static const f32 kWeight2[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    const f32 *weight = radius == 2u ? kWeight2 : kWeight1;
+    for (u32 y = top; y < bottom; ++y) {
+        for (u32 x = 0; x < w; ++x) {
+            f32 sum = 0.0f;
+            f32 total = 0.0f;
+            for (i32 dy = -static_cast<i32>(radius); dy <= static_cast<i32>(radius); ++dy) {
+                i32 sy = static_cast<i32>(y) + dy;
+                if (sy < 0) {
+                    sy = 0;
+                } else if (sy >= static_cast<i32>(h)) {
+                    sy = static_cast<i32>(h) - 1;
+                }
+                for (i32 dx = -static_cast<i32>(radius); dx <= static_cast<i32>(radius); ++dx) {
+                    i32 sx = static_cast<i32>(x) + dx;
+                    if (sx < 0) {
+                        sx = 0;
+                    } else if (sx >= static_cast<i32>(w)) {
+                        sx = static_cast<i32>(w) - 1;
+                    }
+                    const f32 wt = weight[dx + static_cast<i32>(radius)] *
+                                   weight[dy + static_cast<i32>(radius)];
+                    sum += job.ao[static_cast<usize>(sy) * w + static_cast<usize>(sx)] * wt;
+                    total += wt;
+                }
+            }
+            job.aoBlur[static_cast<usize>(y) * w + x] = total > 1e-6f ? sum / total : 1.0f;
+        }
+    }
+}
+
+void CpuRaster::bloomDownQuarterBand(const Job &job, u32 top, u32 bottom) noexcept
+{
+    if (job.color == nullptr || job.bloomQ0 == nullptr || job.qWidth == 0u ||
+        job.qHeight == 0u) {
+        return;
+    }
+    const u32 w = job.width;
+    const u32 h = job.height;
+    const usize plane = static_cast<usize>(w) * h;
+    const f32 threshold = job.bloomThreshold;
+    for (u32 y = top; y < bottom; ++y) {
+        const i32 sy0 = static_cast<i32>(y * 4u);
+        for (u32 x = 0; x < job.qWidth; ++x) {
+            const i32 sx0 = static_cast<i32>(x * 4u);
+            f32 r = 0.0f;
+            f32 g = 0.0f;
+            f32 b = 0.0f;
+            u32 count = 0u;
+            for (u32 dy = 0; dy < 4u; ++dy) {
+                i32 sy = sy0 + static_cast<i32>(dy);
+                if (sy >= static_cast<i32>(h)) {
+                    sy = static_cast<i32>(h) - 1;
+                }
+                const usize row = static_cast<usize>(sy) * w;
+                for (u32 dx = 0; dx < 4u; ++dx) {
+                    i32 sx = sx0 + static_cast<i32>(dx);
+                    if (sx >= static_cast<i32>(w)) {
+                        sx = static_cast<i32>(w) - 1;
+                    }
+                    const usize idx = row + static_cast<usize>(sx);
+                    r += job.color[idx];
+                    g += job.color[plane + idx];
+                    b += job.color[plane * 2u + idx];
+                    ++count;
+                }
+            }
+            const f32 inv = count > 0u ? 1.0f / static_cast<f32>(count) : 0.0f;
+            r *= inv;
+            g *= inv;
+            b *= inv;
+            const f32 lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            const f32 t = clampf((lum - threshold * 0.80f) /
+                                     (threshold * 0.40f + 1e-4f),
+                                 0.0f, 1.0f);
+            const f32 wt = t * t * (3.0f - 2.0f * t);
+            const usize out = (static_cast<usize>(y) * job.qWidth + x) * 3u;
+            job.bloomQ0[out + 0u] = r * wt;
+            job.bloomQ0[out + 1u] = g * wt;
+            job.bloomQ0[out + 2u] = b * wt;
+        }
+    }
+}
+
+void CpuRaster::bloomDownEighthBand(const Job &job, u32 top, u32 bottom) noexcept
+{
+    if (job.bloomQ0 == nullptr || job.bloomE0 == nullptr || job.qWidth == 0u ||
+        job.qHeight == 0u || job.eWidth == 0u || job.eHeight == 0u) {
+        return;
+    }
+    const u32 qw = job.qWidth;
+    const u32 qh = job.qHeight;
+    for (u32 y = top; y < bottom; ++y) {
+        const i32 sy0 = static_cast<i32>(y * 2u);
+        for (u32 x = 0; x < job.eWidth; ++x) {
+            const i32 sx0 = static_cast<i32>(x * 2u);
+            f32 r = 0.0f;
+            f32 g = 0.0f;
+            f32 b = 0.0f;
+            for (u32 dy = 0; dy < 2u; ++dy) {
+                i32 sy = sy0 + static_cast<i32>(dy);
+                if (sy >= static_cast<i32>(qh)) {
+                    sy = static_cast<i32>(qh) - 1;
+                }
+                for (u32 dx = 0; dx < 2u; ++dx) {
+                    i32 sx = sx0 + static_cast<i32>(dx);
+                    if (sx >= static_cast<i32>(qw)) {
+                        sx = static_cast<i32>(qw) - 1;
+                    }
+                    const usize idx = (static_cast<usize>(sy) * qw + static_cast<usize>(sx)) * 3u;
+                    r += job.bloomQ0[idx + 0u];
+                    g += job.bloomQ0[idx + 1u];
+                    b += job.bloomQ0[idx + 2u];
+                }
+            }
+            const usize out = (static_cast<usize>(y) * job.eWidth + x) * 3u;
+            job.bloomE0[out + 0u] = r * 0.25f;
+            job.bloomE0[out + 1u] = g * 0.25f;
+            job.bloomE0[out + 2u] = b * 0.25f;
+        }
+    }
+}
+
+void CpuRaster::bloomBlurBand(const Job &job, const f32 *src, f32 *dst, u32 w, u32 h,
+                              u32 top, u32 bottom, bool horizontal, u32 radius) noexcept
+{
+    (void)job;
+    if (src == nullptr || dst == nullptr || w == 0u || h == 0u) {
+        return;
+    }
+    static const f32 kWeight1[3] = {0.25f, 0.5f, 0.25f};
+    static const f32 kWeight2[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    static const f32 kWeight3[7] = {0.015625f, 0.09375f, 0.234375f, 0.3125f,
+                                    0.234375f, 0.09375f, 0.015625f};
+    const f32 *weights = radius >= 3u ? kWeight3 : (radius == 2u ? kWeight2 : kWeight1);
+    const u32 r = radius >= 3u ? 3u : (radius == 2u ? 2u : 1u);
+    for (u32 y = top; y < bottom; ++y) {
+        for (u32 x = 0; x < w; ++x) {
+            f32 r0 = 0.0f;
+            f32 g0 = 0.0f;
+            f32 b0 = 0.0f;
+            for (u32 k = 0; k < r * 2u + 1u; ++k) {
+                i32 sx = static_cast<i32>(x);
+                i32 sy = static_cast<i32>(y);
+                if (horizontal) {
+                    sx += static_cast<i32>(k) - static_cast<i32>(r);
+                    if (sx < 0) {
+                        sx = 0;
+                    } else if (sx >= static_cast<i32>(w)) {
+                        sx = static_cast<i32>(w) - 1;
+                    }
+                } else {
+                    sy += static_cast<i32>(k) - static_cast<i32>(r);
+                    if (sy < 0) {
+                        sy = 0;
+                    } else if (sy >= static_cast<i32>(h)) {
+                        sy = static_cast<i32>(h) - 1;
+                    }
+                }
+                const usize idx = (static_cast<usize>(sy) * w + static_cast<usize>(sx)) * 3u;
+                const f32 wt = weights[k];
+                r0 += src[idx + 0u] * wt;
+                g0 += src[idx + 1u] * wt;
+                b0 += src[idx + 2u] * wt;
+            }
+            const usize out = (static_cast<usize>(y) * w + x) * 3u;
+            dst[out + 0u] = r0;
+            dst[out + 1u] = g0;
+            dst[out + 2u] = b0;
+        }
+    }
 }
 
 void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
 {
-    const u32 top = static_cast<u32>((static_cast<u64>(job.height) * band) / bands);
-    const u32 bottom = static_cast<u32>((static_cast<u64>(job.height) * (band + 1u)) / bands);
+    if (job.pass == 3u) {
+        if (job.shadow != nullptr) {
+            for (u32 cascade = band; cascade < job.shadow->count; cascade += bands) {
+                renderShadowMap(job, cascade);
+            }
+        }
+        return;
+    }
+    u32 rows = job.height;
+    if (job.pass == 4u || job.pass == 5u) {
+        rows = job.aoHeight;
+    } else if (job.pass >= 6u && job.pass <= 8u) {
+        rows = job.qHeight;
+    } else if (job.pass >= 9u && job.pass <= 11u) {
+        rows = job.eHeight;
+    }
+    const u32 top = static_cast<u32>((static_cast<u64>(rows) * band) / bands);
+    const u32 bottom = static_cast<u32>((static_cast<u64>(rows) * (band + 1u)) / bands);
     if (top >= bottom) {
         return;
+    }
+    if (job.pass == 2u) {
+        msaaResolveBand(job, top, bottom);
+        return;
+    }
+    const u32 blurRadius = job.bloomQuality <= 1u ? 1u : (job.bloomQuality == 2u ? 2u : 3u);
+    switch (job.pass) {
+    case 4u:
+        ssaoComputeBand(job, top, bottom);
+        return;
+    case 5u:
+        ssaoBlurBand(job, top, bottom);
+        return;
+    case 6u:
+        bloomDownQuarterBand(job, top, bottom);
+        return;
+    case 7u:
+        bloomBlurBand(job, job.bloomQ0, job.bloomQ1, job.qWidth, job.qHeight, top, bottom,
+                      true, blurRadius);
+        return;
+    case 8u:
+        bloomBlurBand(job, job.bloomQ1, job.bloomQ0, job.qWidth, job.qHeight, top, bottom,
+                      false, blurRadius);
+        return;
+    case 9u:
+        bloomDownEighthBand(job, top, bottom);
+        return;
+    case 10u:
+        bloomBlurBand(job, job.bloomE0, job.bloomE1, job.eWidth, job.eHeight, top, bottom,
+                      true, blurRadius);
+        return;
+    case 11u:
+        bloomBlurBand(job, job.bloomE1, job.bloomE0, job.eWidth, job.eHeight, top, bottom,
+                      false, blurRadius);
+        return;
+    case 12u:
+        resolveBand(job, top, bottom);
+        if (aa_ == AntiAliasing::Fxaa && job.debugView <= 2u) {
+            fxaaInBand(job, band, static_cast<i32>(top), static_cast<i32>(bottom));
+        }
+        return;
+    default:
+        break;
     }
 
     for (u32 i = 0; i < job.count; ++i) {
         const renderer::RenderCommand &command = job.commands[i];
         switch (static_cast<renderer::CommandType>(command.type)) {
         case renderer::CommandType::Clear: {
-            const f32 cr = static_cast<f32>((command.color >> 16) & 0xFFu) * (1.0f / 255.0f);
-            const f32 cg = static_cast<f32>((command.color >> 8) & 0xFFu) * (1.0f / 255.0f);
-            const f32 cb = static_cast<f32>(command.color & 0xFFu) * (1.0f / 255.0f);
-            const u32 clearPixel = packRgb(cr, cg, cb);
+            // The clear colour arrives in linear light (Job::sky). Its 4x4
+            // ordered-dither variants are tone mapped once, then written
+            // straight into the 8-bit target. The 0xFFFF (u16) or FLT_MAX
+            // (f32) depth marks the pixel as untouched, so the resolve pass
+            // skips it.
+            const bool debugLinear = debugEncodeView(job.debugView);
+            u32 skyPixel[16];
+            for (u32 i = 0; i < 16u; ++i) {
+                const f32 d = bayerOffset(i & 3u, i >> 2);
+                u32 R;
+                u32 G;
+                u32 B;
+                if (debugLinear) {
+                    R = encodeSrgb(job.sky.x * job.exposure, d);
+                    G = encodeSrgb(job.sky.y * job.exposure, d);
+                    B = encodeSrgb(job.sky.z * job.exposure, d);
+                } else {
+                    R = quantizeByte(toneLookup(job.toneLut, job.sky.x, job.exposure), d);
+                    G = quantizeByte(toneLookup(job.toneLut, job.sky.y, job.exposure), d);
+                    B = quantizeByte(toneLookup(job.toneLut, job.sky.z, job.exposure), d);
+                }
+                skyPixel[i] = (R << 16) | (G << 8) | B;
+            }
             const u32 x0 = static_cast<u32>(scissorX_);
             const u32 x1 = x0 + static_cast<u32>(scissorWidth_);
             const i32 clearTop = static_cast<i32>(top) < scissorY_ ? scissorY_
@@ -800,12 +2814,86 @@ void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
                                         ? scissorY_ + scissorHeight_
                                         : static_cast<i32>(bottom);
             for (i32 y = clearTop; y < clearBottom; ++y) {
-                u32 *row = job.target + static_cast<usize>(y) * job.width;
-                u16 *depthRow = depth_ + static_cast<usize>(y) * job.width;
-                for (u32 x = x0; x < x1; ++x) {
-                    row[x] = clearPixel;
-                    depthRow[x] = 0xFFFFu;
+                const usize rowBase = static_cast<usize>(y) * job.width;
+                const u32 tileRow = (static_cast<u32>(y) & 3u) << 2;
+                if (job.samples > 1u) {
+                    // MSAA: sky and untouched depth in every sample slot.
+                    u32 *colorSamples = job.msaaColor + rowBase * job.samples;
+                    u16 *d16 = job.depth16 ? job.msaaDepthU16 + rowBase * job.samples
+                                           : nullptr;
+                    f32 *d32 = job.depth16 ? nullptr
+                                           : job.msaaDepthF32 + rowBase * job.samples;
+                    for (u32 x = x0; x < x1; ++x) {
+                        const u32 px = skyPixel[tileRow | (x & 3u)];
+                        const usize base = static_cast<usize>(x) * job.samples;
+                        for (u32 si = 0; si < job.samples; ++si) {
+                            colorSamples[base + si] = px;
+                            if (d16 != nullptr) {
+                                d16[base + si] = 0xFFFFu;
+                            } else {
+                                d32[base + si] = kDepthClear;
+                            }
+                        }
+                    }
+                } else {
+                    u32 *row = job.colorTarget + rowBase;
+                    u16 *depthRow16 = job.depth16 ? job.depthU16 + rowBase : nullptr;
+                    f32 *depthRow32 = job.depth16 ? nullptr : job.depthF32 + rowBase;
+                    auto clearDepth = [&](u32 xx) noexcept {
+                        if (depthRow16 != nullptr) {
+                            depthRow16[xx] = 0xFFFFu;
+                        } else {
+                            depthRow32[xx] = kDepthClear;
+                        }
+                    };
+                    u32 x = x0;
+                    // Reach a multiple of 4 first, then write four pixels per
+                    // step: the 4x4 Bayer tile repeats every four columns.
+                    while (x < x1 && (x & 3u) != 0u) {
+                        row[x] = skyPixel[tileRow | (x & 3u)];
+                        clearDepth(x);
+                        ++x;
+                    }
+                    const u32 p0 = skyPixel[tileRow | 0u];
+                    const u32 p1 = skyPixel[tileRow | 1u];
+                    const u32 p2 = skyPixel[tileRow | 2u];
+                    const u32 p3 = skyPixel[tileRow | 3u];
+                    for (; x + 4u <= x1; x += 4u) {
+                        row[x + 0u] = p0;
+                        row[x + 1u] = p1;
+                        row[x + 2u] = p2;
+                        row[x + 3u] = p3;
+                        clearDepth(x + 0u);
+                        clearDepth(x + 1u);
+                        clearDepth(x + 2u);
+                        clearDepth(x + 3u);
+                    }
+                    for (; x < x1; ++x) {
+                        row[x] = skyPixel[tileRow | (x & 3u)];
+                        clearDepth(x);
+                    }
                 }
+                // Bloom reads the HDR colour buffer for every pixel, including
+                // the sky: fill untouched pixels with the clear colour here.
+                if (job.samples == 1u && job.bloomActive && job.color != nullptr) {
+                    const usize plane = static_cast<usize>(job.width) * job.height;
+                    f32 *cr = job.color + rowBase;
+                    f32 *cg = cr + plane;
+                    f32 *cb = cg + plane;
+                    for (u32 x = x0; x < x1; ++x) {
+                        cr[x] = job.sky.x;
+                        cg[x] = job.sky.y;
+                        cb[x] = job.sky.z;
+                    }
+                }
+                if (job.debugView == static_cast<u32>(DebugView::Overdraw) &&
+                    job.overdraw != nullptr) {
+                    std::memset(job.overdraw + rowBase + x0, 0,
+                                static_cast<usize>(x1 - x0) * sizeof(u16));
+                }
+                // No drawn span on this row yet.
+                rowMinX_[static_cast<usize>(y)] = static_cast<i32>(x1);
+                rowMaxX_[static_cast<usize>(y)] = -1;
             }
             break;
         }
@@ -815,6 +2903,763 @@ void CpuRaster::renderBand(const Job &job, u32 band, u32 bands) noexcept
         case renderer::CommandType::SetPipeline:
         case renderer::CommandType::Present:
             break;
+        }
+    }
+
+    // Geometry only: the resolve/FXAA pass (12) runs after the optional
+    // SSAO and bloom passes and the bands have finished drawing.
+}
+
+// Builds the tone table whenever the exposure changes: 1024 entries of ACES
+// (Narkowicz) then the exact sRGB table, indexed by u = sqrt(y/(1+y)) where y
+// is the exposed linear value. It runs outside the frame loop.
+void CpuRaster::buildToneLut() noexcept
+{
+    for (u32 i = 0; i < 1024u; ++i) {
+        if (i == 1023u) {
+            toneLut_[i] = 255.0f;
+            continue;
+        }
+        const f32 u = static_cast<f32>(i) * (1.0f / 1023.0f);
+        const f32 u2 = u * u;
+        const f32 y = u2 / (1.0f - u2);
+        const f32 mapped = acesToneMap(y);
+        const f32 scaled = clampf(mapped, 0.0f, 1.0f) * 1023.0f + 0.5f;
+        toneLut_[i] = g_srgb.value[static_cast<u32>(scaled)];
+    }
+}
+
+// Tone map and quantize one strip. Pixels still at the depth sentinel (0xFFFF
+// for u16, FLT_MAX for f32) were never drawn: the clear already wrote their sky
+// colour in the target.
+// Each band resolves its own rows, so the work scales with the threads.
+void CpuRaster::resolveBand(const Job &job, u32 top, u32 bottom) noexcept
+{
+    if (job.colorTarget == nullptr || job.color == nullptr || job.toneLut == nullptr) {
+        return;
+    }
+    const i32 x0 = scissorX_;
+    const i32 x1 = scissorX_ + scissorWidth_;
+    i32 y0 = static_cast<i32>(top);
+    i32 y1 = static_cast<i32>(bottom);
+    if (y0 < scissorY_) {
+        y0 = scissorY_;
+    }
+    if (y1 > scissorY_ + scissorHeight_) {
+        y1 = scissorY_ + scissorHeight_;
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const f32 exposure = job.exposure;
+    const f32 *lut = job.toneLut;
+    const u32 debugView = job.debugView;
+    const bool debugLinear = debugEncodeView(debugView);
+    const bool mire = debugView == static_cast<u32>(DebugView::GradientMire);
+    const bool debugDepth = debugView == static_cast<u32>(DebugView::Depth);
+    const bool debugOverdraw = debugView == static_cast<u32>(DebugView::Overdraw);
+    const bool ssao = job.ssaoActive && job.aoBlur != nullptr && job.aoWidth > 0u &&
+                      job.aoHeight > 0u;
+    const bool bloom = job.bloomActive && job.bloomQ0 != nullptr &&
+                       job.bloomE0 != nullptr && job.qWidth > 0u && job.qHeight > 0u &&
+                       job.eWidth > 0u && job.eHeight > 0u;
+    const f32 invWidth = 1.0f / static_cast<f32>(job.width > 1u ? job.width - 1u : 1u);
+
+    const usize plane = static_cast<usize>(job.width) * job.height;
+    if (debugDepth || debugOverdraw) {
+        const f32 nearD = job.nearPlane;
+        const f32 depthMax = std::fmin(job.farPlane, 64.0f);
+        const f32 depthDenom = depthMax > nearD + 1e-4f ? depthMax - nearD : 1.0f;
+        for (i32 y = y0; y < y1; ++y) {
+            const usize rowBase = static_cast<usize>(y) * job.width;
+            const u16 *d16 = job.depth16 ? job.depthU16 + rowBase : nullptr;
+            const f32 *d32 = job.depth16 ? nullptr : job.depthF32 + rowBase;
+            const u16 *od = job.overdraw != nullptr ? job.overdraw + rowBase : nullptr;
+            u32 *dst = job.colorTarget + rowBase;
+            for (i32 x = x0; x < x1; ++x) {
+                u32 R;
+                u32 G;
+                u32 B;
+                if (debugDepth) {
+                    bool valid = false;
+                    f32 depth = 0.0f;
+                    if (d16 != nullptr) {
+                        const u16 raw = d16[x];
+                        if (raw != 0xFFFFu) {
+                            depth = nearD + (static_cast<f32>(raw) / kDepth16Max) *
+                                                (job.farPlane - nearD);
+                            valid = true;
+                        }
+                    } else if (d32[x] < kDepthClear) {
+                        depth = d32[x];
+                        valid = true;
+                    }
+                    const f32 t = valid ? clampf((depth - nearD) / depthDenom, 0.0f, 1.0f) : 0.0f;
+                    const f32 dither = bayerOffset(static_cast<u32>(x), static_cast<u32>(y));
+                    const u32 v = encodeSrgb(t, dither);
+                    R = v;
+                    G = v;
+                    B = v;
+                } else {
+                    const u16 count = od != nullptr ? od[x] : 0u;
+                    if (count == 0u) {
+                        R = 12u;
+                        G = 14u;
+                        B = 22u;
+                    } else if (count == 1u) {
+                        R = 24u;
+                        G = 70u;
+                        B = 140u;
+                    } else if (count == 2u) {
+                        R = 24u;
+                        G = 150u;
+                        B = 180u;
+                    } else if (count == 3u) {
+                        R = 70u;
+                        G = 190u;
+                        B = 90u;
+                    } else if (count == 4u) {
+                        R = 225u;
+                        G = 195u;
+                        B = 60u;
+                    } else if (count == 5u) {
+                        R = 235u;
+                        G = 95u;
+                        B = 50u;
+                    } else {
+                        R = 240u;
+                        G = 235u;
+                        B = 235u;
+                    }
+                }
+                dst[x] = (R << 16) | (G << 8) | B;
+            }
+        }
+        return;
+    }
+    auto sampleAoAt = [&](i32 px, i32 py) noexcept -> f32 {
+        if (!ssao) {
+            return 1.0f;
+        }
+        const f32 aow = static_cast<f32>(job.aoWidth);
+        const f32 aoh = static_cast<f32>(job.aoHeight);
+        f32 u = (static_cast<f32>(px) + 0.5f) * aow / static_cast<f32>(job.width) - 0.5f;
+        f32 v = (static_cast<f32>(py) + 0.5f) * aoh / static_cast<f32>(job.height) - 0.5f;
+        u = clampf(u, 0.0f, aow > 1.0f ? aow - 1.0f : 0.0f);
+        v = clampf(v, 0.0f, aoh > 1.0f ? aoh - 1.0f : 0.0f);
+        const i32 x0i = static_cast<i32>(std::floor(u));
+        const i32 y0i = static_cast<i32>(std::floor(v));
+        const f32 fx = u - static_cast<f32>(x0i);
+        const f32 fy = v - static_cast<f32>(y0i);
+        const i32 x1i = x0i + 1 < static_cast<i32>(job.aoWidth) ? x0i + 1 : static_cast<i32>(job.aoWidth) - 1;
+        const i32 y1i = y0i + 1 < static_cast<i32>(job.aoHeight) ? y0i + 1 : static_cast<i32>(job.aoHeight) - 1;
+        const f32 a00 = job.aoBlur[static_cast<usize>(y0i) * job.aoWidth + static_cast<usize>(x0i)];
+        const f32 a10 = job.aoBlur[static_cast<usize>(y0i) * job.aoWidth + static_cast<usize>(x1i)];
+        const f32 a01 = job.aoBlur[static_cast<usize>(y1i) * job.aoWidth + static_cast<usize>(x0i)];
+        const f32 a11 = job.aoBlur[static_cast<usize>(y1i) * job.aoWidth + static_cast<usize>(x1i)];
+        const f32 top = a00 + (a10 - a00) * fx;
+        const f32 bottom = a01 + (a11 - a01) * fx;
+        return clampf(top + (bottom - top) * fy, 0.0f, 1.0f);
+    };
+    auto sampleBloomAt = [&](const f32 *buf, u32 bw, u32 bh, i32 px, i32 py,
+                             f32 &rr, f32 &gg, f32 &bb) noexcept {
+        rr = 0.0f;
+        gg = 0.0f;
+        bb = 0.0f;
+        if (buf == nullptr || bw == 0u || bh == 0u) {
+            return;
+        }
+        f32 u = (static_cast<f32>(px) + 0.5f) * static_cast<f32>(bw) /
+                    static_cast<f32>(job.width) - 0.5f;
+        f32 v = (static_cast<f32>(py) + 0.5f) * static_cast<f32>(bh) /
+                    static_cast<f32>(job.height) - 0.5f;
+        u = clampf(u, 0.0f, bw > 1u ? static_cast<f32>(bw - 1u) : 0.0f);
+        v = clampf(v, 0.0f, bh > 1u ? static_cast<f32>(bh - 1u) : 0.0f);
+        const i32 x0i = static_cast<i32>(std::floor(u));
+        const i32 y0i = static_cast<i32>(std::floor(v));
+        const f32 fx = u - static_cast<f32>(x0i);
+        const f32 fy = v - static_cast<f32>(y0i);
+        const i32 x1i = x0i + 1 < static_cast<i32>(bw) ? x0i + 1 : static_cast<i32>(bw) - 1;
+        const i32 y1i = y0i + 1 < static_cast<i32>(bh) ? y0i + 1 : static_cast<i32>(bh) - 1;
+        const usize i00 = (static_cast<usize>(y0i) * bw + static_cast<usize>(x0i)) * 3u;
+        const usize i10 = (static_cast<usize>(y0i) * bw + static_cast<usize>(x1i)) * 3u;
+        const usize i01 = (static_cast<usize>(y1i) * bw + static_cast<usize>(x0i)) * 3u;
+        const usize i11 = (static_cast<usize>(y1i) * bw + static_cast<usize>(x1i)) * 3u;
+        for (u32 c = 0; c < 3u; ++c) {
+            const f32 top = buf[i00 + c] + (buf[i10 + c] - buf[i00 + c]) * fx;
+            const f32 bottom = buf[i01 + c] + (buf[i11 + c] - buf[i01 + c]) * fx;
+            const f32 value = top + (bottom - top) * fy;
+            if (c == 0u) {
+                rr = value;
+            } else if (c == 1u) {
+                gg = value;
+            } else {
+                bb = value;
+            }
+        }
+    };
+    for (i32 y = y0; y < y1; ++y) {
+        const usize rowBase = static_cast<usize>(y) * job.width;
+        const f32 *rowR = job.color + rowBase;
+        const f32 *rowG = rowR + plane;
+        const f32 *rowB = rowG + plane;
+        const u16 *depthRow16 = job.depth16 ? job.depthU16 + rowBase : nullptr;
+        const f32 *depthRow32 = job.depth16 ? nullptr : job.depthF32 + rowBase;
+        auto untouched = [&](i32 x) noexcept {
+            return depthRow16 != nullptr ? depthRow16[x] == 0xFFFFu
+                                         : depthRow32[x] >= kDepthClear;
+        };
+        u32 *dst = job.colorTarget + rowBase;
+        const bool darkRow = mire && y >= static_cast<i32>(job.height / 2u);
+        i32 xa = x0;
+        i32 xb = x1;
+        if (!mire && !bloom) {
+            const i32 rowMin = rowMinX_[static_cast<usize>(y)];
+            const i32 rowMax = rowMaxX_[static_cast<usize>(y)];
+            if (rowMax < rowMin) {
+                continue;
+            }
+            if (rowMin > xa) {
+                xa = rowMin;
+            }
+            if (rowMax + 1 < xb) {
+                xb = rowMax + 1;
+            }
+            if (xa >= xb) {
+                continue;
+            }
+        }
+        if (mire || debugLinear) {
+            for (i32 x = xa; x < xb; ++x) {
+                if (!mire && untouched(x)) {
+                    continue;
+                }
+                f32 r;
+                f32 g;
+                f32 b;
+                if (mire) {
+                    // Gradient mire: top half a full linear ramp, bottom half a
+                    // very dark ramp (0 to 0.05) where banding shows first.
+                    const f32 t = static_cast<f32>(x) * invWidth;
+                    const f32 v = darkRow ? t * 0.05f : t;
+                    r = v;
+                    g = v;
+                    b = v;
+                } else {
+                    r = rowR[x];
+                    g = rowG[x];
+                    b = rowB[x];
+                }
+                const f32 d = bayerOffset(static_cast<u32>(x), static_cast<u32>(y));
+                if (debugLinear) {
+                    // Raw HDR buffer through the exact sRGB table only: no
+                    // tone map, so values above 1 clip visibly.
+                    const u32 R = encodeSrgb(r * exposure, d);
+                    const u32 G = encodeSrgb(g * exposure, d);
+                    const u32 B = encodeSrgb(b * exposure, d);
+                    dst[x] = (R << 16) | (G << 8) | B;
+                } else {
+                    dst[x] = resolvePixel(lut, r, g, b, exposure, d);
+                }
+            }
+            continue;
+        }
+        if (ssao || bloom) {
+            for (i32 x = xa; x < xb; ++x) {
+                const bool undrawn = untouched(x);
+                if (undrawn && !bloom) {
+                    continue;
+                }
+                f32 r;
+                f32 g;
+                f32 b;
+                if (undrawn) {
+                    r = job.sky.x;
+                    g = job.sky.y;
+                    b = job.sky.z;
+                } else {
+                    r = rowR[x];
+                    g = rowG[x];
+                    b = rowB[x];
+                    if (ssao) {
+                        const f32 ao = sampleAoAt(x, y);
+                        r *= ao;
+                        g *= ao;
+                        b *= ao;
+                    }
+                }
+                if (bloom) {
+                    f32 qr;
+                    f32 qg;
+                    f32 qb;
+                    f32 er;
+                    f32 eg;
+                    f32 eb;
+                    sampleBloomAt(job.bloomQ0, job.qWidth, job.qHeight, x, y, qr, qg, qb);
+                    sampleBloomAt(job.bloomE0, job.eWidth, job.eHeight, x, y, er, eg, eb);
+                    const f32 intensity = job.bloomIntensity;
+                    r += (qr * 0.6f + er * 0.4f) * intensity;
+                    g += (qg * 0.6f + eg * 0.4f) * intensity;
+                    b += (qb * 0.6f + eb * 0.4f) * intensity;
+                }
+                dst[x] = resolvePixel(lut, r, g, b, exposure,
+                                      bayerOffset(static_cast<u32>(x), static_cast<u32>(y)));
+            }
+            continue;
+        }
+#if defined(__SSE2__)
+        // Four drawn pixels per iteration: tone map each channel plane four
+        // lanes wide, quantize with the 4-pixel dither vector, pack, store.
+        i32 x = xa;
+        const __m128 zero = _mm_setzero_ps();
+        const __m128 c255 = _mm_set1_ps(255.0f);
+        while (x + 4 <= xb) {
+            if (untouched(x) || untouched(x + 1) || untouched(x + 2) ||
+                untouched(x + 3)) {
+                break;
+            }
+            const __m128 er = toneEncode4(lut, _mm_loadu_ps(rowR + x), exposure);
+            const __m128 eg = toneEncode4(lut, _mm_loadu_ps(rowG + x), exposure);
+            const __m128 eb = toneEncode4(lut, _mm_loadu_ps(rowB + x), exposure);
+            const __m128 d = _mm_set_ps(bayerOffset(static_cast<u32>(x + 3), static_cast<u32>(y)),
+                                        bayerOffset(static_cast<u32>(x + 2), static_cast<u32>(y)),
+                                        bayerOffset(static_cast<u32>(x + 1), static_cast<u32>(y)),
+                                        bayerOffset(static_cast<u32>(x), static_cast<u32>(y)));
+            const __m128 bias = _mm_add_ps(_mm_set1_ps(0.5f), d);
+            const __m128i R = _mm_cvttps_epi32(
+                _mm_max_ps(_mm_min_ps(_mm_add_ps(er, bias), c255), zero));
+            const __m128i G = _mm_cvttps_epi32(
+                _mm_max_ps(_mm_min_ps(_mm_add_ps(eg, bias), c255), zero));
+            const __m128i B = _mm_cvttps_epi32(
+                _mm_max_ps(_mm_min_ps(_mm_add_ps(eb, bias), c255), zero));
+            const __m128i pixel = _mm_or_si128(
+                _mm_or_si128(_mm_slli_epi32(R, 16), _mm_slli_epi32(G, 8)), B);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + x), pixel);
+            x += 4;
+        }
+        for (; x < xb; ++x) {
+            if (untouched(x)) {
+                continue;
+            }
+            dst[x] = resolvePixel(lut, rowR[x], rowG[x], rowB[x], exposure,
+                                  bayerOffset(static_cast<u32>(x), static_cast<u32>(y)));
+        }
+#else
+        for (i32 x = xa; x < xb; ++x) {
+            if (untouched(x)) {
+                continue;
+            }
+            dst[x] = resolvePixel(lut, rowR[x], rowG[x], rowB[x], exposure,
+                                  bayerOffset(static_cast<u32>(x), static_cast<u32>(y)));
+        }
+#endif
+    }
+}
+
+namespace {
+
+// Fast luma proxy: the green channel carries most of the perceived contrast
+// and costs one shift and one mask per tap, which keeps the pass cheap.
+inline i32 lumaInt(u32 pixel) noexcept
+{
+    return static_cast<i32>((pixel >> 8) & 0xFFu);
+}
+
+// Half blend of two packed RGB pixels, one byte per channel, no carry.
+inline u32 avg2Swar(u32 a, u32 b) noexcept
+{
+    return (a & b) + (((a ^ b) & 0x00FEFEFEu) >> 1);
+}
+
+// One FXAA pixel from cached corner lumas: early out on flat blocks, else a
+// three-tap blend along the edge tangent.
+inline u32 fxaaPixel(const u16 *rowU, const u16 *rowD, const u32 *srcRow,
+                     const u32 *pixU, const u32 *pixD, i32 x, i32 x0, i32 x1) noexcept
+{
+    const i32 xm = x > x0 ? x - 1 : x0;
+    const i32 xp = x + 1 < x1 ? x + 1 : x1 - 1;
+    const i32 lumaNW = rowU[xm];
+    const i32 lumaNE = rowU[xp];
+    const i32 lumaSW = rowD[xm];
+    const i32 lumaSE = rowD[xp];
+    const i32 d1 = lumaNW > lumaSE ? lumaNW - lumaSE : lumaSE - lumaNW;
+    const i32 d2 = lumaNE > lumaSW ? lumaNE - lumaSW : lumaSW - lumaNE;
+    if (d1 + d2 < 52) {
+        return srcRow[x];
+    }
+    const i32 dirX = (lumaSW + lumaSE) - (lumaNW + lumaNE);
+    const i32 dirY = (lumaNW + lumaSW) - (lumaNE + lumaSE);
+    const i32 absX = dirX < 0 ? -dirX : dirX;
+    const i32 absY = dirY < 0 ? -dirY : dirY;
+    if (absX >= absY) {
+        return avg2Swar(srcRow[x], avg2Swar(srcRow[xm], srcRow[xp]));
+    }
+    return avg2Swar(srcRow[x], avg2Swar(pixU[x], pixD[x]));
+}
+
+// Green channel of 8 pixels at once into the 16-bit luma row.
+inline void fillLumaRow(u16 *dst, const u32 *src, i32 x0, i32 x1) noexcept
+{
+    i32 x = x0;
+#if defined(__SSE2__)
+    const __m128i mask = _mm_set1_epi32(0xFF);
+    for (; x + 8 <= x1; x += 8) {
+        const __m128i a = _mm_and_si128(
+            _mm_srli_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src + x)), 8),
+            mask);
+        const __m128i b = _mm_and_si128(
+            _mm_srli_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src + x + 4)), 8),
+            mask);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + x), _mm_packs_epi32(a, b));
+    }
+#endif
+    for (; x < x1; ++x) {
+        dst[x] = static_cast<u16>((src[x] >> 8) & 0xFFu);
+    }
+}
+
+} // namespace
+
+// Finishes FXAA for one band right after its resolve, inside the same parallel
+// dispatch: every row whose two neighbours belong to the band reads the source
+// frame safely. Rows on a band boundary wait for the main thread once all bands
+// are complete.
+void CpuRaster::fxaaInBand(const Job &job, u32 band, i32 bandTop, i32 bandBottom) noexcept
+{
+    if (job.target == nullptr || job.fxaaRows == nullptr || job.fxaaPix == nullptr ||
+        job.fxaaStash == nullptr) {
+        return;
+    }
+    const i32 x0 = scissorX_;
+    const i32 x1 = x0 + scissorWidth_;
+    const i32 sy0 = scissorY_;
+    const i32 sy1 = sy0 + scissorHeight_;
+    if (x0 >= x1) {
+        return;
+    }
+    const u32 width = job.width;
+    const usize rowBytes = static_cast<usize>(width) * sizeof(u32);
+    // Stash the interior rows next to the band boundaries before this band
+    // rewrites them: the main thread needs the originals for the boundary rows.
+    if (bandTop > sy0 && bandTop < sy1 && bandTop + 1 < sy1) {
+        std::memcpy(job.fxaaStash + (static_cast<usize>(band) * 2u + 0u) * width,
+                    job.target + static_cast<usize>(bandTop + 1) * width, rowBytes);
+    }
+    if (bandBottom > sy0 && bandBottom < sy1 && bandBottom - 2 >= bandTop &&
+        bandBottom - 2 >= sy0) {
+        std::memcpy(job.fxaaStash + (static_cast<usize>(band) * 2u + 1u) * width,
+                    job.target + static_cast<usize>(bandBottom - 2) * width, rowBytes);
+    }
+    const i32 yStart = bandTop > sy0 ? bandTop : sy0;
+    const i32 yEnd = bandBottom < sy1 ? bandBottom : sy1;
+    if (yStart >= yEnd) {
+        return;
+    }
+    i32 safeStart = yStart;
+    i32 safeEnd = yEnd;
+    if (bandTop > sy0 && safeStart == bandTop) {
+        ++safeStart;
+    }
+    if (bandBottom < sy1 && safeEnd == bandBottom) {
+        --safeEnd;
+    }
+    if (safeStart >= safeEnd) {
+        return;
+    }
+    bool anyDrawn = false;
+    for (i32 y = safeStart; y < safeEnd; ++y) {
+        if (rowMaxX_[static_cast<usize>(y)] >= rowMinX_[static_cast<usize>(y)]) {
+            anyDrawn = true;
+            break;
+        }
+    }
+    if (!anyDrawn) {
+        return;
+    }
+    fxaaBand(job, band, static_cast<u32>(safeStart), static_cast<u32>(safeEnd));
+}
+
+// FXAA on one drawn row, reading originals from the caller's row buffers and
+// writing the blended span back to the target in place.
+void CpuRaster::fxaaProcessRow(i32 y, const u32 *srcRow, u32 *dstRow, const u32 *pixU,
+                               const u32 *pixD, u16 *rowU, u16 *rowD) noexcept
+{
+    const i32 x0 = scissorX_;
+    const i32 x1 = x0 + scissorWidth_;
+    const i32 rowLo = rowMinX_[static_cast<usize>(y)];
+    const i32 rowHi = rowMaxX_[static_cast<usize>(y)];
+    if (x0 >= x1 || rowHi < rowLo) {
+        return;
+    }
+    i32 px0 = rowLo - 1 < x0 ? x0 : rowLo - 1;
+    i32 px1 = rowHi + 1 >= x1 ? x1 : rowHi + 1;
+    if (px0 >= px1) {
+        return;
+    }
+    fillLumaRow(rowU, pixU, x0, x1);
+    fillLumaRow(rowD, pixD, x0, x1);
+    i32 x = px0;
+    while (x < px1 && x < x0 + 1) {
+        dstRow[x] = fxaaPixel(rowU, rowD, srcRow, pixU, pixD, x, x0, x1);
+        ++x;
+    }
+#if defined(__SSE2__)
+    // Eight pixels at a time: flat blocks are copied as-is, edge pixels are
+    // blended along the edge tangent with byte averages.
+    const __m128i threshold = _mm_set1_epi16(51);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i one = _mm_set1_epi16(1);
+    while (x + 8 <= px1 && x + 9 <= x1) {
+        const __m128i nw =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(rowU + x - 1));
+        const __m128i ne =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(rowU + x + 1));
+        const __m128i sw =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(rowD + x - 1));
+        const __m128i se =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(rowD + x + 1));
+        const __m128i df1 =
+            _mm_sub_epi16(_mm_max_epi16(nw, se), _mm_min_epi16(nw, se));
+        const __m128i df2 =
+            _mm_sub_epi16(_mm_max_epi16(ne, sw), _mm_min_epi16(ne, sw));
+        const __m128i edge = _mm_cmpgt_epi16(_mm_add_epi16(df1, df2), threshold);
+        const __m128i c0 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(srcRow + x));
+        const __m128i c1 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(srcRow + x + 4));
+        if (_mm_movemask_epi8(edge) == 0) {
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dstRow + x), c0);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dstRow + x + 4), c1);
+            x += 8;
+            continue;
+        }
+        const __m128i dirX =
+            _mm_sub_epi16(_mm_add_epi16(sw, se), _mm_add_epi16(nw, ne));
+        const __m128i dirY =
+            _mm_sub_epi16(_mm_add_epi16(nw, sw), _mm_add_epi16(ne, se));
+        const __m128i absX = _mm_max_epi16(dirX, _mm_sub_epi16(zero, dirX));
+        const __m128i absY = _mm_max_epi16(dirY, _mm_sub_epi16(zero, dirY));
+        const __m128i horiz = _mm_cmpgt_epi16(_mm_add_epi16(absX, one), absY);
+        const __m128i l0 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(srcRow + x - 1));
+        const __m128i l1 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(srcRow + x + 3));
+        const __m128i r0 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(srcRow + x + 1));
+        const __m128i r1 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(srcRow + x + 5));
+        const __m128i u0 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(pixU + x));
+        const __m128i u1 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(pixU + x + 4));
+        const __m128i dn0 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(pixD + x));
+        const __m128i dn1 =
+            _mm_loadu_si128(reinterpret_cast<const __m128i *>(pixD + x + 4));
+        const __m128i h0 = _mm_avg_epu8(c0, _mm_avg_epu8(l0, r0));
+        const __m128i h1 = _mm_avg_epu8(c1, _mm_avg_epu8(l1, r1));
+        const __m128i v0 = _mm_avg_epu8(c0, _mm_avg_epu8(u0, dn0));
+        const __m128i v1 = _mm_avg_epu8(c1, _mm_avg_epu8(u1, dn1));
+        const __m128i hLo = _mm_unpacklo_epi16(horiz, horiz);
+        const __m128i hHi = _mm_unpackhi_epi16(horiz, horiz);
+        const __m128i b0 =
+            _mm_or_si128(_mm_and_si128(hLo, h0), _mm_andnot_si128(hLo, v0));
+        const __m128i b1 =
+            _mm_or_si128(_mm_and_si128(hHi, h1), _mm_andnot_si128(hHi, v1));
+        const __m128i eLo = _mm_unpacklo_epi16(edge, edge);
+        const __m128i eHi = _mm_unpackhi_epi16(edge, edge);
+        const __m128i out0 =
+            _mm_or_si128(_mm_and_si128(eLo, b0), _mm_andnot_si128(eLo, c0));
+        const __m128i out1 =
+            _mm_or_si128(_mm_and_si128(eHi, b1), _mm_andnot_si128(eHi, c1));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dstRow + x), out0);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dstRow + x + 4), out1);
+        x += 8;
+    }
+#endif
+    for (; x < px1; ++x) {
+        dstRow[x] = fxaaPixel(rowU, rowD, srcRow, pixU, pixD, x, x0, x1);
+    }
+}
+
+// FXAA 3.11 style post-process on the tone-mapped 8-bit frame, in place: the
+// band's own rows are copied into ring buffers so a row can be blended and
+// written back without losing the original pixels its neighbours still need.
+void CpuRaster::fxaaBand(const Job &job, u32 band, u32 top, u32 bottom) noexcept
+{
+    if (job.target == nullptr || job.fxaaRows == nullptr || job.fxaaPix == nullptr) {
+        return;
+    }
+    const i32 x0 = scissorX_;
+    const i32 x1 = x0 + scissorWidth_;
+    const i32 sy0 = scissorY_;
+    const i32 sy1 = sy0 + scissorHeight_;
+    i32 y0 = static_cast<i32>(top) < sy0 ? sy0 : static_cast<i32>(top);
+    i32 y1 = static_cast<i32>(bottom) > sy1 ? sy1 : static_cast<i32>(bottom);
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    // Trim to the drawn rows plus one neighbour on each side: the sky rows
+    // above and below need neither a row copy nor a luma read.
+    i32 firstDrawn = y1;
+    i32 lastDrawn = y0 - 1;
+    for (i32 y = y0; y < y1; ++y) {
+        if (rowMaxX_[static_cast<usize>(y)] >= rowMinX_[static_cast<usize>(y)]) {
+            if (y < firstDrawn) {
+                firstDrawn = y;
+            }
+            lastDrawn = y;
+        }
+    }
+    if (firstDrawn > lastDrawn) {
+        return;
+    }
+    if (firstDrawn - 1 > y0) {
+        y0 = firstDrawn - 1;
+    }
+    if (lastDrawn + 1 < y1) {
+        y1 = lastDrawn + 1;
+    }
+    const u32 width = job.width;
+    const usize rowBytes = static_cast<usize>(width) * sizeof(u32);
+    u32 *bufU = job.fxaaPix + static_cast<usize>(band) * 3u * width;
+    u32 *bufC = bufU + width;
+    u32 *bufD = bufC + width;
+    auto loadOrig = [&](u32 *dst, i32 row) noexcept {
+        if (row < sy0) {
+            row = sy0;
+        } else if (row >= sy1) {
+            row = sy1 - 1;
+        }
+        std::memcpy(dst, job.target + static_cast<usize>(row) * width, rowBytes);
+    };
+    loadOrig(bufU, y0 - 1);
+    loadOrig(bufC, y0);
+    loadOrig(bufD, y0 + 1);
+    u16 *rowU = job.fxaaRows + static_cast<usize>(band) * 2u * width;
+    u16 *rowD = rowU + width;
+    for (i32 y = y0; y < y1; ++y) {
+        fxaaProcessRow(y, bufC, job.target + static_cast<usize>(y) * width, bufU, bufD,
+                       rowU, rowD);
+        if (y + 1 < y1) {
+            u32 *reuse = bufU;
+            bufU = bufC;
+            bufC = bufD;
+            bufD = reuse;
+            loadOrig(bufD, y + 2);
+        }
+    }
+}
+
+// Resolves the MSAA samples of one band: average the tone-mapped colour of the
+// 2 or 4 sub-pixel samples into the final target.
+void CpuRaster::msaaResolveBand(const Job &job, u32 top, u32 bottom) noexcept
+{
+    if (job.msaaColor == nullptr || job.target == nullptr || job.samples < 2u) {
+        return;
+    }
+    const i32 x0 = scissorX_;
+    const i32 x1 = scissorX_ + scissorWidth_;
+    const i32 sy0 = scissorY_;
+    const i32 sy1 = scissorY_ + scissorHeight_;
+    i32 y0 = static_cast<i32>(top) < sy0 ? sy0 : static_cast<i32>(top);
+    i32 y1 = static_cast<i32>(bottom) > sy1 ? sy1 : static_cast<i32>(bottom);
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const u32 debugView = job.debugView;
+    if (debugView == static_cast<u32>(DebugView::Depth) ||
+        debugView == static_cast<u32>(DebugView::Overdraw)) {
+        const bool debugDepth = debugView == static_cast<u32>(DebugView::Depth);
+        const f32 nearD = job.nearPlane;
+        const f32 depthMax = std::fmin(job.farPlane, 64.0f);
+        const f32 depthDenom = depthMax > nearD + 1e-4f ? depthMax - nearD : 1.0f;
+        for (i32 y = y0; y < y1; ++y) {
+            const usize rowBase = static_cast<usize>(y) * job.width;
+            const u16 *d16 = job.depth16 ? job.msaaDepthU16 + rowBase * job.samples : nullptr;
+            const f32 *d32 = job.depth16 ? nullptr : job.msaaDepthF32 + rowBase * job.samples;
+            const u16 *od = job.overdraw != nullptr ? job.overdraw + rowBase : nullptr;
+            u32 *dst = job.target + rowBase;
+            for (i32 x = x0; x < x1; ++x) {
+                u32 R;
+                u32 G;
+                u32 B;
+                if (debugDepth) {
+                    bool valid = false;
+                    f32 depth = 0.0f;
+                    const usize idx = static_cast<usize>(x) * job.samples;
+                    if (d16 != nullptr) {
+                        const u16 raw = d16[idx];
+                        if (raw != 0xFFFFu) {
+                            depth = nearD + (static_cast<f32>(raw) / kDepth16Max) *
+                                                (job.farPlane - nearD);
+                            valid = true;
+                        }
+                    } else if (d32[idx] < kDepthClear) {
+                        depth = d32[idx];
+                        valid = true;
+                    }
+                    const f32 t = valid ? clampf((depth - nearD) / depthDenom, 0.0f, 1.0f) : 0.0f;
+                    const f32 dither = bayerOffset(static_cast<u32>(x), static_cast<u32>(y));
+                    const u32 v = encodeSrgb(t, dither);
+                    R = v;
+                    G = v;
+                    B = v;
+                } else {
+                    const u16 count = od != nullptr ? od[x] : 0u;
+                    if (count == 0u) {
+                        R = 12u;
+                        G = 14u;
+                        B = 22u;
+                    } else if (count == 1u) {
+                        R = 24u;
+                        G = 70u;
+                        B = 140u;
+                    } else if (count == 2u) {
+                        R = 24u;
+                        G = 150u;
+                        B = 180u;
+                    } else if (count == 3u) {
+                        R = 70u;
+                        G = 190u;
+                        B = 90u;
+                    } else if (count == 4u) {
+                        R = 225u;
+                        G = 195u;
+                        B = 60u;
+                    } else if (count == 5u) {
+                        R = 235u;
+                        G = 95u;
+                        B = 50u;
+                    } else {
+                        R = 240u;
+                        G = 235u;
+                        B = 235u;
+                    }
+                }
+                dst[x] = (R << 16) | (G << 8) | B;
+            }
+        }
+        return;
+    }
+    const u32 shift = job.samples == 4u ? 2u : 1u;
+    const u32 half = 1u << (shift - 1u);
+    for (i32 y = y0; y < y1; ++y) {
+        const usize rowBase = static_cast<usize>(y) * job.width;
+        const u32 *src = job.msaaColor + rowBase * job.samples;
+        u32 *dst = job.target + rowBase;
+        for (i32 x = x0; x < x1; ++x) {
+            const u32 *slot = src + static_cast<usize>(x) * job.samples;
+            u32 r = 0;
+            u32 g = 0;
+            u32 b = 0;
+            for (u32 si = 0; si < job.samples; ++si) {
+                r += (slot[si] >> 16) & 0xFFu;
+                g += (slot[si] >> 8) & 0xFFu;
+                b += slot[si] & 0xFFu;
+            }
+            dst[x] = (((r + half) >> shift) << 16) | (((g + half) >> shift) << 8) |
+                     ((b + half) >> shift);
         }
     }
 }
@@ -831,21 +3676,28 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
     const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
 
     Surface surface;
-    surface.base = Vec3(static_cast<f32>((command.color >> 16) & 0xFFu) * (1.0f / 255.0f),
-                        static_cast<f32>((command.color >> 8) & 0xFFu) * (1.0f / 255.0f),
-                        static_cast<f32>(command.color & 0xFFu) * (1.0f / 255.0f));
+    // Material tints are 8-bit sRGB colours: decode them to linear light.
+    surface.base = Vec3(decodeSrgb((command.color >> 16) & 0xFFu),
+                        decodeSrgb((command.color >> 8) & 0xFFu),
+                        decodeSrgb(command.color & 0xFFu));
     surface.camera = job.camera;
-    surface.specular = specularFor(static_cast<renderer::TextureId>(command.texture));
+    surface.emissive = Vec3(command.emissiveR, command.emissiveG, command.emissiveB);
+    surface.roughness = command.roughness;
+    surface.metallic = command.metallic;
+    const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
+    // APEX_NORMALMAP=0 turns tangent-space normal mapping off for comparison.
+    static const bool normalMapsEnabled = [] {
+        const char *value = std::getenv("APEX_NORMALMAP");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    surface.normalStrength = normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
     surface.uvMeters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
-    // APEX_NOBIAS turns the road bias off: the same binary then measures the
-    // cost of the bias alone, which is the only per-pixel change it made.
-    static const bool biasEnabled = std::getenv("APEX_NOBIAS") == nullptr;
-    surface.depthBias = biasEnabled &&
-                                static_cast<renderer::MeshId>(command.mesh) == renderer::MeshId::Track
-                            ? 4u
-                            : 0u;
-
-    const Vec3 light = normalize(Vec3(kLightX, kLightY, kLightZ));
+    surface.mipBias = renderer::materialMipBias(texId);
+    // Per-material polygon offset, carried by the command. APEX_NOBIAS=1 turns
+    // it off to compare a coplanar test scene with and without the offset.
+    static const bool offsetEnabled = std::getenv("APEX_NOBIAS") == nullptr;
+    surface.polygonOffsetFactor = offsetEnabled ? command.polygonOffsetFactor : 0.0f;
+    surface.polygonOffsetUnits = offsetEnabled ? command.polygonOffsetUnits : 0.0f;
 
     // A baked closed mesh starts at vertex 0; a cached patch points at its own
     // slice and must stay two-sided. APEX_NOCULL turns the cull off: a scene that
@@ -868,24 +3720,39 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
                                         &job.geometry->vertices[i2]};
 
         // Back face of a closed solid: the cheapest pixel is the one that is
-        // never scanned. One normal, one world position, one dot product.
+        // never scanned. Use the geometric face normal, not one smooth vertex
+        // normal: near a sphere silhouette the three vertex normals can differ
+        // enough that testing only the first one eats visible triangles.
         if (cull) {
-            const Vec3 wp = transformPoint(model, v[0]->position);
-            const Vec3 wn = normalizeFast(transformVector(model, v[0]->normal));
-            if (wn.x * (surface.camera.x - wp.x) + wn.y * (surface.camera.y - wp.y) +
-                wn.z * (surface.camera.z - wp.z) <= 0.0f) {
+            const Vec3 p0 = transformPoint(model, v[0]->position);
+            const Vec3 p1 = transformPoint(model, v[1]->position);
+            const Vec3 p2 = transformPoint(model, v[2]->position);
+            const Vec3 e1 = p1 - p0;
+            const Vec3 e2 = p2 - p0;
+            const Vec3 fn = cross(e1, e2);
+            const f32 cx = (p0.x + p1.x + p2.x) * (1.0f / 3.0f);
+            const f32 cy = (p0.y + p1.y + p2.y) * (1.0f / 3.0f);
+            const f32 cz = (p0.z + p1.z + p2.z) * (1.0f / 3.0f);
+            if (fn.x * (surface.camera.x - cx) + fn.y * (surface.camera.y - cy) +
+                fn.z * (surface.camera.z - cz) <= 0.0f) {
                 continue;
             }
         }
 
         // ---- Vertex stage: transform and fog. Lighting waits for the pixel.
         ClipVertex input[3];
-        bool anyOutside = false;
         for (u32 k = 0; k < 3; ++k) {
             const Vec4 clip = transform(mvp, Vec4(v[k]->position.x, v[k]->position.y,
                                                   v[k]->position.z, 1.0f));
             const Vec3 worldPosition = transformPoint(model, v[k]->position);
             const Vec3 worldNormal = normalizeFast(transformVector(model, v[k]->normal));
+            Vec3 worldTangent = transformVector(model, v[k]->tangent);
+            const f32 tangentLen = fastSqrt(dot(worldTangent, worldTangent));
+            if (tangentLen > 1e-6f) {
+                worldTangent = worldTangent * (1.0f / tangentLen);
+            } else {
+                worldTangent = Vec3(1.0f, 0.0f, 0.0f);
+            }
 
             // Distance fog toward the sky colour keeps the world edges soft.
             // clip.w is the view depth of the vertex.
@@ -899,106 +3766,128 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
             out.wx = worldPosition.x;
             out.wy = worldPosition.y;
             out.wz = worldPosition.z;
-            if (clip.w < kNearW) {
-                anyOutside = true;
-            }
+            out.tx = worldTangent.x;
+            out.ty = worldTangent.y;
+            out.tz = worldTangent.z;
+            out.tangentSign = v[k]->tangentSign >= 0.0f ? 1.0f : -1.0f;
         }
 
-        // A face whose three normals agree is flat: light it once here instead
-        // of doing the same sum for every pixel it covers.
-        bool flat = false;
-        f32 flatLum = 0.0f;
-        f32 flatSpec = 0.0f;
+        // Flat faces keep the triplanar object-space UVs. Lighting is still
+        // evaluated per pixel: view direction, normal mapping and the GGX
+        // highlight vary across even a flat face.
         const f32 same01 = input[0].nx * input[1].nx + input[0].ny * input[1].ny +
                            input[0].nz * input[1].nz;
         const f32 same02 = input[0].nx * input[2].nx + input[0].ny * input[2].ny +
                            input[0].nz * input[2].nz;
         if (same01 > 0.9999f && same02 > 0.9999f) {
-            flat = true;
-            // Texture coordinates from the world position, not from the model:
-            // one repeat covers a fixed number of metres, so a brick is a brick
-            // on a 40 m wall and on a 1 m crate, and no face is squashed. The
-            // projection plane follows the face normal (triplanar, per vertex).
+            // Texture coordinates from the object position (rotated and scaled
+            // to metres, without the translation): the texture stays glued to
+            // the surface when the object drives or turns. Triplanar, per vertex.
             const f32 meters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
             const f32 invMeters = 1.0f / meters;
             const f32 ax = std::fabs(input[0].nx);
             const f32 ay = std::fabs(input[0].ny);
             const f32 az = std::fabs(input[0].nz);
             for (u32 k = 0; k < 3; ++k) {
+                const Vec3 local = transformVector(model, v[k]->position);
                 if (ax >= ay && ax >= az) {
-                    input[k].u = input[k].wz * invMeters;
-                    input[k].v = input[k].wy * invMeters;
+                    input[k].u = local.z * invMeters;
+                    input[k].v = local.y * invMeters;
                 } else if (ay >= az) {
-                    input[k].u = input[k].wx * invMeters;
-                    input[k].v = input[k].wz * invMeters;
+                    input[k].u = local.x * invMeters;
+                    input[k].v = local.z * invMeters;
                 } else {
-                    input[k].u = input[k].wx * invMeters;
-                    input[k].v = input[k].wy * invMeters;
-                }
-            }
-            const f32 nDotL = input[0].nx * light.x + input[0].ny * light.y +
-                              input[0].nz * light.z;
-            const f32 diffuse = nDotL > 0.0f ? nDotL : 0.0f;
-            const f32 ambient = 0.33f + 0.20f * (0.5f + 0.5f * input[0].ny);
-            flatLum = ambient + 0.68f * diffuse;
-            if (surface.specular > 0.001f && diffuse > 0.0f) {
-                // One highlight per face, aimed from the face centre.
-                const f32 cx = (input[0].wx + input[1].wx + input[2].wx) * (1.0f / 3.0f);
-                const f32 cy = (input[0].wy + input[1].wy + input[2].wy) * (1.0f / 3.0f);
-                const f32 cz = (input[0].wz + input[1].wz + input[2].wz) * (1.0f / 3.0f);
-                f32 vx = surface.camera.x - cx;
-                f32 vy = surface.camera.y - cy;
-                f32 vz = surface.camera.z - cz;
-                const f32 viewLength = std::sqrt(vx * vx + vy * vy + vz * vz);
-                if (viewLength > 1e-5f) {
-                    const f32 invView = 1.0f / viewLength;
-                    vx = vx * invView + light.x;
-                    vy = vy * invView + light.y;
-                    vz = vz * invView + light.z;
-                    const f32 halfLength = std::sqrt(vx * vx + vy * vy + vz * vz);
-                    if (halfLength > 1e-5f) {
-                        const f32 s = (input[0].nx * vx + input[0].ny * vy +
-                                       input[0].nz * vz) / halfLength;
-                        // Below 0.55 the 32nd power is invisible, and the
-                        // squarings would only produce denormals.
-                        if (s > 0.55f) {
-                            f32 p = s * s;
-                            p *= p;
-                            p *= p;
-                            p *= p;
-                            p *= p;
-                            flatSpec = surface.specular * p;
-                        }
-                    }
+                    input[k].u = local.x * invMeters;
+                    input[k].v = local.y * invMeters;
                 }
             }
         }
 
-        // ---- Near plane clipping (Sutherland-Hodgman against w >= kNearW).
-        ClipVertex polygon[4];
-        u32 polygonCount = 0;
-        if (!anyOutside) {
-            polygon[0] = input[0];
-            polygon[1] = input[1];
-            polygon[2] = input[2];
-            polygonCount = 3;
-        } else {
-            for (u32 k = 0; k < 3; ++k) {
-                const ClipVertex &a = input[k];
-                const ClipVertex &b = input[(k + 1) % 3];
-                const bool insideA = a.clip.w >= kNearW;
-                const bool insideB = b.clip.w >= kNearW;
-                if (insideA && polygonCount < 4) {
-                    polygon[polygonCount++] = a;
-                }
-                if (insideA != insideB && polygonCount < 4) {
-                    const f32 t = (kNearW - a.clip.w) / (b.clip.w - a.clip.w);
-                    polygon[polygonCount++] = mixClip(a, b, t);
+        // ---- Clip against the six planes of the view volume, with a guard
+        // band on the sides. A vertex far outside the screen would otherwise
+        // overflow the 28.4 fixed-point coordinates, and a face beyond the far
+        // plane would be rasterized only to be clamped in depth.
+        struct Plane {
+            f32 x, y, z, w;
+            f32 offset;
+        };
+        constexpr f32 kGuardBand = 8.0f;
+        // Near and far come from the camera, never from a fixed distance.
+        const f32 nearClip = job.nearPlane > kNearW ? job.nearPlane : kNearW;
+        const f32 farClip = job.farPlane;
+        const Plane planes[6] = {
+            {0.0f, 0.0f, 0.0f, 1.0f, -nearClip},  // near: w >= near
+            {0.0f, 0.0f, 0.0f, -1.0f, farClip},   // far: w <= far
+            {1.0f, 0.0f, 0.0f, kGuardBand, 0.0f},  // left
+            {-1.0f, 0.0f, 0.0f, kGuardBand, 0.0f}, // right
+            {0.0f, 1.0f, 0.0f, kGuardBand, 0.0f},  // bottom
+            {0.0f, -1.0f, 0.0f, kGuardBand, 0.0f}, // top
+        };
+        auto planeDistance = [](const Plane &plane, const ClipVertex &v) noexcept {
+            return plane.x * v.clip.x + plane.y * v.clip.y + plane.z * v.clip.z +
+                   plane.w * v.clip.w + plane.offset;
+        };
+
+        ClipVertex polygon[16];
+        polygon[0] = input[0];
+        polygon[1] = input[1];
+        polygon[2] = input[2];
+        u32 polygonCount = 3;
+        // Cheap inside test first: six compares per vertex instead of six dot
+        // products per plane. Almost every triangle takes this path.
+        bool fullyInside = true;
+        for (u32 k = 0; k < 3; ++k) {
+            const Vec4 &c = input[k].clip;
+            if (c.w < nearClip || c.w > farClip || c.x < -kGuardBand * c.w ||
+                c.x > kGuardBand * c.w || c.y < -kGuardBand * c.w ||
+                c.y > kGuardBand * c.w) {
+                fullyInside = false;
+                break;
+            }
+        }
+        for (const Plane &plane : planes) {
+            if (fullyInside) {
+                break;
+            }
+            // Fast path: almost every triangle is fully inside every plane, and
+            // then the clip costs six dot products and no copy at all.
+            bool allInside = true;
+            for (u32 k = 0; k < polygonCount; ++k) {
+                if (planeDistance(plane, polygon[k]) < 0.0f) {
+                    allInside = false;
+                    break;
                 }
             }
-            if (polygonCount < 3) {
+            if (allInside) {
                 continue;
             }
+            ClipVertex clipped[16];
+            u32 clippedCount = 0;
+            for (u32 k = 0; k < polygonCount; ++k) {
+                const ClipVertex &a = polygon[k];
+                const ClipVertex &b = polygon[(k + 1u) % polygonCount];
+                const f32 da = planeDistance(plane, a);
+                const f32 db = planeDistance(plane, b);
+                const bool insideA = da >= 0.0f;
+                const bool insideB = db >= 0.0f;
+                if (insideA) {
+                    clipped[clippedCount++] = a;
+                }
+                if (insideA != insideB) {
+                    const f32 t = da / (da - db);
+                    clipped[clippedCount++] = mixClip(a, b, t);
+                }
+            }
+            polygonCount = clippedCount;
+            if (polygonCount < 3) {
+                break;
+            }
+            for (u32 k = 0; k < polygonCount; ++k) {
+                polygon[k] = clipped[k];
+            }
+        }
+        if (polygonCount < 3) {
+            continue;
         }
 
         // ---- Project and rasterize the resulting fan.
@@ -1014,6 +3903,13 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
                 ScreenVertex &out = sv[k];
                 out.x = (ndcX * 0.5f + 0.5f) * static_cast<f32>(job.width);
                 out.y = (0.5f - ndcY * 0.5f) * static_cast<f32>(job.height);
+                // Snap to the 28.4 grid before the barycentric setup: coverage
+                // and interpolation then use the same coordinates, so a shared
+                // edge is neither cracked nor shaded twice.
+                out.x = std::floor(out.x * static_cast<f32>(kSubPixelScale)) /
+                        static_cast<f32>(kSubPixelScale);
+                out.y = std::floor(out.y * static_cast<f32>(kSubPixelScale)) /
+                        static_cast<f32>(kSubPixelScale);
                 out.z = ndcZ * 0.5f + 0.5f;
                 out.u = src[k]->u * invW;
                 out.v = src[k]->v * invW;
@@ -1024,9 +3920,10 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
                 out.wx = src[k]->wx * invW;
                 out.wy = src[k]->wy * invW;
                 out.wz = src[k]->wz * invW;
-                out.flatLum = flatLum;
-                out.flatSpec = flatSpec;
-                out.flat = flat;
+                out.tx = src[k]->tx * invW;
+                out.ty = src[k]->ty * invW;
+                out.tz = src[k]->tz * invW;
+                out.tangentSign = src[k]->tangentSign;
             }
             rasterizeTriangle(sv, command.texture, job, surface, bandTop, bandBottom, band);
             if (band == 0u) {
@@ -1040,14 +3937,7 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
                                   const Surface &surface, u32 bandTop, u32 bandBottom,
                                   u32 band) noexcept
 {
-    const u32 *target = job.target;
-    const u32 *atlas = job.atlas;
     const Vec3 skyColor = job.sky;
-    const u32 tileBase = ((texture / 4u) * renderer::kTileSize) * renderer::kAtlasSize +
-                         (texture % 4u) * renderer::kTileSize;
-    const f32 baseR = surface.base.x;
-    const f32 baseG = surface.base.y;
-    const f32 baseB = surface.base.z;
     i32 x0 = static_cast<i32>(sv[0].x * static_cast<f32>(kSubPixelScale));
     i32 y0 = static_cast<i32>(sv[0].y * static_cast<f32>(kSubPixelScale));
     i32 x1 = static_cast<i32>(sv[1].x * static_cast<f32>(kSubPixelScale));
@@ -1113,6 +4003,18 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     if (pxMin > pxMax || pyMin > pyMax) {
         return;
     }
+    // Widen the drawn bounds of every row this triangle can touch. The band
+    // owns its rows, so the resolve pass can trust these bounds without a lock.
+    for (i32 y = pyMin; y <= pyMax; ++y) {
+        i32 &lo = rowMinX_[static_cast<usize>(y)];
+        i32 &hi = rowMaxX_[static_cast<usize>(y)];
+        if (pxMin < lo) {
+            lo = pxMin;
+        }
+        if (pxMax > hi) {
+            hi = pxMax;
+        }
+    }
 
     // Edge stepping: constant increment per pixel step, integers only.
     const i64 stepX0 = -static_cast<i64>(y2 - y1) * kSubPixelScale;
@@ -1132,7 +4034,7 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     const f32 invAreaF = fastRecip(areaF);
     // Gradient of each barycentric weight over one step of x and of y.
     const f32 kx0 = (sv[1].y - sv[2].y) * invAreaF;
-    const f32 kx1 = (sv[0].y - sv[2].y) * invAreaF;
+    const f32 kx1 = (sv[2].y - sv[0].y) * invAreaF;
     const f32 kx2 = -(kx0 + kx1);
     const f32 ky0 = (sv[2].x - sv[1].x) * invAreaF;
     const f32 ky1 = (sv[0].x - sv[2].x) * invAreaF;
@@ -1148,48 +4050,64 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     const f32 l2 = 1.0f - l0 - l1;
 
     Span span;
-    span.atlas = atlas;
-    span.depth = depth_;
-    span.target = const_cast<u32 *>(target);
+    span.depthF32 = job.depthF32;
+    span.depthU16 = job.depthU16;
+    span.msaaColor = job.msaaColor;
+    span.msaaDepthF32 = job.msaaDepthF32;
+    span.msaaDepthU16 = job.msaaDepthU16;
+    span.samples = job.samples;
+    span.toneLut = job.toneLut;
+    span.exposure = job.exposure;
+    const u32 debugView = job.debugView;
+    span.debugView = debugView;
+    span.debugLinear = debugView == static_cast<u32>(DebugView::Linear);
+    span.debugEncode = debugEncodeView(debugView);
+    span.debugWire = debugView == static_cast<u32>(DebugView::Wireframe);
+    span.debugOverdraw = debugView == static_cast<u32>(DebugView::Overdraw);
+    span.overdraw = job.overdraw;
+    const usize plane = static_cast<usize>(job.width) * job.height;
+    span.colorR = job.color;
+    span.colorG = job.color + plane;
+    span.colorB = job.color + plane * 2u;
     span.width = job.width;
-    span.tileBase = tileBase;
     span.base = surface.base;
     span.camera = surface.camera;
-    span.specular = surface.specular;
+    span.emissive = surface.emissive;
+    span.roughness = surface.roughness;
+    span.metallic = surface.metallic;
+    span.normalStrength = surface.normalStrength;
+    span.tangentSign = sv[0].tangentSign;
+    span.lights = job.lights;
+    span.shadow = job.shadow;
     span.skyLinear = skyColor;
-    // Detail of the tile fades out between 2 and 8 repeats away. On a floor seen
-    // at a grazing angle the repeat lines of the tile become long diagonal bands
-    // well before 4 repeats, so the fade has to start early.
-    const f32 meters = surface.uvMeters > 0.01f ? surface.uvMeters : 1.0f;
-    // Only a face that recedes in depth gets the fade: an orthographic camera,
-    // or a wall seen head on, keeps its texture at every distance.
-    const f32 invWLo = std::fmin(sv[0].invW, std::fmin(sv[1].invW, sv[2].invW));
-    const f32 invWHi = std::fmax(sv[0].invW, std::fmax(sv[1].invW, sv[2].invW));
-    const bool recedes = invWHi > 0.0f && (invWHi - invWLo) > 0.01f * invWHi;
-    span.farStart = 2.0f * meters;
-    span.farScale = recedes ? 1.0f / (6.0f * meters) : 0.0f;
-    span.averageColor = tileAverage_[texture & 15u];
-    span.depthBias = surface.depthBias;
-    span.skyR = encodeSrgb(job.sky.x);
-    span.skyG = encodeSrgb(job.sky.y);
-    span.skyB = encodeSrgb(job.sky.z);
+    span.polyFactor = surface.polygonOffsetFactor;
+    span.polyUnits = surface.polygonOffsetUnits;
+    span.polyActive = span.polyFactor != 0.0f || span.polyUnits != 0.0f;
+    span.diwAbsMax = std::fmax(std::fabs(span.diwX), std::fabs(span.diwY));
+    span.depthUnitMeters = (job.farPlane - job.nearPlane) * (1.0f / 65535.0f);
+    span.nearPlane = job.nearPlane;
+    span.depth16Scale = (job.farPlane > job.nearPlane + 0.001f)
+                            ? kDepth16Max / (job.farPlane - job.nearPlane)
+                            : 1.0f;
+    span.mipBias = surface.mipBias;
+    span.mipBiasFix = static_cast<i32>(surface.mipBias * 65536.0f);
+    span.maxAniso = job.maxAniso;
 
     // Fog follows the view depth, which is 1/(1/w): the two ends of the triangle
     // bound it. A face near the eye pays nothing for fog.
-    // 1/w >= 1/70 means no fog at all, 1/w <= 1/200 means full fog: the two
-    // tests avoid a division for the near and far faces, which are most of them.
-    auto fogAt = [](f32 invW) -> u32 {
+    // 1/w >= 1/70 means no fog at all, 1/w <= 1/200 means the 0.85 cap: the
+    // two tests avoid a division for the near and far faces, most of them.
+    auto fogAt = [](f32 invW) -> f32 {
         if (invW >= 0.0142857f) {
-            return 0u;
+            return 0.0f;
         }
         if (invW <= 0.005f) {
-            return 217u;
+            return 0.85f;
         }
-        const f32 t = (1.0f / invW - 70.0f) * (217.0f / 130.0f);
-        return static_cast<u32>(t);
+        return (1.0f / invW - 70.0f) * (0.85f / 130.0f);
     };
-    span.fog = fogAt(sv[0].invW);
-    span.fogVaries = span.fog != fogAt(sv[1].invW) || span.fog != fogAt(sv[2].invW);
+    span.fogT = fogAt(sv[0].invW);
+    span.fogVaries = span.fogT != fogAt(sv[1].invW) || span.fogT != fogAt(sv[2].invW);
 
     span.iw = l0 * sv[0].invW + l1 * sv[1].invW + l2 * sv[2].invW;
     span.u = l0 * sv[0].u + l1 * sv[1].u + l2 * sv[2].u;
@@ -1200,6 +4118,9 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.wx = l0 * sv[0].wx + l1 * sv[1].wx + l2 * sv[2].wx;
     span.wy = l0 * sv[0].wy + l1 * sv[1].wy + l2 * sv[2].wy;
     span.wz = l0 * sv[0].wz + l1 * sv[1].wz + l2 * sv[2].wz;
+    span.tx = l0 * sv[0].tx + l1 * sv[1].tx + l2 * sv[2].tx;
+    span.ty = l0 * sv[0].ty + l1 * sv[1].ty + l2 * sv[2].ty;
+    span.tz = l0 * sv[0].tz + l1 * sv[1].tz + l2 * sv[2].tz;
 
     span.diwX = sv[0].invW * kx0 + sv[1].invW * kx1 + sv[2].invW * kx2;
     span.diwY = sv[0].invW * ky0 + sv[1].invW * ky1 + sv[2].invW * ky2;
@@ -1219,14 +4140,53 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.dwyY = sv[0].wy * ky0 + sv[1].wy * ky1 + sv[2].wy * ky2;
     span.dwzX = sv[0].wz * kx0 + sv[1].wz * kx1 + sv[2].wz * kx2;
     span.dwzY = sv[0].wz * ky0 + sv[1].wz * ky1 + sv[2].wz * ky2;
+    span.dtxX = sv[0].tx * kx0 + sv[1].tx * kx1 + sv[2].tx * kx2;
+    span.dtxY = sv[0].tx * ky0 + sv[1].tx * ky1 + sv[2].tx * ky2;
+    span.dtyX = sv[0].ty * kx0 + sv[1].ty * kx1 + sv[2].ty * kx2;
+    span.dtyY = sv[0].ty * ky0 + sv[1].ty * ky1 + sv[2].ty * ky2;
+    span.dtzX = sv[0].tz * kx0 + sv[1].tz * kx1 + sv[2].tz * kx2;
+    span.dtzY = sv[0].tz * ky0 + sv[1].tz * ky1 + sv[2].tz * ky2;
+    span.duv4[0] = span.duX;
+    span.duv4[1] = span.dvX;
+    span.duv4[2] = span.duY;
+    span.duv4[3] = span.dvY;
+    span.diw4[0] = span.diwX;
+    span.diw4[1] = span.diwX;
+    span.diw4[2] = span.diwY;
+    span.diw4[3] = span.diwY;
 
-    // Minification: the face is far away when its farthest corner is. Estimate
-    // the texels per pixel from the steepest gradient and the far depth.
-    const f32 farInvW = std::fmin(sv[0].invW, std::fmin(sv[1].invW, sv[2].invW));
-    if (farInvW > 1e-6f) {
-        const f32 gradient = std::fmax(std::fmax(std::fabs(span.duX), std::fabs(span.duY)),
-                                       std::fmax(std::fabs(span.dvX), std::fabs(span.dvY)));
-        span.boxFilter = gradient * (1.0f / farInvW) * 64.0f > 1.4f;
+    // Prepare all mip levels of this texture's tile once per triangle: the
+    // pixel loop only picks a level from the UV derivatives.
+    for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+        const u32 levelAtlasSize = renderer::kAtlasSize >> level;
+        const u32 levelTileSize = renderer::kTileSize >> level;
+        MipLevel &mip = span.mips[level];
+        const usize tileBase = static_cast<usize>((texture / 4u) * levelTileSize) *
+                                   levelAtlasSize +
+                               (texture % 4u) * levelTileSize;
+        mip.base = job.atlas->pixels +
+                   (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
+        mip.rowStride = levelAtlasSize * 4u;
+        mip.mask = levelTileSize - 1u;
+        mip.ts = static_cast<f32>(levelTileSize);
+    }
+    // Same mip levels for the tangent-space normal atlas when this material
+    // uses normal mapping.
+    span.normalMap = surface.normalStrength > 0.0f && job.atlas->normalPixels != nullptr;
+    if (span.normalMap) {
+        for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+            const u32 levelAtlasSize = renderer::kAtlasSize >> level;
+            const u32 levelTileSize = renderer::kTileSize >> level;
+            MipLevel &mip = span.normalMips[level];
+            const usize tileBase =
+                static_cast<usize>((texture / 4u) * levelTileSize) * levelAtlasSize +
+                (texture % 4u) * levelTileSize;
+            mip.base = job.atlas->normalPixels +
+                       (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
+            mip.rowStride = levelAtlasSize * 4u;
+            mip.mask = levelTileSize - 1u;
+            mip.ts = static_cast<f32>(levelTileSize);
+        }
     }
 
     const i32 sampleX = pxMin * kSubPixelScale + sampleOffset;
@@ -1234,34 +4194,47 @@ void CpuRaster::rasterizeTriangle(ScreenVertex *sv, u32 texture, const Job &job,
     span.w0 = edgeFunction(x1, y1, x2, y2, sampleX, sampleY);
     span.w1 = edgeFunction(x2, y2, x0, y0, sampleX, sampleY);
     span.w2 = edgeFunction(x0, y0, x1, y1, sampleX, sampleY);
+    // Top-left fill rule: a pixel exactly on a shared edge belongs to one
+    // triangle only. An edge that is neither top nor left rejects its boundary,
+    // so two triangles of a mesh never shade the same pixel twice.
+    auto topLeft = [](i32 ax, i32 ay, i32 bx, i32 by) noexcept {
+        return by > ay || (by == ay && bx > ax);
+    };
+    if (!topLeft(x1, y1, x2, y2)) {
+        span.w0 -= 1;
+    }
+    if (!topLeft(x2, y2, x0, y0)) {
+        span.w1 -= 1;
+    }
+    if (!topLeft(x0, y0, x1, y1)) {
+        span.w2 -= 1;
+    }
     span.sx0 = stepX0;
     span.sx1 = stepX1;
     span.sx2 = stepX2;
     span.sy0 = static_cast<i64>(x2 - x1) * kSubPixelScale;
     span.sy1 = static_cast<i64>(x0 - x2) * kSubPixelScale;
     span.sy2 = static_cast<i64>(x1 - x0) * kSubPixelScale;
+    auto invEdgeScale = [](i64 sx, i64 sy) noexcept -> f32 {
+        const f32 fx = static_cast<f32>(sx);
+        const f32 fy = static_cast<f32>(sy);
+        const f32 denom = std::sqrt(fx * fx + fy * fy);
+        return denom > 1e-6f ? 1.0f / denom : 0.0f;
+    };
+    span.invEdge0 = invEdgeScale(span.sx0, span.sy0);
+    span.invEdge1 = invEdgeScale(span.sx1, span.sy1);
+    span.invEdge2 = invEdgeScale(span.sx2, span.sy2);
     span.pxMin = pxMin;
     span.pxMax = pxMax;
     span.pyMin = pyMin;
     span.pyMax = pyMax;
 
-    if (sv[0].flat) {
-        // The buffer is sRGB and the transfer curve is a square root:
-        // sqrt(texel * base * lum) = sqrt(texel) * sqrt(base * lum). The light
-        // folds into one 8.8 factor per channel, so the pixel keeps an integer
-        // texel and drops three table lookups from the inner loop.
-        const f32 lum = clampf(sv[0].flatLum, 0.0f, 4.0f);
-        span.lightR = static_cast<u32>(std::sqrt(clampf(baseR * lum, 0.0f, 4.0f)) *
-                                       256.0f + 0.5f);
-        span.lightG = static_cast<u32>(std::sqrt(clampf(baseG * lum, 0.0f, 4.0f)) *
-                                       256.0f + 0.5f);
-        span.lightB = static_cast<u32>(std::sqrt(clampf(baseB * lum, 0.0f, 4.0f)) *
-                                       256.0f + 0.5f);
-        span.spec = static_cast<u32>(std::sqrt(clampf(sv[0].flatSpec, 0.0f, 1.0f)) *
-                                     255.0f + 0.5f);
-        bandPixels_[band] += rasterizeSpan<false>(span);
+    if (job.samples > 1u) {
+        bandPixels_[band] += job.depth16 ? rasterizeSpan<true, true>(span)
+                                         : rasterizeSpan<false, true>(span);
     } else {
-        bandPixels_[band] += rasterizeSpan<true>(span);
+        bandPixels_[band] += job.depth16 ? rasterizeSpan<true, false>(span)
+                                         : rasterizeSpan<false, false>(span);
     }
 }
 
