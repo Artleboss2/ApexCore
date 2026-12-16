@@ -1,4 +1,4 @@
-// ApexCore Setup: a custom installer, written from scratch.
+// Renderbud Setup: a custom installer, written from scratch.
 //
 // One Win32 program, no framework, no DLL beyond the system ones:
 //   * the programs travel inside this executable, compressed (see lz.h) in an
@@ -13,12 +13,12 @@
 //     removes everything, then deletes the folder through cmd.
 //
 // Command line:
-//   ApexCore-Setup.exe                 window, install for the current user
-//   ApexCore-Setup.exe --silent        no window, for scripts and tests
-//   ApexCore-Setup.exe --dir=<path>    install somewhere else
+//   Renderbud-Setup.exe                 window, install for the current user
+//   Renderbud-Setup.exe --silent        no window, for scripts and tests
+//   Renderbud-Setup.exe --dir=<path>    install somewhere else
 //   Uninstall.exe --uninstall          remove files, shortcuts and registry
 //
-// Everything installs under %LOCALAPPDATA%\ApexCore, so no administrator prompt
+// Everything installs under %LOCALAPPDATA%\Renderbud, so no administrator prompt
 // is needed and no system folder is touched.
 
 #include <windows.h>
@@ -44,10 +44,10 @@ constexpr int kWindowWidth = 660;
 constexpr int kWindowHeight = 380;
 constexpr UINT kTimerId = 1;
 constexpr int kPayloadResource = 101;
-constexpr const wchar_t *kAppName = L"ApexCore";
+constexpr const wchar_t *kAppName = L"Renderbud";
 constexpr const wchar_t *kVersion = L"1.0.0";
 constexpr const wchar_t *kRegKey =
-    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ApexCore";
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Renderbud";
 
 // ---- shared state between the worker thread and the window -----------------
 
@@ -196,11 +196,11 @@ void removeShortcuts() noexcept
 {
     const std::wstring programs = knownFolder(FOLDERID_Programs);
     const std::wstring desktop = knownFolder(FOLDERID_Desktop);
-    const wchar_t *names[] = {L"ApexCore Editor", L"ApexDrive", L"ApexPlatformer"};
+    const wchar_t *names[] = {L"Renderbud Editor", L"ApexDrive", L"ApexPlatformer"};
 
     for (const wchar_t *name : names) {
         if (!programs.empty()) {
-            const std::wstring dir = programs + L"\\ApexCore";
+            const std::wstring dir = programs + L"\\Renderbud";
             DeleteFileW((dir + L"\\" + name + L".lnk").c_str());
             RemoveDirectoryW(dir.c_str());
         }
@@ -217,7 +217,7 @@ bool createShortcuts() noexcept
     if (programs.empty() || desktop.empty()) {
         return false;
     }
-    const std::wstring menuDir = programs + L"\\ApexCore";
+    const std::wstring menuDir = programs + L"\\Renderbud";
     CreateDirectoryW(menuDir.c_str(), nullptr);
 
     struct Item {
@@ -226,7 +226,7 @@ bool createShortcuts() noexcept
         const wchar_t *description;
     };
     const Item items[] = {
-        {L"ApexCore Editor", L"ApexEditor.exe", L"Editor: scene and C++ code, live 3D view"},
+        {L"Renderbud Editor", L"ApexEditor.exe", L"Editor: scene and C++ code, live 3D view"},
         {L"ApexDrive", L"ApexDrive.exe", L"3D driving simulator"},
         {L"ApexPlatformer", L"ApexPlatformer.exe", L"2D platformer"},
     };
@@ -263,9 +263,9 @@ void writeRegistry() noexcept
         RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&value), sizeof(value));
     };
 
-    setString(L"DisplayName", L"ApexCore");
+    setString(L"DisplayName", L"Renderbud");
     setString(L"DisplayVersion", kVersion);
-    setString(L"Publisher", L"ApexCore");
+    setString(L"Publisher", L"Renderbud");
     setString(L"InstallLocation", gInstallDir);
     setString(L"DisplayIcon", icon);
     setString(L"UninstallString", L"\"" + uninstall + L"\" --uninstall");
@@ -423,7 +423,7 @@ void uninstallWorker() noexcept
     removeRegistry();
     gProgress.store(55);
     if (!removeFiles()) {
-        setMessage("close the ApexCore programs, then run the uninstaller again");
+        setMessage("close the Renderbud programs, then run the uninstaller again");
         gState.store(2);
         return;
     }
@@ -564,9 +564,9 @@ const wchar_t *statusText() noexcept
         return gUninstall ? L"Echec de la suppression" : L"Echec de l'installation";
     }
     if (state == 1) {
-        return gUninstall ? L"ApexCore est desinstalle" : L"ApexCore est installe";
+        return gUninstall ? L"Renderbud est desinstalle" : L"Renderbud est installe";
     }
-    return gUninstall ? L"Suppression de ApexCore..." : L"Installation de ApexCore...";
+    return gUninstall ? L"Suppression de Renderbud..." : L"Installation de Renderbud...";
 }
 
 void paint(HDC target, int width, int height) noexcept
@@ -588,7 +588,7 @@ void paint(HDC target, int width, int height) noexcept
     HGDIOBJ oldFont = SelectObject(dc, titleFont);
     SetTextColor(dc, RGB(240, 244, 252));
     RECT titleRect{32, 118, width - 32, 168};
-    DrawTextW(dc, L"APEXCORE", -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    DrawTextW(dc, L"RENDERBUD", -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     SelectObject(dc, oldFont);
     DeleteObject(titleFont);
 
@@ -717,12 +717,12 @@ int runWindow(HINSTANCE instance) noexcept
     windowClass.hbrBackground = nullptr;
     windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(2));
     windowClass.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(2));
-    windowClass.lpszClassName = L"ApexCoreSetup";
+    windowClass.lpszClassName = L"RenderbudSetup";
     if (RegisterClassExW(&windowClass) == 0) {
         return 1;
     }
 
-    const wchar_t *title = gUninstall ? L"ApexCore - Desinstallation" : L"ApexCore - Installation";
+    const wchar_t *title = gUninstall ? L"Renderbud - Desinstallation" : L"Renderbud - Installation";
     RECT rect{0, 0, kWindowWidth, kWindowHeight};
     AdjustWindowRectEx(&rect, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
     gWindow = CreateWindowExW(0, windowClass.lpszClassName, title,
@@ -807,7 +807,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             gInstallDir = exePath();
         } else {
             const std::wstring local = knownFolder(FOLDERID_LocalAppData);
-            gInstallDir = local + L"\\ApexCore";
+            gInstallDir = local + L"\\Renderbud";
         }
     }
 
