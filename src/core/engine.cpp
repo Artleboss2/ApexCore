@@ -1,4 +1,4 @@
-#include "apex/ApexCore.h"
+#include "apex/Renderbud.h"
 
 #include <chrono>
 #include <cmath>
@@ -215,7 +215,7 @@ bool Engine::init(const Config &config) noexcept
         cfg.entityCapacity = World::kMaxEntities;
     }
     if (cfg.title == nullptr) {
-        cfg.title = "ApexCore";
+        cfg.title = "Renderbud";
     }
 
     // Documentation hook: APEX_RENDER_WIDTH / APEX_RENDER_HEIGHT let a capture
@@ -370,13 +370,13 @@ bool Engine::init(const Config &config) noexcept
     auto *impl = new Impl(cfg);
 
     if (!impl->window.create(cfg.title, cfg.width, cfg.height)) {
-        std::fprintf(stderr, "[ApexCore] cannot create the window\n");
+        std::fprintf(stderr, "[Renderbud] cannot create the window\n");
         delete impl;
         return false;
     }
 
     if (!renderer::buildGeometry(impl->arena, impl->geometry)) {
-        std::fprintf(stderr, "[ApexCore] geometry build failed\n");
+        std::fprintf(stderr, "[Renderbud] geometry build failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -384,7 +384,7 @@ bool Engine::init(const Config &config) noexcept
 
     impl->atlas = renderer::buildTextureAtlas(impl->arena);
     if (impl->atlas == nullptr) {
-        std::fprintf(stderr, "[ApexCore] texture atlas build failed\n");
+        std::fprintf(stderr, "[Renderbud] texture atlas build failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -392,7 +392,7 @@ bool Engine::init(const Config &config) noexcept
     // Linear light conversion and mip chain, built once at load.
     impl->linearAtlas = renderer::buildLinearAtlas(impl->arena, impl->atlas);
     if (impl->linearAtlas == nullptr) {
-        std::fprintf(stderr, "[ApexCore] linear atlas build failed\n");
+        std::fprintf(stderr, "[Renderbud] linear atlas build failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -402,7 +402,7 @@ bool Engine::init(const Config &config) noexcept
     // little headroom.
     if (!impl->renderer.init(impl->arena,
                              cfg.entityCapacity + renderer::kPatchMaxInstances + 8u)) {
-        std::fprintf(stderr, "[ApexCore] command buffer allocation failed\n");
+        std::fprintf(stderr, "[Renderbud] command buffer allocation failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -411,7 +411,7 @@ bool Engine::init(const Config &config) noexcept
     // The patch cache writes into the spare room of the shared arrays, so it
     // reserves nothing of its own.
     if (!impl->patches.init(impl->arena, impl->geometry)) {
-        std::fprintf(stderr, "[ApexCore] patch cache init failed\n");
+        std::fprintf(stderr, "[Renderbud] patch cache init failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -419,7 +419,7 @@ bool Engine::init(const Config &config) noexcept
 
     if (!impl->raster.init(impl->arena, cfg.renderWidth, cfg.renderHeight, aa, shadowCfg,
                            postCfg)) {
-        std::fprintf(stderr, "[ApexCore] colour or depth buffer allocation failed\n");
+        std::fprintf(stderr, "[Renderbud] colour or depth buffer allocation failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -427,7 +427,7 @@ bool Engine::init(const Config &config) noexcept
     {
         const renderer::ShadowConfig active = impl->raster.shadowConfig();
         if (active.quality != renderer::ShadowQuality::Off) {
-            std::printf("[ApexCore] shadows: %s | %u px | %u cascades | PCF %ux%u%s\n",
+            std::printf("[Renderbud] shadows: %s | %u px | %u cascades | PCF %ux%u%s\n",
                         active.quality == renderer::ShadowQuality::High
                             ? "high"
                             : (active.quality == renderer::ShadowQuality::Medium ? "medium" : "low"),
@@ -444,7 +444,7 @@ bool Engine::init(const Config &config) noexcept
             auto qualityName = [](u32 q) {
                 return q == 3u ? "high" : (q == 2u ? "medium" : (q == 1u ? "low" : "off"));
             };
-            std::printf("[ApexCore] post: bloom %s (threshold %.2f, intensity %.2f) | "
+            std::printf("[Renderbud] post: bloom %s (threshold %.2f, intensity %.2f) | "
                         "ssao %s (radius %.2f, strength %.2f)\n",
                         qualityName(active.bloomQuality), active.bloomThreshold,
                         active.bloomIntensity, qualityName(active.ssaoQuality),
@@ -455,7 +455,7 @@ bool Engine::init(const Config &config) noexcept
     impl->raster.setDebugView(static_cast<backend::CpuRaster::DebugView>(impl->debugView));
 
     if (!impl->world.init(impl->arena, cfg.entityCapacity)) {
-        std::fprintf(stderr, "[ApexCore] world allocation failed\n");
+        std::fprintf(stderr, "[Renderbud] world allocation failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -463,7 +463,7 @@ bool Engine::init(const Config &config) noexcept
 
     impl->target = impl->window.backBuffer(cfg.renderWidth, cfg.renderHeight);
     if (impl->target == nullptr) {
-        std::fprintf(stderr, "[ApexCore] back buffer creation failed\n");
+        std::fprintf(stderr, "[Renderbud] back buffer creation failed\n");
         impl->window.destroy();
         delete impl;
         return false;
@@ -487,13 +487,13 @@ bool Engine::init(const Config &config) noexcept
         if (impl->gpu->create(&impl->window, cfg.renderWidth, cfg.renderHeight)) {
             impl->gpuActive = true;
         } else {
-            std::printf("[ApexCore] GPU backend unavailable, falling back to CPU rasterizer\n");
+            std::printf("[Renderbud] GPU backend unavailable, falling back to CPU rasterizer\n");
         }
     }
-    std::printf("[ApexCore] mode: %s | render %ux%u | window %ux%u\n",
+    std::printf("[Renderbud] mode: %s | render %ux%u | window %ux%u\n",
                 impl->gpuActive ? impl->gpu->name : "CPU rasterizer (software)",
                 cfg.renderWidth, cfg.renderHeight, cfg.width, cfg.height);
-    std::printf("[ApexCore] arena %.2f Mo, %u slots, %zu bytes of scene state\n",
+    std::printf("[Renderbud] arena %.2f Mo, %u slots, %zu bytes of scene state\n",
                 static_cast<double>(impl->arena.capacity()) / (1024.0 * 1024.0),
                 cfg.entityCapacity, static_cast<size_t>(impl->world.byteSize()));
 
@@ -536,7 +536,7 @@ bool Engine::run(Game &game) noexcept
             engine.camera.setAspect(static_cast<f32>(width) / static_cast<f32>(height));
             if (engine.gpuActive && engine.gpu->resize != nullptr) {
                 if (!engine.gpu->resize(width, height)) {
-                    std::printf("[ApexCore] GPU resize failed, falling back to CPU rasterizer\n");
+                    std::printf("[Renderbud] GPU resize failed, falling back to CPU rasterizer\n");
                     engine.gpuActive = false;
                     if (engine.gpu->destroy != nullptr) {
                         engine.gpu->destroy();
@@ -615,7 +615,7 @@ bool Engine::run(Game &game) noexcept
             if (engine.gpu->execute(frame)) {
                 rendered = true;
             } else {
-                std::printf("[ApexCore] GPU backend lost, falling back to CPU rasterizer\n");
+                std::printf("[Renderbud] GPU backend lost, falling back to CPU rasterizer\n");
                 engine.gpuActive = false;
                 if (engine.gpu->destroy != nullptr) {
                     engine.gpu->destroy();
@@ -666,7 +666,7 @@ bool Engine::run(Game &game) noexcept
         game.onOverlay(*this);
         if (engine.gpuActive) {
             if (!engine.gpu->present()) {
-                std::printf("[ApexCore] GPU present failed, falling back to CPU rasterizer\n");
+                std::printf("[Renderbud] GPU present failed, falling back to CPU rasterizer\n");
                 engine.gpuActive = false;
                 if (engine.gpu->destroy != nullptr) {
                     engine.gpu->destroy();
