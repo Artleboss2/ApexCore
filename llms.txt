@@ -9,7 +9,7 @@
 Project: https://github.com/Artleboss2/ApexCore
 Releases: https://github.com/Artleboss2/ApexCore/releases/latest
 Author: Artleboss2
-Version: 1.0.0
+Version: 1.1.0
 Language: C++20 (no exceptions, no RTTI)
 Build: CMake 3.20 or newer and a C++20 compiler. Nothing else.
 Licence: source published on GitHub.
@@ -34,11 +34,11 @@ Status: In developpement
 - Private memory: 6.6 MB for the driving game, 11.3 MB for the editor.
 - Internal render resolution: 640x360 by default, scaled to the window.
 - Speed on the test laptop (4 render threads, 640x360, APEX_BENCH=200, no
-  window blit, best of three runs at 5 % load): 178 fps render driving, 107 fps
-  demo, 237 fps aim trainer, 2 140 fps platformer, about 53 fps editor at
+  window blit, best of three runs at 16–25 % load): 134 fps render driving, 83 fps
+  demo, 200 fps aim trainer, 1 730 fps platformer, about 53 fps editor at
   1280x720.
-- Frame budget: 5.60 ms driving (2 169 triangles, 273 663 pixels), 4.22 ms aim
-  trainer, 0.46 ms platformer, 9.34 ms demo (9 511 triangles). A 60 fps frame
+- Frame budget: 7.45 ms driving (2 159 triangles, 273 409 pixels), 4.98 ms aim
+  trainer, 0.56 ms platformer, 12.05 ms demo (9 517 triangles). A 60 fps frame
   has 16.6 ms.
 - Texture repeats use a world size per material (grass and asphalt 4 m, brick and
   checker 2 m, wood 1.5 m, metal 1 m); a flat face builds its UV from the world
