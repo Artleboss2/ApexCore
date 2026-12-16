@@ -1,4 +1,4 @@
-ApexCore - etat de reference (baseline)
+Renderbud - etat de reference (baseline)
 =======================================
 
 Date : 15 decembre 2026, 17 h 05 (heure locale)
@@ -33,7 +33,7 @@ Dossier : baseline_captures/ (PNG converti depuis BMP)
   ApexDrive      -> baseline_captures/drive.png        code 0
   ApexAimTrainer -> baseline_captures/aim.png          code 0
   ApexPlatformer -> baseline_captures/platformer.png   code 0
-  ApexCore       -> baseline_captures/demo.png         code 0
+  Renderbud       -> baseline_captures/demo.png         code 0
   ApexEditor     -> baseline_captures/editor.png       code 0
 
 4. Mesures de rendu (APEX_BENCH=200)
@@ -64,7 +64,7 @@ Scene Platformer (114 triangles, 18545 pixels)
   Meilleur  :  0.77 ms / 1302 fps (passage 2)
   Mediane   :  0.94 ms / 1063 fps
 
-Scene Demo / ApexCore (environ 9000 triangles, environ 228000 pixels)
+Scene Demo / Renderbud (environ 9000 triangles, environ 228000 pixels)
   Passage 1 : total 18.15 ms | raster 18.08 ms |  55 fps | charge 71 % | 8973 triangles, 227673 pixels
   Passage 2 : total 19.41 ms | raster 19.36 ms |  52 fps | charge 29 % | 8991 triangles, 228148 pixels
   Passage 3 : total 20.30 ms | raster 20.26 ms |  49 fps | charge 73 % | 9013 triangles, 228588 pixels
