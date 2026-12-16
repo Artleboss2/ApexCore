@@ -1,16 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
-project(ApexCore LANGUAGES CXX)
+project(Renderbud LANGUAGES CXX)
+
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
 
 # ---------------------------------------------------------------------------
-# ApexCore: game engine and renderer written from scratch.
+# Renderbud: game engine and renderer written from scratch.
 #
 # No third-party dependency at all: no OpenGL, no GLFW, no GLM, no stb.
 # The renderer is a software rasterizer (tiled, 16-bit depth, 28.4 fixed point)
 # that writes straight into the window back buffer.
 #
 # Targets:
-#   apexcore      static library: engine + renderer + Win32 window
-#   ApexCore      demo scene
+#   renderbud      static library: engine + renderer + Win32 window
+#   Renderbud      demo scene
 #   ApexPlatformer / ApexAimTrainer / ApexDrive   the three games
 # ---------------------------------------------------------------------------
 
@@ -22,7 +26,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
 endif()
 
-# Windows programs carry the ApexCore icon and are window programs: double-click
+# Windows programs carry the Renderbud icon and are window programs: double-click
 # opens the window with no console behind it. windres needs the folder of the
 # .ico on its search path.
 if(WIN32)
@@ -38,6 +42,9 @@ endif()
 # engine above it is the same code on every platform.
 if(WIN32)
   set(APEX_PLATFORM_SOURCES src/platform/window_win32.cpp)
+elseif(APPLE)
+  # Cocoa window (NSWindow / NSView / CAMetalLayer) for the Metal backend.
+  set(APEX_PLATFORM_SOURCES src/platform/window_cocoa.mm)
 elseif(UNIX AND NOT APPLE)
   # Offscreen window plus the minimal X11 helper used by the Vulkan swap chain.
   set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp src/platform/window_x11.cpp)
@@ -45,7 +52,16 @@ else()
   set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp)
 endif()
 
-add_library(apexcore STATIC
+# macOS: gpu_backend.cpp holds the Metal code next to the D3D11 and Vulkan
+# backends, so it is compiled as Objective-C++ on Apple only.
+if(APPLE)
+  set_source_files_properties(src/backend_gpu/gpu_backend.cpp PROPERTIES
+    LANGUAGE OBJCXX
+    COMPILE_OPTIONS "-x;objective-c++"
+  )
+endif()
+
+add_library(renderbud STATIC
   src/core/engine.cpp
   src/core/fixed_timestep.cpp
   src/core/frame_stats.cpp
@@ -61,9 +77,9 @@ add_library(apexcore STATIC
   ${APEX_PLATFORM_SOURCES}
 )
 
-# include/apex/ApexCore.h is the entry point. It pulls the small engine headers
+# include/apex/Renderbud.h is the entry point. It pulls the small engine headers
 # (math, world, camera, meshes) from src/, so both paths are public.
-target_include_directories(apexcore
+target_include_directories(renderbud
   PUBLIC
     include
     src
@@ -71,13 +87,25 @@ target_include_directories(apexcore
 
 # Windows back buffer blit: GDI only, no GPU library, no OpenGL.
 if(WIN32)
-  target_link_libraries(apexcore PUBLIC gdi32 user32)
+  target_link_libraries(renderbud PUBLIC gdi32 user32)
+endif()
+
+# macOS: system frameworks only (Cocoa window, Metal backend, QuartzCore and
+# CoreGraphics for the CPU blit and the layer).
+if(APPLE)
+  target_link_libraries(renderbud PUBLIC
+    "-framework Cocoa"
+    "-framework Metal"
+    "-framework QuartzCore"
+    "-framework CoreGraphics"
+    "-lobjc"
+  )
 endif()
 
 # MinGW: link the C++ runtime into the executable. A release zip then needs no
 # libstdc++/libgcc/winpthread DLL next to the binaries.
 if(WIN32 AND MINGW)
-  target_link_options(apexcore INTERFACE -static -static-libgcc -static-libstdc++)
+  target_link_options(renderbud INTERFACE -static -static-libgcc -static-libstdc++)
 endif()
 
 # Low-level engine flags:
@@ -86,24 +114,25 @@ endif()
 #   -fno-rtti           no type_info objects
 #   -Wall -Wextra       all useful warnings
 #   -Werror             a warning is a build failure, so the tree stays clean
-target_compile_options(apexcore PRIVATE
+target_compile_options(renderbud PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+  $<$<COMPILE_LANGUAGE:OBJCXX>:-O3;-fno-exceptions;-fno-rtti;-fobjc-arc;-Wall;-Wextra;-Werror>
 )
 
 # ---------------------------------------------------------------------------
 # Executables
 # ---------------------------------------------------------------------------
-add_executable(ApexCore
+add_executable(Renderbud
   src/main.cpp
   src/demo/DemoGame.cpp
   ${APEX_ICON_SOURCE}
 )
 if(WIN32)
-  set_target_properties(ApexCore PROPERTIES WIN32_EXECUTABLE TRUE)
+  set_target_properties(Renderbud PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
-target_link_libraries(ApexCore PRIVATE apexcore)
-target_compile_options(ApexCore PRIVATE
+target_link_libraries(Renderbud PRIVATE renderbud)
+target_compile_options(Renderbud PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
@@ -118,9 +147,9 @@ if(WIN32)
 endif()
 # comdlg32: Ctrl+O opens any file of the project (scene or C++ source).
 if(WIN32)
-  target_link_libraries(ApexEditor PRIVATE apexcore comdlg32)
+  target_link_libraries(ApexEditor PRIVATE renderbud comdlg32)
 else()
-  target_link_libraries(ApexEditor PRIVATE apexcore)
+  target_link_libraries(ApexEditor PRIVATE renderbud)
 endif()
 target_compile_options(ApexEditor PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
@@ -132,7 +161,7 @@ add_executable(ApexSceneCheck
   src/editor/SceneCheck.cpp
   src/editor/SceneParser.cpp
 )
-target_link_libraries(ApexSceneCheck PRIVATE apexcore)
+target_link_libraries(ApexSceneCheck PRIVATE renderbud)
 target_compile_options(ApexSceneCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
@@ -148,7 +177,7 @@ foreach(game ${APEX_GAMES})
   if(WIN32)
     set_target_properties(Apex${game} PROPERTIES WIN32_EXECUTABLE TRUE)
   endif()
-  target_link_libraries(Apex${game} PRIVATE apexcore)
+  target_link_libraries(Apex${game} PRIVATE renderbud)
   target_compile_options(Apex${game} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
   )
@@ -160,7 +189,7 @@ add_executable(ApexGameCheck
   src/games/LogicCheck.cpp
   src/games/game_logic.cpp
 )
-target_link_libraries(ApexGameCheck PRIVATE apexcore)
+target_link_libraries(ApexGameCheck PRIVATE renderbud)
 target_compile_options(ApexGameCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
@@ -173,7 +202,7 @@ add_executable(ApexPbr
 if(WIN32)
   set_target_properties(ApexPbr PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
-target_link_libraries(ApexPbr PRIVATE apexcore)
+target_link_libraries(ApexPbr PRIVATE renderbud)
 target_compile_options(ApexPbr PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
@@ -186,7 +215,7 @@ add_executable(ApexShadow
 if(WIN32)
   set_target_properties(ApexShadow PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
-target_link_libraries(ApexShadow PRIVATE apexcore)
+target_link_libraries(ApexShadow PRIVATE renderbud)
 target_compile_options(ApexShadow PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
@@ -194,26 +223,26 @@ target_compile_options(ApexShadow PRIVATE
 # ---------------------------------------------------------------------------
 # Install and packages
 #
-# ApexCore ships as plain program folders plus one installer per platform:
+# Renderbud ships as plain program folders plus one installer per platform:
 #   Windows   ZIP + the self-extracting installer built by packaging/windows
 #   macOS     DragNDrop (.dmg) + ZIP
 #   Linux     DEB + TGZ
 # The GitHub workflow runs the same cpack command on macOS and Linux.
 # ---------------------------------------------------------------------------
-install(TARGETS ApexCore ApexEditor ApexPlatformer ApexAimTrainer ApexDrive
+install(TARGETS Renderbud ApexEditor ApexPlatformer ApexAimTrainer ApexDrive
                 ApexPbr ApexSceneCheck
         RUNTIME DESTINATION bin
         BUNDLE DESTINATION .)
-install(FILES README.md DESTINATION share/ApexCore)
-install(DIRECTORY scenes DESTINATION share/ApexCore)
+install(FILES README.md DESTINATION share/Renderbud)
+install(DIRECTORY scenes DESTINATION share/Renderbud)
 
-set(CPACK_PACKAGE_NAME "ApexCore")
-set(CPACK_PACKAGE_VENDOR "ApexCore")
+set(CPACK_PACKAGE_NAME "Renderbud")
+set(CPACK_PACKAGE_VENDOR "Renderbud")
 set(CPACK_PACKAGE_VERSION "1.1.0")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Game engine, renderer, three games and an editor, no third-party dependency")
-set(CPACK_PACKAGE_INSTALL_DIRECTORY "ApexCore")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "Renderbud")
 set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
-set(CPACK_PACKAGE_FILE_NAME "apexcore-${CPACK_PACKAGE_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_PACKAGE_FILE_NAME "renderbud-${CPACK_PACKAGE_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
 
 if(WIN32)
   set(CPACK_GENERATOR "ZIP")
@@ -223,7 +252,7 @@ elseif(APPLE)
   set(CPACK_GENERATOR "ZIP")
 else()
   set(CPACK_GENERATOR "DEB;TGZ")
-  set(CPACK_DEBIAN_PACKAGE_MAINTAINER "ApexCore")
+  set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Renderbud")
   set(CPACK_DEBIAN_PACKAGE_SECTION "games")
   set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6, libstdc++6, libx11-6")
 endif()
