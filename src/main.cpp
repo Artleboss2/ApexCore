@@ -1,4 +1,4 @@
-// ApexCore demo: a ring of textured shapes on a lit ground plane.
+// Renderbud demo: a ring of textured shapes on a lit ground plane.
 // This is the smallest possible game: create an Engine, run a Game.
 
 #include "demo/DemoGame.h"
@@ -6,7 +6,7 @@
 int main()
 {
     apex::Config config;
-    config.title = "ApexCore | Demo";
+    config.title = "Renderbud | Demo";
     config.width = 960;
     config.height = 540;
     config.renderWidth = 640;
