@@ -121,6 +121,8 @@ public:
                                                u32 &outCount) const noexcept;
     [[nodiscard]] u32 partCountForToken(u32 token) const noexcept;
     [[nodiscard]] const RuntimeDrawPart *partAt(u32 token, u32 index) const noexcept;
+    [[nodiscard]] const ModelData *modelData(RuntimeModelHandle handle) const noexcept;
+    [[nodiscard]] const ModelData *modelDataForToken(u32 token) const noexcept;
 
     // ---- Cooked textures (.apxt) -----------------------------------------
     [[nodiscard]] RuntimeTextureHandle loadTexture(const char *path,
