@@ -487,8 +487,88 @@ bool raycastShape(const Shape &shape, Vec3 position, Quat rotation, Vec3 origin,
                           shape.capsuleHalfHeight, maxDistance, t, normal);
     case ShapeType::Mesh:
         return rayMesh(shape, position, rotation, origin, direction, maxDistance, t, normal);
+    case ShapeType::Compound: {
+        bool found = false;
+        f32 best = maxDistance;
+        Vec3 bestNormal(0.0f, 1.0f, 0.0f);
+        for (const CompoundPart &part : shape.parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = position + rotate(rotation, part.localPosition);
+            const Quat childRot = quatMultiply(rotation, part.localRotation);
+            f32 hitT = 0.0f;
+            Vec3 hitNormal(0.0f, 1.0f, 0.0f);
+            if (!raycastShape(child, childPos, childRot, origin, direction, maxDistance, hitT,
+                             hitNormal)) {
+                continue;
+            }
+            if (!found || hitT < best) {
+                found = true;
+                best = hitT;
+                bestNormal = hitNormal;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        t = best;
+        normal = bestNormal;
+        return true;
+    }
     }
     return false;
+}
+
+bool overlapShapesAt(const Shape &shapeA, Vec3 posA, Quat rotA, const Shape &shapeB,
+                     Vec3 posB, Quat rotB) noexcept
+{
+    if (shapeA.type == ShapeType::Compound) {
+        for (const CompoundPart &part : shapeA.parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = posA + rotate(rotA, part.localPosition);
+            const Quat childRot = quatMultiply(rotA, part.localRotation);
+            if (overlapShapesAt(child, childPos, childRot, shapeB, posB, rotB)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (shapeB.type == ShapeType::Compound) {
+        for (const CompoundPart &part : shapeB.parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = posB + rotate(rotB, part.localPosition);
+            const Quat childRot = quatMultiply(rotB, part.localRotation);
+            if (overlapShapesAt(shapeA, posA, rotA, child, childPos, childRot)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (shapeA.type == ShapeType::Mesh || shapeB.type == ShapeType::Mesh) {
+        return shapeA.worldAabb(posA, rotA).overlaps(shapeB.worldAabb(posB, rotB));
+    }
+    SupportShape sa;
+    sa.shape = &shapeA;
+    sa.position = posA;
+    sa.rotation = rotA;
+    SupportShape sb;
+    sb.shape = &shapeB;
+    sb.position = posB;
+    sb.rotation = rotB;
+    return gjkIntersect(sa, sb);
+}
+
+Body makePartBody(const Body &base, const Shape &shape, Vec3 position, Quat rotation) noexcept
+{
+    Body body;
+    body.id = base.id;
+    body.shape = shape;
+    body.position = position;
+    body.rotation = rotation;
+    body.friction = base.friction;
+    body.restitution = base.restitution;
+    body.alive = true;
+    body.aabb = shape.worldAabb(position, rotation);
+    return body;
 }
 
 bool convexOverlap(const Body &a, const Body &b) noexcept
@@ -496,15 +576,7 @@ bool convexOverlap(const Body &a, const Body &b) noexcept
     if (a.shape.type == ShapeType::Mesh || b.shape.type == ShapeType::Mesh) {
         return a.aabb.overlaps(b.aabb);
     }
-    SupportShape sa;
-    sa.shape = &a.shape;
-    sa.position = a.position;
-    sa.rotation = a.rotation;
-    SupportShape sb;
-    sb.shape = &b.shape;
-    sb.position = b.position;
-    sb.rotation = b.rotation;
-    return gjkIntersect(sa, sb);
+    return overlapShapesAt(a.shape, a.position, a.rotation, b.shape, b.position, b.rotation);
 }
 
 } // namespace
@@ -534,6 +606,8 @@ void PhysicsWorld::clear() noexcept
     pairsScratch_.clear();
     triggerScratch_.clear();
     meshFoundScratch_.clear();
+    fractureTemplates_.clear();
+    breakables_.clear();
     broadphaseValid_ = false;
     aliveCount_ = 0;
 }
@@ -602,13 +676,43 @@ BodyId PhysicsWorld::addBody(const BodyDesc &desc) noexcept
         return kInvalidBody;
     }
     if (desc.shape.type == ShapeType::Capsule &&
-        (desc.shape.capsuleRadius <= 0.0f || desc.shape.capsuleHalfHeight < 0.0f)) {
+        (desc.shape.capsuleRadius <= 0.0f || !(desc.shape.capsuleHalfHeight >= 0.0f))) {
         return kInvalidBody;
+    }
+    if (desc.shape.type == ShapeType::Compound) {
+        if (desc.shape.parts.empty()) {
+            return kInvalidBody;
+        }
+        for (const CompoundPart &part : desc.shape.parts) {
+            if (part.type == ShapeType::Box) {
+                if (!(part.boxHalfExtents.x > 0.0f) || !(part.boxHalfExtents.y > 0.0f) ||
+                    !(part.boxHalfExtents.z > 0.0f)) {
+                    return kInvalidBody;
+                }
+            } else if (part.type == ShapeType::Sphere) {
+                if (!(part.sphereRadius > 0.0f)) {
+                    return kInvalidBody;
+                }
+            } else if (part.type == ShapeType::Capsule) {
+                if (!(part.capsuleRadius > 0.0f) || !(part.capsuleHalfHeight >= 0.0f)) {
+                    return kInvalidBody;
+                }
+            } else {
+                return kInvalidBody;
+            }
+            if (!std::isfinite(part.localPosition.x) || !std::isfinite(part.localPosition.y) ||
+                !std::isfinite(part.localPosition.z) || !std::isfinite(part.localRotation.x) ||
+                !std::isfinite(part.localRotation.y) || !std::isfinite(part.localRotation.z) ||
+                !std::isfinite(part.localRotation.w)) {
+                return kInvalidBody;
+            }
+        }
     }
     Body body;
     body.id = kInvalidBody;
     body.type = desc.type;
     body.shape = desc.shape;
+    body.shape.updateAabb();
     body.position = desc.position;
     body.rotation = quatNormalize(desc.rotation);
     body.linearVelocity = desc.linearVelocity;
@@ -658,6 +762,11 @@ BodyId PhysicsWorld::addBody(const BodyDesc &desc) noexcept
         bodies_.push_back(body);
     }
     updateBodyDerived(bodies_[id]);
+    for (BreakableState &state : breakables_) {
+        if (state.info.broken && state.info.body == id) {
+            state.info.body = kInvalidBody;
+        }
+    }
     ++aliveCount_;
     broadphaseValid_ = false;
     return id;
@@ -772,6 +881,208 @@ void PhysicsWorld::applyForce(BodyId id, Vec3 force) noexcept
         return;
     }
     b->force += force;
+}
+
+FractureTemplateId PhysicsWorld::addFractureTemplate(const FractureTemplate &tmpl) noexcept
+{
+    if (tmpl.pieces.empty()) {
+        return kInvalidFractureTemplate;
+    }
+    const FractureTemplateId id = static_cast<FractureTemplateId>(fractureTemplates_.size());
+    fractureTemplates_.push_back(tmpl);
+    return id;
+}
+
+const FractureTemplate *PhysicsWorld::fractureTemplate(FractureTemplateId id) const noexcept
+{
+    if (id >= fractureTemplates_.size()) {
+        return nullptr;
+    }
+    return &fractureTemplates_[id];
+}
+
+BodyId PhysicsWorld::addBreakable(const BreakableDesc &desc) noexcept
+{
+    if (desc.fractureTemplate >= fractureTemplates_.size() ||
+        fractureTemplates_[desc.fractureTemplate].pieces.empty()) {
+        return kInvalidBody;
+    }
+    if (!(desc.impulseThreshold >= 0.0f) || !std::isfinite(desc.impulseThreshold) ||
+        !(desc.scatterScale >= 0.0f) || !(desc.spinScale >= 0.0f) ||
+        !(desc.inheritedVelocityScale >= 0.0f)) {
+        return kInvalidBody;
+    }
+    const BodyId bodyId = addBody(desc.body);
+    if (bodyId == kInvalidBody) {
+        return kInvalidBody;
+    }
+    BreakableState state;
+    state.info.body = bodyId;
+    state.info.fractureTemplate = desc.fractureTemplate;
+    state.info.impulseThreshold = desc.impulseThreshold;
+    state.info.broken = false;
+    state.info.pieceCount = 0;
+    state.scatterScale = desc.scatterScale;
+    state.spinScale = desc.spinScale;
+    state.inheritedVelocityScale = desc.inheritedVelocityScale;
+    breakables_.push_back(std::move(state));
+    return bodyId;
+}
+
+bool PhysicsWorld::applyBreakableImpulse(BodyId id, Vec3 impulse, Vec3 worldPoint) noexcept
+{
+    BreakableState *state = nullptr;
+    for (BreakableState &candidate : breakables_) {
+        if (candidate.info.body == id && !candidate.info.broken) {
+            state = &candidate;
+            break;
+        }
+    }
+    if (state == nullptr || body(id) == nullptr) {
+        return false;
+    }
+    const f32 magnitude = length(impulse);
+    if (magnitude <= state->info.impulseThreshold) {
+        applyImpulse(id, impulse, worldPoint);
+        return false;
+    }
+    return breakBreakable(id, impulse, worldPoint);
+}
+
+bool PhysicsWorld::breakBreakable(BodyId id, Vec3 impulse, Vec3 worldPoint) noexcept
+{
+    (void)worldPoint;
+    usize stateIndex = breakables_.size();
+    for (usize i = 0; i < breakables_.size(); ++i) {
+        if (breakables_[i].info.body == id && !breakables_[i].info.broken) {
+            stateIndex = i;
+            break;
+        }
+    }
+    if (stateIndex == breakables_.size()) {
+        return false;
+    }
+    const Body *original = body(id);
+    if (original == nullptr) {
+        return false;
+    }
+    const BreakableState &state = breakables_[stateIndex];
+    const FractureTemplateId templateId = state.info.fractureTemplate;
+    if (templateId >= fractureTemplates_.size()) {
+        return false;
+    }
+    const FractureTemplate &tmpl = fractureTemplates_[templateId];
+    const Vec3 parentPos = original->position;
+    const Quat parentRot = original->rotation;
+    const Vec3 parentLinear = original->linearVelocity;
+    const Vec3 parentAngular = original->angularVelocity;
+    const f32 friction = original->friction;
+    const f32 restitution = original->restitution;
+    const f32 linearDamping = original->linearDamping;
+    const f32 angularDamping = original->angularDamping;
+    const f32 gravityScale = original->gravityScale;
+    const u32 layer = original->layer;
+    const u32 mask = original->mask;
+    const f32 scatterScale = state.scatterScale;
+    const f32 spinScale = state.spinScale;
+    const f32 inheritedScale = state.inheritedVelocityScale;
+    const f32 magnitude = length(impulse);
+    const Vec3 direction = magnitude > 1e-8f ? impulse / magnitude : Vec3(0.0f, 1.0f, 0.0f);
+
+    std::vector<BodyId> spawned;
+    spawned.reserve(tmpl.pieces.size());
+    for (usize i = 0; i < tmpl.pieces.size(); ++i) {
+        const FracturePieceDesc &piece = tmpl.pieces[i];
+        const Vec3 worldPos = parentPos + rotate(parentRot, piece.localPosition);
+        const Quat worldRot = quatMultiply(parentRot, piece.localRotation);
+        const Vec3 r = worldPos - parentPos;
+        const Vec3 inherited = parentLinear + cross(parentAngular, r);
+        const f32 h1 = hash01(static_cast<u32>(i), 0x9E3779B9u);
+        const f32 h2 = hash01(static_cast<u32>(i), 0x85EBCA6Bu);
+        const f32 h3 = hash01(static_cast<u32>(i), 0xC2B2AE35u);
+        const Vec3 outward = length(r) > 1e-6f ? normalize(r) : Vec3(0.0f, 1.0f, 0.0f);
+        BodyDesc pieceDesc;
+        pieceDesc.type = BodyType::Dynamic;
+        pieceDesc.shape = piece.shape;
+        pieceDesc.position = worldPos;
+        pieceDesc.rotation = worldRot;
+        pieceDesc.linearVelocity = inherited * inheritedScale +
+                                   direction * (magnitude * scatterScale * (0.5f + h1)) +
+                                   outward * (magnitude * scatterScale * 0.25f * h2);
+        pieceDesc.angularVelocity =
+            parentAngular * inheritedScale + cross(outward, direction) * (magnitude * spinScale * h3);
+        pieceDesc.density = piece.density > 0.0f ? piece.density : 1.0f;
+        pieceDesc.friction = friction;
+        pieceDesc.restitution = restitution;
+        pieceDesc.linearDamping = linearDamping;
+        pieceDesc.angularDamping = angularDamping;
+        pieceDesc.gravityScale = gravityScale;
+        pieceDesc.layer = layer;
+        pieceDesc.mask = mask;
+        const BodyId pieceId = addBody(pieceDesc);
+        if (pieceId != kInvalidBody) {
+            spawned.push_back(pieceId);
+        }
+    }
+    removeBody(id);
+    for (BreakableState &candidate : breakables_) {
+        if (candidate.info.body == id && !candidate.info.broken) {
+            candidate.info.broken = true;
+            candidate.info.pieceCount = static_cast<u32>(spawned.size());
+            candidate.pieces = std::move(spawned);
+            break;
+        }
+    }
+    broadphaseValid_ = false;
+    return true;
+}
+
+bool PhysicsWorld::isBreakable(BodyId id) const noexcept
+{
+    for (const BreakableState &state : breakables_) {
+        if (state.info.body == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const BreakableInfo *PhysicsWorld::breakableInfo(BodyId id) const noexcept
+{
+    for (const BreakableState &state : breakables_) {
+        if (state.info.body == id) {
+            return &state.info;
+        }
+    }
+    return nullptr;
+}
+
+u32 PhysicsWorld::brokenPieceCount(BodyId id) const noexcept
+{
+    for (const BreakableState &state : breakables_) {
+        if (state.info.body == id && state.info.broken) {
+            return static_cast<u32>(state.pieces.size());
+        }
+    }
+    return 0u;
+}
+
+BodyId PhysicsWorld::brokenPieceBody(BodyId id, u32 index) const noexcept
+{
+    for (const BreakableState &state : breakables_) {
+        if (state.info.body == id && state.info.broken) {
+            if (index >= state.pieces.size()) {
+                return kInvalidBody;
+            }
+            return state.pieces[index];
+        }
+    }
+    return kInvalidBody;
+}
+
+u32 PhysicsWorld::breakableCount() const noexcept
+{
+    return static_cast<u32>(breakables_.size());
 }
 
 ConstraintId PhysicsWorld::addConstraint(const ConstraintDesc &desc) noexcept
@@ -959,6 +1270,69 @@ bool PhysicsWorld::contactWithMesh(const Body &meshBody, const Body &other, bool
     return true;
 }
 
+void PhysicsWorld::collectContacts(const Body &a, const Shape &shapeA, Vec3 posA, Quat rotA,
+                                   const Body &b, const Shape &shapeB, Vec3 posB, Quat rotB,
+                                   std::vector<Contact> &out) noexcept
+{
+    if (shapeA.type == ShapeType::Compound) {
+        for (const CompoundPart &part : shapeA.parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = posA + rotate(rotA, part.localPosition);
+            const Quat childRot = quatMultiply(rotA, part.localRotation);
+            collectContacts(a, child, childPos, childRot, b, shapeB, posB, rotB, out);
+        }
+        return;
+    }
+    if (shapeB.type == ShapeType::Compound) {
+        for (const CompoundPart &part : shapeB.parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = posB + rotate(rotB, part.localPosition);
+            const Quat childRot = quatMultiply(rotB, part.localRotation);
+            collectContacts(a, shapeA, posA, rotA, b, child, childPos, childRot, out);
+        }
+        return;
+    }
+    if (shapeA.type == ShapeType::Mesh || shapeB.type == ShapeType::Mesh) {
+        if (shapeA.type == ShapeType::Mesh && shapeB.type == ShapeType::Mesh) {
+            return;
+        }
+        if (shapeA.type == ShapeType::Mesh) {
+            Body partB = makePartBody(b, shapeB, posB, rotB);
+            (void)contactWithMesh(a, partB, true, out);
+        } else {
+            Body partA = makePartBody(a, shapeA, posA, rotA);
+            (void)contactWithMesh(b, partA, false, out);
+        }
+        return;
+    }
+    SupportShape sa;
+    sa.shape = &shapeA;
+    sa.position = posA;
+    sa.rotation = rotA;
+    SupportShape sb;
+    sb.shape = &shapeB;
+    sb.position = posB;
+    sb.rotation = rotB;
+    ContactManifold manifold;
+    if (!gjkEpa(sa, sb, manifold)) {
+        return;
+    }
+    Contact contact;
+    contact.a = a.id;
+    contact.b = b.id;
+    contact.point = manifold.point;
+    if (shapeA.type == ShapeType::Box && shapeB.type == ShapeType::Box) {
+        contact.point = (posA + posB) * 0.5f;
+    }
+    contact.normal = manifold.normal;
+    contact.penetration = manifold.penetration;
+    contact.friction = std::sqrt(std::fmax(0.0f, a.friction * b.friction));
+    contact.restitution = std::fmax(a.restitution, b.restitution);
+    contact.normalImpulse = 0.0f;
+    contact.tangentImpulse = 0.0f;
+    out.push_back(contact);
+}
+
 void PhysicsWorld::detectContacts() noexcept
 {
     rebuildBroadphase();
@@ -982,7 +1356,10 @@ void PhysicsWorld::detectContacts() noexcept
         if (a->shape.type == ShapeType::Mesh && b->shape.type == ShapeType::Mesh) {
             continue;
         }
-        if (a->shape.type == ShapeType::Mesh) {
+        if (a->shape.type == ShapeType::Compound || b->shape.type == ShapeType::Compound) {
+            collectContacts(*a, a->shape, a->position, a->rotation, *b, b->shape, b->position,
+                            b->rotation, contacts_);
+        } else if (a->shape.type == ShapeType::Mesh) {
             (void)contactWithMesh(*a, *b, true, contacts_);
         } else if (b->shape.type == ShapeType::Mesh) {
             (void)contactWithMesh(*b, *a, false, contacts_);
@@ -1318,15 +1695,8 @@ bool PhysicsWorld::overlapSphere(Vec3 center, f32 radius, std::vector<BodyId> &o
             }
             continue;
         }
-        SupportShape sa;
-        sa.shape = &shape;
-        sa.position = center;
-        sa.rotation = Quat(0.0f, 0.0f, 0.0f, 1.0f);
-        SupportShape sb;
-        sb.shape = &b->shape;
-        sb.position = b->position;
-        sb.rotation = b->rotation;
-        if (gjkIntersect(sa, sb)) {
+        if (overlapShapesAt(shape, center, Quat(0.0f, 0.0f, 0.0f, 1.0f), b->shape, b->position,
+                            b->rotation)) {
             out.push_back(id);
         }
     }
@@ -1364,15 +1734,7 @@ bool PhysicsWorld::overlapBox(Vec3 center, Vec3 halfExtents, Quat rotation,
             }
             continue;
         }
-        SupportShape sa;
-        sa.shape = &shape;
-        sa.position = center;
-        sa.rotation = rotation;
-        SupportShape sb;
-        sb.shape = &b->shape;
-        sb.position = b->position;
-        sb.rotation = b->rotation;
-        if (gjkIntersect(sa, sb)) {
+        if (overlapShapesAt(shape, center, rotation, b->shape, b->position, b->rotation)) {
             out.push_back(id);
         }
     }
@@ -1384,6 +1746,17 @@ bool PhysicsWorld::overlapBox(Vec3 center, Vec3 halfExtents, Quat rotation,
 bool PhysicsWorld::overlapsStatic(const Shape &shape, Vec3 position, Quat rotation,
                                   const Body *ignore) noexcept
 {
+    if (shape.type == ShapeType::Compound) {
+        for (const CompoundPart &part : shape.parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = position + rotate(rotation, part.localPosition);
+            const Quat childRot = quatMultiply(rotation, part.localRotation);
+            if (overlapsStatic(child, childPos, childRot, ignore)) {
+                return true;
+            }
+        }
+        return false;
+    }
     const Aabb box = shape.worldAabb(position, rotation);
     for (const Body &b : bodies_) {
         if (!b.alive || b.trigger || b.invMass > 0.0f || &b == ignore) {
@@ -1407,15 +1780,7 @@ bool PhysicsWorld::overlapsStatic(const Shape &shape, Vec3 position, Quat rotati
                 }
             }
         } else {
-            SupportShape sa;
-            sa.shape = &shape;
-            sa.position = position;
-            sa.rotation = rotation;
-            SupportShape sb;
-            sb.shape = &b.shape;
-            sb.position = b.position;
-            sb.rotation = b.rotation;
-            if (gjkIntersect(sa, sb)) {
+            if (overlapShapesAt(shape, position, rotation, b.shape, b.position, b.rotation)) {
                 return true;
             }
         }
