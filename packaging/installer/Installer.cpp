@@ -45,7 +45,7 @@ constexpr int kWindowHeight = 380;
 constexpr UINT kTimerId = 1;
 constexpr int kPayloadResource = 101;
 constexpr const wchar_t *kAppName = L"Renderbud";
-constexpr const wchar_t *kVersion = L"1.0.0";
+constexpr const wchar_t *kVersion = L"1.2.0";
 constexpr const wchar_t *kRegKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Renderbud";
 
@@ -196,7 +196,8 @@ void removeShortcuts() noexcept
 {
     const std::wstring programs = knownFolder(FOLDERID_Programs);
     const std::wstring desktop = knownFolder(FOLDERID_Desktop);
-    const wchar_t *names[] = {L"Renderbud Editor", L"ApexDrive", L"ApexPlatformer"};
+    const wchar_t *names[] = {L"Renderbud", L"Renderbud Editor", L"ApexDrive",
+                              L"ApexPlatformer", L"ApexAimTrainer"};
 
     for (const wchar_t *name : names) {
         if (!programs.empty()) {
@@ -226,9 +227,11 @@ bool createShortcuts() noexcept
         const wchar_t *description;
     };
     const Item items[] = {
+        {L"Renderbud", L"Renderbud.exe", L"Demo scene: live 3D view"},
         {L"Renderbud Editor", L"ApexEditor.exe", L"Editor: scene and C++ code, live 3D view"},
         {L"ApexDrive", L"ApexDrive.exe", L"3D driving simulator"},
         {L"ApexPlatformer", L"ApexPlatformer.exe", L"2D platformer"},
+        {L"ApexAimTrainer", L"ApexAimTrainer.exe", L"First-person aim trainer"},
     };
 
     for (const Item &item : items) {
