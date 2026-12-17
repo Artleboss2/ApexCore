@@ -47,6 +47,7 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
     collider_ = arena.allocateArray<scene::ColliderComponent>(capacity);
     lightComp_ = arena.allocateArray<scene::LightComponent>(capacity);
     script_ = arena.allocateArray<scene::ScriptComponent>(capacity);
+    animation_ = arena.allocateArray<scene::AnimationComponent>(capacity);
     name_ = arena.allocateArray<scene::NameComponent>(capacity);
     mask_ = arena.allocateArray<u32>(capacity);
     generation_ = arena.allocateArray<u32>(capacity);
@@ -67,6 +68,7 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
 
     const bool ok = local_ != nullptr && previous_ != nullptr && render_ != nullptr &&
                     collider_ != nullptr && lightComp_ != nullptr && script_ != nullptr &&
+                    animation_ != nullptr &&
                     name_ != nullptr && mask_ != nullptr && generation_ != nullptr &&
                     alive_ != nullptr && parent_ != nullptr && firstChild_ != nullptr &&
                     nextSibling_ != nullptr && prevSibling_ != nullptr &&
@@ -101,6 +103,7 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
         collider_[i] = scene::ColliderComponent{};
         lightComp_[i] = scene::LightComponent{};
         script_[i] = scene::ScriptComponent{};
+        animation_[i] = scene::AnimationComponent{};
         name_[i] = scene::NameComponent{};
         world_[i] = Mat4::identity();
         renderWorld_[i] = Mat4::identity();
@@ -116,7 +119,8 @@ usize World::byteSize() const noexcept
     const usize n = capacity_;
     return n * (sizeof(scene::TransformComponent) * 2u + sizeof(scene::RenderComponent) +
                 sizeof(scene::ColliderComponent) + sizeof(scene::LightComponent) +
-                sizeof(scene::ScriptComponent) + sizeof(scene::NameComponent) +
+                sizeof(scene::ScriptComponent) + sizeof(scene::AnimationComponent) +
+                sizeof(scene::NameComponent) +
                 sizeof(u32) * 11u + sizeof(u8) * 2u + sizeof(Mat4) * 2u) +
            static_cast<usize>(renderer::kMaxWorldLights) * sizeof(renderer::Light);
 }
@@ -140,6 +144,7 @@ void World::clear() noexcept
         collider_[i] = scene::ColliderComponent{};
         lightComp_[i] = scene::LightComponent{};
         script_[i] = scene::ScriptComponent{};
+        animation_[i] = scene::AnimationComponent{};
         name_[i] = scene::NameComponent{};
         world_[i] = Mat4::identity();
         renderWorld_[i] = Mat4::identity();
@@ -177,6 +182,7 @@ Entity World::createEntity() noexcept
     collider_[slot] = scene::ColliderComponent{};
     lightComp_[slot] = scene::LightComponent{};
     script_[slot] = scene::ScriptComponent{};
+    animation_[slot] = scene::AnimationComponent{};
     name_[slot] = scene::NameComponent{};
     parent_[slot] = kInvalidEntity;
     firstChild_[slot] = kInvalidEntity;
@@ -190,6 +196,25 @@ Entity World::createEntity() noexcept
     ++aliveCount_;
     transformsDirty_ = true;
     return Entity{slot, generation_[slot]};
+}
+
+Entity World::spawnModelAsset(const char *path, u32 assetToken, Vec3 position,
+                              Vec3 size) noexcept
+{
+    const Entity entity = createEntity();
+    if (!entity.valid()) {
+        return entity;
+    }
+    const u32 slot = entity.index;
+    local_[slot].position = position;
+    local_[slot].scale = size;
+    previous_[slot] = local_[slot];
+    mask_[slot] |= scene::kComponentRender;
+    render_[slot] = scene::RenderComponent{};
+    copyText(render_[slot].assetPath, sizeof(render_[slot].assetPath), path);
+    render_[slot].assetToken = assetToken;
+    transformsDirty_ = true;
+    return entity;
 }
 
 Entity World::spawnEntity(renderer::MeshId mesh, Vec3 position, Vec3 size) noexcept
@@ -814,6 +839,61 @@ bool World::hasRenderAt(u32 slot) const noexcept
     return validSlot(slot) && (mask_[slot] & scene::kComponentRender) != 0u;
 }
 
+void World::setModelAsset(Entity entity, const char *path, u32 assetToken) noexcept
+{
+    if (!isValid(entity)) {
+        return;
+    }
+    mask_[entity.index] |= scene::kComponentRender;
+    copyText(render_[entity.index].assetPath, sizeof(render_[entity.index].assetPath), path);
+    render_[entity.index].assetToken = assetToken;
+}
+
+void World::setModelAssetRaw(Entity entity, const char *path, u32 assetToken) noexcept
+{
+    setModelAsset(entity, path, assetToken);
+}
+
+void World::setAssetTokenRaw(Entity entity, u32 assetToken) noexcept
+{
+    if (!isValid(entity)) {
+        return;
+    }
+    render_[entity.index].assetToken = assetToken;
+}
+
+u32 World::assetTokenAt(u32 slot) const noexcept
+{
+    if (!validSlot(slot) || (mask_[slot] & scene::kComponentRender) == 0u) {
+        return 0u;
+    }
+    return render_[slot].assetToken;
+}
+
+u32 World::assetTokenAt(Entity entity) const noexcept
+{
+    return isValid(entity) ? assetTokenAt(entity.index) : 0u;
+}
+
+const char *World::assetPathAt(u32 slot) const noexcept
+{
+    if (!validSlot(slot) || (mask_[slot] & scene::kComponentRender) == 0u) {
+        return "";
+    }
+    return render_[slot].assetPath;
+}
+
+const char *World::assetPathAt(Entity entity) const noexcept
+{
+    return isValid(entity) ? assetPathAt(entity.index) : "";
+}
+
+bool World::hasAssetAt(u32 slot) const noexcept
+{
+    return validSlot(slot) && (mask_[slot] & scene::kComponentRender) != 0u &&
+           render_[slot].assetPath[0] != '\0';
+}
+
 void World::setName(Entity entity, const char *name) noexcept
 {
     if (!isValid(entity)) {
@@ -910,6 +990,36 @@ void World::setLightComponent(Entity entity, const scene::LightComponent &light)
 void World::setLightRaw(Entity entity, const scene::LightComponent &light) noexcept
 {
     setLightComponent(entity, light);
+}
+
+void World::setAnimation(Entity entity, const scene::AnimationComponent &animation) noexcept
+{
+    if (!isValid(entity)) {
+        return;
+    }
+    mask_[entity.index] |= scene::kComponentAnimation;
+    animation_[entity.index] = animation;
+}
+
+void World::setAnimationRaw(Entity entity, const scene::AnimationComponent &animation) noexcept
+{
+    setAnimation(entity, animation);
+}
+
+scene::AnimationComponent *World::animationAt(Entity entity) noexcept
+{
+    if (!isValid(entity) || (mask_[entity.index] & scene::kComponentAnimation) == 0u) {
+        return nullptr;
+    }
+    return &animation_[entity.index];
+}
+
+const scene::AnimationComponent *World::animationAt(Entity entity) const noexcept
+{
+    if (!isValid(entity) || (mask_[entity.index] & scene::kComponentAnimation) == 0u) {
+        return nullptr;
+    }
+    return &animation_[entity.index];
 }
 
 scene::LightComponent *World::lightComponentAt(Entity entity) noexcept
