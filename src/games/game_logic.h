@@ -50,6 +50,28 @@ struct ViewBasis {
 
 [[nodiscard]] ViewBasis viewBasis(apex::f32 yaw, apex::f32 pitch) noexcept;
 
+// Aim trainer settings. Sensitivity and colours are pure data so ApexGameCheck
+// tests the same clamping and mode table the game uses.
+struct AimSettings {
+    apex::f32 sensitivity = 0.0022f;
+    apex::u32 performanceMode = 0; // 0 quality, 1 balanced, 2 performance, 3 turbo
+    apex::u32 crosshairColor = 0;  // index into aimCrosshairColor
+    apex::u32 targetColor = 0;     // index into aimTargetColor
+
+    void reset() noexcept;
+};
+
+inline constexpr apex::u32 kAimPerfModeCount = 4;
+inline constexpr apex::u32 kAimColorCount = 5;
+inline constexpr apex::f32 kAimSensitivityMin = 0.0005f;
+inline constexpr apex::f32 kAimSensitivityMax = 0.0060f;
+
+[[nodiscard]] apex::f32 clampAimSensitivity(apex::f32 sensitivity) noexcept;
+// Number of active square targets for a performance mode: 6, 4, 2 or 1.
+[[nodiscard]] apex::u32 aimTargetCount(apex::u32 mode) noexcept;
+[[nodiscard]] apex::Vec3 aimCrosshairColor(apex::u32 index) noexcept;
+[[nodiscard]] apex::Vec3 aimTargetColor(apex::u32 index) noexcept;
+
 // Time between a target appearing and the shot that hits it. The clock is
 // monotonic per session, so a target seen for six seconds reports six seconds,
 // not the time since the previous hit.
