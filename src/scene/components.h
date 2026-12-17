@@ -1,0 +1,93 @@
+#pragma once
+
+// Typed scene components.
+//
+// Transform and Name are always present on an entity. Render, Collider, Light
+// and Script are optional and tracked by a bit mask, so a query only visits
+// the entities that own every requested component.
+
+#include "core/math.h"
+#include "core/types.h"
+#include "renderer/mesh.h"
+#include "renderer/renderer.h"
+
+namespace apex::scene {
+
+enum class ComponentType : u32 {
+    Transform = 0,
+    Render,
+    Collider,
+    Light,
+    Script,
+    Name,
+    Count,
+};
+
+inline constexpr u32 kComponentTransform = 1u << 0;
+inline constexpr u32 kComponentRender = 1u << 1;
+inline constexpr u32 kComponentCollider = 1u << 2;
+inline constexpr u32 kComponentLight = 1u << 3;
+inline constexpr u32 kComponentScript = 1u << 4;
+inline constexpr u32 kComponentName = 1u << 5;
+
+struct TransformComponent {
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Vec3 rotation{0.0f, 0.0f, 0.0f}; // Euler YXZ, radians
+    Vec3 scale{1.0f, 1.0f, 1.0f};
+};
+
+struct RenderComponent {
+    renderer::MeshId mesh = renderer::MeshId::Box;
+    renderer::TextureId texture = renderer::TextureId::White;
+    u32 color = 0xCCCCCCu;
+    f32 roughness = 0.65f;
+    f32 metallic = 0.0f;
+    Vec3 emissive{0.0f, 0.0f, 0.0f};
+};
+
+struct ColliderComponent {
+    enum class Shape : u32 {
+        Box = 0,
+        Sphere = 1,
+        Capsule = 2,
+    };
+
+    Shape shape = Shape::Box;
+    Vec3 halfExtents{0.5f, 0.5f, 0.5f};
+    f32 radius = 0.5f;
+    f32 height = 1.0f;
+    bool trigger = false;
+};
+
+struct LightComponent {
+    renderer::LightType type = renderer::LightType::Directional;
+    Vec3 color{1.0f, 1.0f, 1.0f};
+    f32 intensity = 1.0f;
+    f32 range = 10.0f;
+    f32 innerAngle = 0.5f;
+    f32 outerAngle = 0.8f;
+};
+
+struct ScriptComponent {
+    char name[32]{};
+};
+
+struct NameComponent {
+    char name[48]{};
+};
+
+// Prefab override bits. A setter on an instantiated entity marks the field it
+// changes, so a later prefab refresh keeps the override and updates the rest.
+enum PrefabOverrideBits : u32 {
+    kOverridePosition = 1u << 0,
+    kOverrideRotation = 1u << 1,
+    kOverrideScale = 1u << 2,
+    kOverrideColor = 1u << 3,
+    kOverrideTexture = 1u << 4,
+    kOverrideMaterial = 1u << 5,
+    kOverrideName = 1u << 6,
+};
+
+inline constexpr u32 kInvalidPrefabId = 0xFFFFFFFFu;
+
+} // namespace apex::scene
