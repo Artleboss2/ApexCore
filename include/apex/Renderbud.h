@@ -14,6 +14,23 @@
 //   * no new / malloc / std::vector / std::string inside the callbacks.
 //   * entities are boxes, spheres, cylinders or quads. Scale them to build
 //     platforms, targets, cars and props.
+//
+// Fixed step order (one reproducible slice of 1/60 s, in this exact order):
+//   1. Inputs   : platform input is pumped, Game::onFixedUpdate consumes it
+//                 and applies gameplay forces/impulses.
+//   2. Physics  : when physics is enabled, Collider entities are synced to
+//                 PhysicsWorld bodies (create/update/remove), then the world
+//                 steps once with the fixed delta.
+//   3. Scene    : dynamic body poses are copied back to their entity local
+//                 transforms; World transforms are refreshed.
+//   4. Scripts  : trigger events are mapped to entities and dispatched to the
+//                 script host (on_trigger), then on_update(dt) runs.
+//   5. Animation: RuntimeAnimator advances every bound skeleton by dt.
+//   6. Audio    : the Audio listener is set from the camera view.
+// Every phase visits entities, bodies and scripts in slot/id order. The full
+// step allocates nothing once services are enabled and capacities are reserved;
+// script and asset hot-reload polling happen per rendered frame, never in the
+// fixed step.
 
 #include "assets/asset_error.h"
 #include "assets/cooked.h"
@@ -32,12 +49,14 @@
 #include "core/world.h"
 #include "physics/character.h"
 #include "physics/physics_world.h"
+#include "physics/scene_bridge.h"
 #include "renderer/mesh.h"
 #include "renderer/patch.h"
 #include "scene/command_buffer.h"
 #include "scene/components.h"
 #include "scene/prefab.h"
 #include "scene/scene_format.h"
+#include "script/host.h"
 #include "script/script.h"
 #include "ui/ui.h"
 
@@ -196,6 +215,25 @@ public:
     // Runtime skeletal animator: fixed step after onFixedUpdate, skinning and
     // bounds update at render before the entity draw loop.
     [[nodiscard]] animation::RuntimeAnimator &animations() noexcept;
+    // Optional physics service. enablePhysics() initialises a deterministic
+    // PhysicsWorld and reserves it for the entity capacity; physics() returns
+    // null until then. Collider components own bodies through the scene bridge.
+    [[nodiscard]] bool enablePhysics(const physics::PhysicsConfig &config =
+                                         physics::PhysicsConfig{}) noexcept;
+    [[nodiscard]] physics::PhysicsWorld *physics() noexcept;
+    [[nodiscard]] const physics::PhysicsWorld *physics() const noexcept;
+    // Optional script host. loadScript() loads a script file, binds the shared
+    // world/audio/UI/input bindings and starts hot-reload polling. scripts()
+    // returns null until a script is loaded.
+    [[nodiscard]] bool loadScript(const char *path,
+                                  script::ScriptError *error = nullptr) noexcept;
+    [[nodiscard]] script::ScriptHost *scripts() noexcept;
+    [[nodiscard]] const script::ScriptHost *scripts() const noexcept;
+    // Opt-in cooked asset hot reload: polls sourceDir at the HotReloader
+    // interval, recooks changed files and reloads matching runtime assets.
+    [[nodiscard]] bool enableAssetHotReload(
+        const char *sourceDir,
+        const assets::CookOptions &options = assets::CookOptions{}) noexcept;
     // Loads a cooked model and spawns it at position with scale. Returns an
     // invalid entity and fills error on failure; the handle stays alive as long
     // as the entity reference exists.
