@@ -40,7 +40,9 @@ const char *const kCppKeywords[] = {
     "true",     "false",    "nullptr", "auto",      "unsigned", "signed",  "size_t",
     "uint32_t", "uint64_t", "int32_t", "int64_t",   "u8",       "u32",     "u64",
     "i32",      "f32",      "f64",     "using",     "template", "typename", "noexcept",
-    "override", "constexpr", "inline", "virtual",
+    "override", "constexpr", "inline", "virtual", "public", "private", "protected",
+    "new", "delete", "this", "operator", "throw", "try", "catch", "std", "string",
+    "vector",
 };
 
 const char *const kSceneKeywords[] = {
@@ -101,6 +103,20 @@ CodeBuffer::Language CodeBuffer::languageForPath(const char *path) noexcept
         return Language::ApexScript;
     }
     return Language::Plain;
+}
+
+const char *CodeBuffer::languageName(Language language) noexcept
+{
+    switch (language) {
+    case Language::Cpp:
+        return "C++";
+    case Language::ApexScene:
+        return "Scene Apex";
+    case Language::ApexScript:
+        return "ApexScript";
+    default:
+        return "Texte";
+    }
 }
 
 void CodeBuffer::classifyLine(Language language, const std::string &line,
