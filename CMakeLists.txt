@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(Renderbud LANGUAGES CXX)
 
+set(APEX_VERSION "1.2.0")
+
 if(APPLE)
   enable_language(OBJCXX)
 endif()
@@ -38,20 +40,35 @@ endif()
 # ---------------------------------------------------------------------------
 # Engine library
 # ---------------------------------------------------------------------------
-# Window layer: Win32 on Windows, Cocoa on macOS, X11 on Linux and the
-# offscreen buffer on other systems. The engine above it is the same code on
-# every platform.
+# Window layer: Win32 on Windows, Cocoa on macOS, Wayland with X11 fallback
+# on Linux, and the offscreen buffer on other systems. The engine above it is
+# the same code on every platform.
 if(WIN32)
   set(APEX_PLATFORM_SOURCES src/platform/window_win32.cpp)
 elseif(APPLE)
   # Cocoa window (NSWindow / NSView / CAMetalLayer) for the Metal backend.
   set(APEX_PLATFORM_SOURCES src/platform/window_cocoa.mm)
 elseif(UNIX AND NOT APPLE)
-  # Native X11 window (loaded at run time), with an offscreen fallback when no
-  # display is available. The same state feeds the Vulkan swap chain.
-  set(APEX_PLATFORM_SOURCES src/platform/window_x11.cpp)
+  # Native Wayland window first (libwayland loaded at run time), then the X11
+  # window, then the offscreen buffer when no display is available. The X11
+  # state also feeds the Vulkan swap chain.
+  set(APEX_PLATFORM_SOURCES
+    src/platform/window_x11.cpp
+    src/platform/window_wayland.cpp)
 else()
   set(APEX_PLATFORM_SOURCES src/platform/window_offscreen.cpp)
+endif()
+
+# Audio device layer: WASAPI shared on Windows, ALSA/PipeWire on Linux,
+# CoreAudio on macOS. The mixer and null fallback live in src/audio/audio.cpp.
+if(WIN32)
+  set(APEX_AUDIO_SOURCES src/platform/audio_win32.cpp)
+elseif(APPLE)
+  set(APEX_AUDIO_SOURCES src/platform/audio_macos.cpp)
+elseif(UNIX AND NOT APPLE)
+  set(APEX_AUDIO_SOURCES src/platform/audio_linux.cpp)
+else()
+  set(APEX_AUDIO_SOURCES)
 endif()
 
 # macOS: gpu_backend.cpp holds the Metal code next to the D3D11 and Vulkan
@@ -71,12 +88,48 @@ add_library(renderbud STATIC
   src/core/arena.cpp
   src/core/camera.cpp
   src/core/world.cpp
+  src/scene/prefab.cpp
+  src/scene/command_buffer.cpp
+  src/scene/scene_format.cpp
+  src/assets/io.cpp
+  src/assets/inflate.cpp
+  src/assets/image.cpp
+  src/assets/png.cpp
+  src/assets/tga.cpp
+  src/assets/qoi.cpp
+  src/assets/wav.cpp
+  src/assets/json.cpp
+  src/assets/model.cpp
+  src/assets/gltf.cpp
+  src/assets/cooked.cpp
+  src/assets/cooker.cpp
+  src/assets/hot_reload.cpp
   src/renderer/mesh.cpp
   src/renderer/patch.cpp
   src/renderer/renderer.cpp
   src/backend_cpu/cpu_raster.cpp
   src/backend_gpu/gpu_backend.cpp
+  src/ui/ui.cpp
+  src/animation/skeleton.cpp
+  src/animation/clip.cpp
+  src/animation/skin.cpp
+  src/animation/blend.cpp
+  src/animation/state_machine.cpp
+  src/animation/gltf_anim.cpp
+  src/script/lexer.cpp
+  src/script/compiler.cpp
+  src/script/vm.cpp
+  src/script/bindings.cpp
+  src/script/hot_reload.cpp
+  src/physics/shape.cpp
+  src/physics/gjk.cpp
+  src/physics/broadphase.cpp
+  src/physics/physics_world.cpp
+  src/physics/character.cpp
+  src/platform/gamepad.cpp
+  src/audio/audio.cpp
   ${APEX_PLATFORM_SOURCES}
+  ${APEX_AUDIO_SOURCES}
 )
 
 # include/apex/Renderbud.h is the entry point. It pulls the small engine headers
@@ -87,25 +140,31 @@ target_include_directories(renderbud
     src
 )
 
-# Windows back buffer blit: GDI only, no GPU library, no OpenGL.
+# Windows back buffer blit: GDI only, no GPU library, no OpenGL. ole32 is
+# used by the WASAPI backend.
 if(WIN32)
-  target_link_libraries(renderbud PUBLIC gdi32 user32)
+  target_link_libraries(renderbud PUBLIC gdi32 user32 ole32)
 endif()
 
-# Linux X11 window: libX11 is loaded with dlopen at run time, only libdl needs
-# to be linked (glibc merges it into libc on recent distributions).
+# Linux window layer: libX11, libwayland-client, libxkbcommon and
+# libwayland-cursor are loaded with dlopen at run time, only libdl needs to be
+# linked (glibc merges it into libc on recent distributions).
 if(UNIX AND NOT APPLE)
   target_link_libraries(renderbud PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
 # macOS: system frameworks only (Cocoa window, Metal backend, QuartzCore and
-# CoreGraphics for the CPU blit and the layer).
+# CoreGraphics for the CPU blit and the layer, AudioToolbox/CoreAudio for the
+# CoreAudio backend).
 if(APPLE)
   target_link_libraries(renderbud PUBLIC
     "-framework Cocoa"
     "-framework Metal"
     "-framework QuartzCore"
     "-framework CoreGraphics"
+    "-framework AudioToolbox"
+    "-framework CoreAudio"
+    "-framework CoreFoundation"
     "-lobjc"
   )
 endif()
@@ -144,9 +203,15 @@ target_compile_options(Renderbud PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
-# Editor: scene text on the right, live 3D viewport on the left, F5 to reload.
+# Editor: portable docked scene editor (hierarchy, inspector, gizmos, undo
+# commands, play-in-editor and hot reload).
 add_executable(ApexEditor
   src/editor/Editor.cpp
+  src/editor/EditorLayout.cpp
+  src/editor/EditorDocument.cpp
+  src/editor/EditorCommands.cpp
+  src/editor/EditorGizmo.cpp
+  src/editor/EditorCore.cpp
   src/editor/SceneParser.cpp
   ${APEX_ICON_SOURCE}
 )
@@ -163,6 +228,54 @@ target_compile_options(ApexEditor PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
+# Command line tool: apex new/build/run/cook/check/bench/shot/package.
+add_executable(apex
+  src/tools/apex.cpp
+  src/tools/cli.cpp
+  src/tools/project.cpp
+  src/tools/cook.cpp
+  src/tools/new.cpp
+  src/tools/build.cpp
+  src/tools/check.cpp
+  src/tools/bench.cpp
+  src/tools/shot.cpp
+  src/tools/package.cpp
+)
+target_link_libraries(apex PRIVATE renderbud)
+target_compile_definitions(apex PRIVATE
+  APEX_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  APEX_VERSION="${APEX_VERSION}"
+)
+target_compile_options(apex PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless CLI check: argument parser, help, exit codes, --json, templates and
+# the apex new/check workflow.
+add_executable(ApexToolsCheck
+  src/tools/ToolsCheck.cpp
+  src/tools/cli.cpp
+  src/tools/project.cpp
+)
+target_link_libraries(ApexToolsCheck PRIVATE renderbud)
+target_compile_definitions(ApexToolsCheck PRIVATE
+  APEX_TOOLS_BIN="$<TARGET_FILE:apex>"
+)
+target_compile_options(ApexToolsCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+add_dependencies(ApexToolsCheck apex)
+
+# Headless asset check: decoders, glTF animation, cooked formats, incremental
+# cache and manifest, hot reload and corrupt files.
+add_executable(ApexAssetCheck
+  src/assets/AssetCheck.cpp
+)
+target_link_libraries(ApexAssetCheck PRIVATE renderbud)
+target_compile_options(ApexAssetCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
 # Headless check of the scene language: parses scene files, prints the entities.
 # It needs no window, so it proves the parser without typing anything.
 add_executable(ApexSceneCheck
@@ -171,6 +284,22 @@ add_executable(ApexSceneCheck
 )
 target_link_libraries(ApexSceneCheck PRIVATE renderbud)
 target_compile_options(ApexSceneCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless editor check: dock layouts saved/loaded, hierarchy/inspector/multi
+# selection, gizmo translate/rotate/scale + snap, command undo/redo, scene
+# save/load, play-in-editor return and script/scene hot reload.
+add_executable(ApexEditorCheck
+  src/editor/EditorCheck.cpp
+  src/editor/EditorLayout.cpp
+  src/editor/EditorDocument.cpp
+  src/editor/EditorCommands.cpp
+  src/editor/EditorGizmo.cpp
+  src/editor/EditorCore.cpp
+)
+target_link_libraries(ApexEditorCheck PRIVATE renderbud)
+target_compile_options(ApexEditorCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
@@ -190,6 +319,48 @@ foreach(game ${APEX_GAMES})
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
   )
 endforeach()
+
+# Headless scene check: hierarchy, components, command buffer, prefabs, text and
+# binary round-trip, and a 10 000 entity load/save test.
+add_executable(ApexSceneV2Check src/scene/SceneV2Check.cpp)
+target_link_libraries(ApexSceneV2Check PRIVATE renderbud)
+target_compile_options(ApexSceneV2Check PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless UI check: full menu layout, keyboard/mouse/gamepad focus, persistent
+# state, SDF text and optional BMP captures (APEX_UI_SHOT_DIR=dir).
+add_executable(ApexUiCheck src/ui/UiCheck.cpp)
+target_link_libraries(ApexUiCheck PRIVATE renderbud)
+target_compile_options(ApexUiCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless animation check: clips, skeleton, CPU SIMD skinning, layers/masks,
+# state machine transitions, root motion, glTF import, capture and 50-character
+# frame time.
+add_executable(ApexAnimationCheck src/animation/AnimationCheck.cpp)
+target_link_libraries(ApexAnimationCheck PRIVATE renderbud)
+target_compile_options(ApexAnimationCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless scripting check: lexer/compiler, bytecode VM, tables, sandbox limits,
+# localized errors, world/input/audio/UI bindings, hot reload and gameplay example.
+add_executable(ApexScriptCheck src/script/ScriptCheck.cpp)
+target_link_libraries(ApexScriptCheck PRIVATE renderbud)
+target_compile_options(ApexScriptCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless physics check: reproducible scenarios, determinism at fixed thread
+# counts, anti-tunneling, constraints, character controller, raycasts, triggers,
+# static mesh and grid/BVH broadphase parity.
+add_executable(ApexPhysicsCheck src/physics/PhysicsCheck.cpp)
+target_link_libraries(ApexPhysicsCheck PRIVATE renderbud)
+target_compile_options(ApexPhysicsCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
 
 # Headless check of the game rules: jump aids, aim stats and lap counter, run
 # with scripted input. No window, no graphics, exit code 1 when a rule breaks.
@@ -238,15 +409,15 @@ target_compile_options(ApexShadow PRIVATE
 # The GitHub workflow runs the same cpack command on macOS and Linux.
 # ---------------------------------------------------------------------------
 install(TARGETS Renderbud ApexEditor ApexPlatformer ApexAimTrainer ApexDrive
-                ApexPbr ApexSceneCheck
+                ApexPbr ApexSceneCheck apex ApexToolsCheck
         RUNTIME DESTINATION bin
         BUNDLE DESTINATION .)
-install(FILES README.md DESTINATION share/Renderbud)
-install(DIRECTORY scenes DESTINATION share/Renderbud)
+install(FILES README.md README.fr.md DESTINATION share/Renderbud)
+install(DIRECTORY scenes templates DESTINATION share/Renderbud)
 
 set(CPACK_PACKAGE_NAME "Renderbud")
 set(CPACK_PACKAGE_VENDOR "Renderbud")
-set(CPACK_PACKAGE_VERSION "1.1.0")
+set(CPACK_PACKAGE_VERSION "${APEX_VERSION}")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Game engine, renderer, three games and an editor, no third-party dependency")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "Renderbud")
 set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
