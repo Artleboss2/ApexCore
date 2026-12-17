@@ -1,0 +1,1198 @@
+#include "scene/scene_format.h"
+
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace apex::scene {
+
+namespace {
+
+constexpr u32 kMaxTokens = 32;
+constexpr u32 kTokenChars = 96;
+
+struct BinaryRecord {
+    u32 fileId = 0;
+    u32 parentId = 0;
+    char name[48]{};
+    f32 position[3]{};
+    f32 rotation[3]{};
+    f32 scale[3]{};
+    u32 mask = 0;
+    u32 mesh = 0;
+    u32 texture = 0;
+    u32 color = 0;
+    f32 roughness = 0.0f;
+    f32 metallic = 0.0f;
+    f32 emissive[3]{};
+    u32 colliderShape = 0;
+    f32 halfExtents[3]{};
+    f32 radius = 0.0f;
+    f32 height = 0.0f;
+    u32 trigger = 0;
+    u32 lightType = 0;
+    f32 lightColor[3]{};
+    f32 intensity = 0.0f;
+    f32 range = 0.0f;
+    f32 inner = 0.0f;
+    f32 outer = 0.0f;
+    char script[32]{};
+};
+static_assert(sizeof(BinaryRecord) == 220u, "binary scene record layout");
+
+struct Token {
+    char text[kTokenChars]{};
+    u32 column = 1;
+};
+
+void setError(SceneError *error, u32 line, u32 column, const char *message) noexcept
+{
+    if (error == nullptr) {
+        return;
+    }
+    error->line = line;
+    error->column = column;
+    std::snprintf(error->message, sizeof(error->message), "%s", message);
+}
+
+void copyText(char *dst, usize capacity, const char *src) noexcept
+{
+    if (dst == nullptr || capacity == 0) {
+        return;
+    }
+    usize i = 0;
+    if (src != nullptr) {
+        for (; src[i] != '\0' && i + 1u < capacity; ++i) {
+            dst[i] = src[i];
+        }
+    }
+    dst[i] = '\0';
+}
+
+bool parseFloat(const char *token, f32 &value) noexcept
+{
+    if (token == nullptr || token[0] == '\0') {
+        return false;
+    }
+    char *end = nullptr;
+    const float parsed = std::strtof(token, &end);
+    if (end == token || *end != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    value = static_cast<f32>(parsed);
+    return true;
+}
+
+bool parseU32(const char *token, u32 &value) noexcept
+{
+    if (token == nullptr || token[0] == '\0' || token[0] == '-') {
+        return false;
+    }
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(token, &end, 10);
+    if (end == token || *end != '\0' || parsed > 0xFFFFFFFFul) {
+        return false;
+    }
+    value = static_cast<u32>(parsed);
+    return true;
+}
+
+bool parseMeshToken(const char *token, renderer::MeshId &mesh) noexcept
+{
+    if (std::strcmp(token, "box") == 0) {
+        mesh = renderer::MeshId::Box;
+    } else if (std::strcmp(token, "sphere") == 0) {
+        mesh = renderer::MeshId::Sphere;
+    } else if (std::strcmp(token, "cylinder") == 0) {
+        mesh = renderer::MeshId::Cylinder;
+    } else if (std::strcmp(token, "quad") == 0) {
+        mesh = renderer::MeshId::Quad;
+    } else if (std::strcmp(token, "car") == 0) {
+        mesh = renderer::MeshId::CarBody;
+    } else if (std::strcmp(token, "canopy") == 0) {
+        mesh = renderer::MeshId::CarCanopy;
+    } else if (std::strcmp(token, "track") == 0) {
+        mesh = renderer::MeshId::Track;
+    } else if (std::strcmp(token, "crate") == 0) {
+        mesh = renderer::MeshId::Prop;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parseTextureToken(const char *token, renderer::TextureId &texture) noexcept
+{
+    if (std::strcmp(token, "white") == 0) {
+        texture = renderer::TextureId::White;
+    } else if (std::strcmp(token, "checker") == 0) {
+        texture = renderer::TextureId::Checker;
+    } else if (std::strcmp(token, "brick") == 0) {
+        texture = renderer::TextureId::Brick;
+    } else if (std::strcmp(token, "grass") == 0) {
+        texture = renderer::TextureId::Grass;
+    } else if (std::strcmp(token, "asphalt") == 0) {
+        texture = renderer::TextureId::Asphalt;
+    } else if (std::strcmp(token, "metal") == 0) {
+        texture = renderer::TextureId::Metal;
+    } else if (std::strcmp(token, "target") == 0) {
+        texture = renderer::TextureId::Target;
+    } else if (std::strcmp(token, "wood") == 0) {
+        texture = renderer::TextureId::Wood;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+const char *meshToken(renderer::MeshId mesh) noexcept
+{
+    switch (mesh) {
+    case renderer::MeshId::Box:
+        return "box";
+    case renderer::MeshId::Sphere:
+        return "sphere";
+    case renderer::MeshId::Cylinder:
+        return "cylinder";
+    case renderer::MeshId::Quad:
+        return "quad";
+    case renderer::MeshId::CarBody:
+        return "car";
+    case renderer::MeshId::CarCanopy:
+        return "canopy";
+    case renderer::MeshId::Track:
+        return "track";
+    case renderer::MeshId::Prop:
+        return "crate";
+    default:
+        return "box";
+    }
+}
+
+const char *textureToken(renderer::TextureId texture) noexcept
+{
+    switch (texture) {
+    case renderer::TextureId::White:
+        return "white";
+    case renderer::TextureId::Checker:
+        return "checker";
+    case renderer::TextureId::Brick:
+        return "brick";
+    case renderer::TextureId::Grass:
+        return "grass";
+    case renderer::TextureId::Asphalt:
+        return "asphalt";
+    case renderer::TextureId::Metal:
+        return "metal";
+    case renderer::TextureId::Target:
+        return "target";
+    case renderer::TextureId::Wood:
+        return "wood";
+    default:
+        return "white";
+    }
+}
+
+bool tokenizeLine(const char *line, u32 length, Token *tokens, u32 &count,
+                  SceneError *error, u32 lineNumber) noexcept
+{
+    count = 0;
+    u32 i = 0;
+    while (i < length) {
+        while (i < length && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) {
+            ++i;
+        }
+        if (i >= length || line[i] == '#') {
+            break;
+        }
+        if (count >= kMaxTokens) {
+            setError(error, lineNumber, i + 1u, "too many tokens");
+            return false;
+        }
+        Token &token = tokens[count];
+        token.column = i + 1u;
+        u32 out = 0;
+        if (line[i] == '"') {
+            ++i;
+            bool closed = false;
+            while (i < length) {
+                char c = line[i++];
+                if (c == '"') {
+                    closed = true;
+                    break;
+                }
+                if (c == '\\' && i < length) {
+                    const char esc = line[i++];
+                    switch (esc) {
+                    case 'n':
+                        c = '\n';
+                        break;
+                    case 'r':
+                        c = '\r';
+                        break;
+                    case 't':
+                        c = '\t';
+                        break;
+                    default:
+                        c = esc;
+                        break;
+                    }
+                }
+                if (out + 1u >= kTokenChars) {
+                    setError(error, lineNumber, token.column, "token too long");
+                    return false;
+                }
+                token.text[out++] = c;
+            }
+            if (!closed) {
+                setError(error, lineNumber, token.column, "unterminated string");
+                return false;
+            }
+        } else {
+            while (i < length && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' &&
+                   line[i] != '#') {
+                if (out + 1u >= kTokenChars) {
+                    setError(error, lineNumber, token.column, "token too long");
+                    return false;
+                }
+                token.text[out++] = line[i++];
+            }
+        }
+        token.text[out] = '\0';
+        ++count;
+    }
+    return true;
+}
+
+bool parseVec3(const Token *tokens, u32 first, Vec3 &out) noexcept
+{
+    return parseFloat(tokens[first].text, out.x) && parseFloat(tokens[first + 1u].text, out.y) &&
+           parseFloat(tokens[first + 2u].text, out.z);
+}
+
+bool parseTransformLine(World &world, Entity entity, const Token *tokens, u32 count,
+                        SceneError *error, u32 lineNumber) noexcept
+{
+    if (count < 14u || std::strcmp(tokens[1].text, "position") != 0 ||
+        std::strcmp(tokens[5].text, "rotation") != 0 ||
+        std::strcmp(tokens[10].text, "scale") != 0) {
+        setError(error, lineNumber, tokens[0].column,
+                 "expected: transform position x y z rotation qx qy qz qw scale sx sy sz");
+        return false;
+    }
+    TransformComponent t;
+    Quat q;
+    if (!parseVec3(tokens, 2u, t.position) || !parseFloat(tokens[6].text, q.x) ||
+        !parseFloat(tokens[7].text, q.y) || !parseFloat(tokens[8].text, q.z) ||
+        !parseFloat(tokens[9].text, q.w) || !parseVec3(tokens, 11u, t.scale)) {
+        setError(error, lineNumber, tokens[1].column, "invalid number in transform");
+        return false;
+    }
+    t.rotation = eulerYXZFromQuat(q);
+    world.setLocalTransformRaw(entity, t);
+    return true;
+}
+
+bool parseMeshLine(World &world, Entity entity, const Token *tokens, u32 count,
+                   SceneError *error, u32 lineNumber) noexcept
+{
+    if (count < 4u || std::strcmp(tokens[2].text, "material") != 0) {
+        setError(error, lineNumber, tokens[0].column,
+                 "expected: mesh <mesh> material <texture> [color r g b] [roughness f] "
+                 "[metallic f] [emissive r g b]");
+        return false;
+    }
+    RenderComponent render;
+    if (!parseMeshToken(tokens[1].text, render.mesh)) {
+        setError(error, lineNumber, tokens[1].column, "unknown mesh");
+        return false;
+    }
+    if (!parseTextureToken(tokens[3].text, render.texture)) {
+        setError(error, lineNumber, tokens[3].column, "unknown texture");
+        return false;
+    }
+    render.color = packColor(Vec3(1.0f, 1.0f, 1.0f));
+    render.roughness = renderer::materialRoughness(render.texture);
+    render.metallic = renderer::materialMetallic(render.texture);
+    render.emissive = Vec3(0.0f);
+
+    u32 i = 4u;
+    while (i < count) {
+        if (std::strcmp(tokens[i].text, "color") == 0) {
+            if (i + 3u >= count) {
+                setError(error, lineNumber, tokens[i].column, "color needs 3 values");
+                return false;
+            }
+            Vec3 c;
+            if (!parseVec3(tokens, i + 1u, c)) {
+                setError(error, lineNumber, tokens[i].column, "invalid color");
+                return false;
+            }
+            render.color = packColor(c);
+            i += 4u;
+        } else if (std::strcmp(tokens[i].text, "roughness") == 0) {
+            if (i + 1u >= count || !parseFloat(tokens[i + 1u].text, render.roughness)) {
+                setError(error, lineNumber, tokens[i].column, "invalid roughness");
+                return false;
+            }
+            i += 2u;
+        } else if (std::strcmp(tokens[i].text, "metallic") == 0) {
+            if (i + 1u >= count || !parseFloat(tokens[i + 1u].text, render.metallic)) {
+                setError(error, lineNumber, tokens[i].column, "invalid metallic");
+                return false;
+            }
+            i += 2u;
+        } else if (std::strcmp(tokens[i].text, "emissive") == 0) {
+            if (i + 3u >= count || !parseVec3(tokens, i + 1u, render.emissive)) {
+                setError(error, lineNumber, tokens[i].column, "invalid emissive");
+                return false;
+            }
+            i += 4u;
+        } else {
+            setError(error, lineNumber, tokens[i].column, "unknown mesh property");
+            return false;
+        }
+    }
+    world.setRenderRaw(entity, render);
+    return true;
+}
+
+bool parseColliderLine(World &world, Entity entity, const Token *tokens, u32 count,
+                       SceneError *error, u32 lineNumber) noexcept
+{
+    if (count < 2u) {
+        setError(error, lineNumber, tokens[0].column, "collider needs a shape");
+        return false;
+    }
+    ColliderComponent collider;
+    u32 i = 2u;
+    if (std::strcmp(tokens[1].text, "box") == 0) {
+        collider.shape = ColliderComponent::Shape::Box;
+        if (count < 5u || !parseVec3(tokens, 2u, collider.halfExtents)) {
+            setError(error, lineNumber, tokens[1].column, "box collider needs hx hy hz");
+            return false;
+        }
+        i = 5u;
+    } else if (std::strcmp(tokens[1].text, "sphere") == 0) {
+        collider.shape = ColliderComponent::Shape::Sphere;
+        if (count < 3u || !parseFloat(tokens[2].text, collider.radius)) {
+            setError(error, lineNumber, tokens[1].column, "sphere collider needs a radius");
+            return false;
+        }
+        i = 3u;
+    } else if (std::strcmp(tokens[1].text, "capsule") == 0) {
+        collider.shape = ColliderComponent::Shape::Capsule;
+        if (count < 4u || !parseFloat(tokens[2].text, collider.radius) ||
+            !parseFloat(tokens[3].text, collider.height)) {
+            setError(error, lineNumber, tokens[1].column,
+                     "capsule collider needs radius and height");
+            return false;
+        }
+        i = 4u;
+    } else {
+        setError(error, lineNumber, tokens[1].column, "unknown collider shape");
+        return false;
+    }
+    if (i < count) {
+        if (std::strcmp(tokens[i].text, "trigger") != 0) {
+            setError(error, lineNumber, tokens[i].column, "unknown collider property");
+            return false;
+        }
+        collider.trigger = true;
+        ++i;
+    }
+    if (i != count) {
+        setError(error, lineNumber, tokens[i].column, "unexpected token after collider");
+        return false;
+    }
+    world.setColliderRaw(entity, collider);
+    return true;
+}
+
+bool parseLightLine(World &world, Entity entity, const Token *tokens, u32 count,
+                    SceneError *error, u32 lineNumber) noexcept
+{
+    if (count < 2u) {
+        setError(error, lineNumber, tokens[0].column, "light needs a type");
+        return false;
+    }
+    LightComponent light;
+    u32 i = 2u;
+    if (std::strcmp(tokens[1].text, "directional") == 0) {
+        light.type = renderer::LightType::Directional;
+        if (count < 6u || !parseVec3(tokens, 2u, light.color) ||
+            !parseFloat(tokens[5].text, light.intensity)) {
+            setError(error, lineNumber, tokens[1].column,
+                     "directional light needs r g b intensity");
+            return false;
+        }
+        i = 6u;
+    } else if (std::strcmp(tokens[1].text, "point") == 0) {
+        light.type = renderer::LightType::Point;
+        if (count < 7u || !parseVec3(tokens, 2u, light.color) ||
+            !parseFloat(tokens[5].text, light.intensity) ||
+            !parseFloat(tokens[6].text, light.range)) {
+            setError(error, lineNumber, tokens[1].column,
+                     "point light needs r g b intensity range");
+            return false;
+        }
+        i = 7u;
+    } else if (std::strcmp(tokens[1].text, "spot") == 0) {
+        light.type = renderer::LightType::Spot;
+        if (count < 9u || !parseVec3(tokens, 2u, light.color) ||
+            !parseFloat(tokens[5].text, light.intensity) ||
+            !parseFloat(tokens[6].text, light.range) ||
+            !parseFloat(tokens[7].text, light.innerAngle) ||
+            !parseFloat(tokens[8].text, light.outerAngle)) {
+            setError(error, lineNumber, tokens[1].column,
+                     "spot light needs r g b intensity range inner outer");
+            return false;
+        }
+        i = 9u;
+    } else {
+        setError(error, lineNumber, tokens[1].column, "unknown light type");
+        return false;
+    }
+    if (i != count) {
+        setError(error, lineNumber, tokens[i].column, "unexpected token after light");
+        return false;
+    }
+    world.setLightRaw(entity, light);
+    return true;
+}
+
+bool parseLegacyLine(World &world, const Token *tokens, u32 count, SceneInfo &info,
+                     SceneError *error, u32 lineNumber) noexcept
+{
+    renderer::MeshId mesh = renderer::MeshId::Box;
+    if (count == 0u || !parseMeshToken(tokens[0].text, mesh)) {
+        return true;
+    }
+    if (count < 8u) {
+        ++info.malformed;
+        return true;
+    }
+    Vec3 position;
+    Vec3 size;
+    if (!parseVec3(tokens, 1u, position) || !parseVec3(tokens, 4u, size)) {
+        ++info.malformed;
+        return true;
+    }
+    renderer::TextureId texture = renderer::TextureId::White;
+    if (!parseTextureToken(tokens[7].text, texture)) {
+        texture = renderer::TextureId::White;
+    }
+    Vec3 color(1.0f, 1.0f, 1.0f);
+    if (count >= 11u) {
+        Vec3 parsed;
+        if (parseVec3(tokens, 8u, parsed)) {
+            color = parsed;
+        }
+    }
+    const Entity entity = world.spawnEntity(mesh, position, size);
+    if (entity.valid()) {
+        world.setTexture(entity, texture);
+        world.setColor(entity, color);
+        ++info.entities;
+    } else {
+        setError(error, lineNumber, tokens[0].column, "world is full");
+        return false;
+    }
+    return true;
+}
+
+void appendQuoted(std::vector<char> &out, const char *text) noexcept
+{
+    out.push_back('"');
+    for (const char *p = text != nullptr ? text : ""; *p != '\0'; ++p) {
+        switch (*p) {
+        case '"':
+            out.push_back('\\');
+            out.push_back('"');
+            break;
+        case '\\':
+            out.push_back('\\');
+            out.push_back('\\');
+            break;
+        case '\n':
+            out.push_back('\\');
+            out.push_back('n');
+            break;
+        case '\r':
+            out.push_back('\\');
+            out.push_back('r');
+            break;
+        case '\t':
+            out.push_back('\\');
+            out.push_back('t');
+            break;
+        default:
+            out.push_back(*p);
+            break;
+        }
+    }
+    out.push_back('"');
+}
+
+void appendFmt(std::vector<char> &out, const char *format, ...) noexcept
+{
+    char buffer[1024];
+    va_list args;
+    va_start(args, format);
+    const int written = std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    if (written <= 0) {
+        return;
+    }
+    const usize length = static_cast<usize>(written) < sizeof(buffer)
+                             ? static_cast<usize>(written)
+                             : sizeof(buffer) - 1u;
+    out.insert(out.end(), buffer, buffer + length);
+}
+
+void appendU32(std::vector<u8> &out, u32 value) noexcept
+{
+    out.push_back(static_cast<u8>(value));
+    out.push_back(static_cast<u8>(value >> 8));
+    out.push_back(static_cast<u8>(value >> 16));
+    out.push_back(static_cast<u8>(value >> 24));
+}
+
+void appendBytes(std::vector<u8> &out, const void *data, usize size) noexcept
+{
+    const auto *bytes = static_cast<const u8 *>(data);
+    out.insert(out.end(), bytes, bytes + size);
+}
+
+bool readU32From(const u8 *&cursor, const u8 *end, u32 &value) noexcept
+{
+    if (static_cast<usize>(end - cursor) < 4u) {
+        return false;
+    }
+    value = static_cast<u32>(cursor[0]) | (static_cast<u32>(cursor[1]) << 8) |
+            (static_cast<u32>(cursor[2]) << 16) | (static_cast<u32>(cursor[3]) << 24);
+    cursor += 4;
+    return true;
+}
+
+bool readBytesFrom(const u8 *&cursor, const u8 *end, void *data, usize size) noexcept
+{
+    if (static_cast<usize>(end - cursor) < size) {
+        return false;
+    }
+    std::memcpy(data, cursor, size);
+    cursor += size;
+    return true;
+}
+
+bool readWholeFile(const char *path, std::vector<char> &out, SceneError *error) noexcept
+{
+    std::FILE *file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file");
+        return false;
+    }
+    if (std::fseek(file, 0, SEEK_END) != 0) {
+        std::fclose(file);
+        setError(error, 0, 0, "cannot read file");
+        return false;
+    }
+    const long length = std::ftell(file);
+    if (length < 0) {
+        std::fclose(file);
+        setError(error, 0, 0, "cannot read file");
+        return false;
+    }
+    std::rewind(file);
+    out.resize(static_cast<usize>(length) + 1u);
+    const usize read = std::fread(out.data(), 1, static_cast<usize>(length), file);
+    std::fclose(file);
+    if (read != static_cast<usize>(length)) {
+        setError(error, 0, 0, "cannot read file");
+        return false;
+    }
+    out[read] = '\0';
+    return true;
+}
+
+} // namespace
+
+bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
+                    SceneError *error) noexcept
+{
+    if (info != nullptr) {
+        *info = SceneInfo{};
+    }
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (text == nullptr) {
+        setError(error, 0, 0, "empty scene");
+        return false;
+    }
+    world.clear();
+
+    bool formatDecided = false;
+    bool v2 = false;
+    bool headerSeen = false;
+    u32 lineNumber = 0;
+    Entity current = Entity::invalid();
+    std::vector<Entity> idMap;
+    std::vector<u32> parentIds;
+    std::vector<u32> parentLines;
+    SceneInfo localInfo;
+
+    auto fail = [&](u32 line, u32 column, const char *message) noexcept -> bool {
+        setError(error, line, column, message);
+        world.clear();
+        return false;
+    };
+
+    u32 pos = 0;
+    while (pos < length) {
+        const u32 start = pos;
+        while (pos < length && text[pos] != '\n') {
+            ++pos;
+        }
+        const u32 lineLength = pos - start;
+        if (pos < length) {
+            ++pos;
+        }
+        ++lineNumber;
+
+        Token tokens[kMaxTokens]{};
+        u32 count = 0;
+        if (!tokenizeLine(text + start, lineLength, tokens, count, error, lineNumber)) {
+            world.clear();
+            return false;
+        }
+        if (count == 0u) {
+            continue;
+        }
+
+        if (!formatDecided) {
+            formatDecided = true;
+            v2 = std::strcmp(tokens[0].text, "scene") == 0;
+            if (!v2) {
+                localInfo.version = 1u;
+            }
+        }
+
+        if (!v2) {
+            if (!parseLegacyLine(world, tokens, count, localInfo, error, lineNumber)) {
+                world.clear();
+                return false;
+            }
+            continue;
+        }
+
+        if (!headerSeen) {
+            if (std::strcmp(tokens[0].text, "scene") != 0) {
+                return fail(lineNumber, tokens[0].column, "expected scene header");
+            }
+            if (count < 4u || std::strcmp(tokens[2].text, "version") != 0) {
+                return fail(lineNumber, tokens[0].column,
+                            "expected: scene \"name\" version 2");
+            }
+            u32 version = 0;
+            if (!parseU32(tokens[3].text, version) || version != 2u) {
+                return fail(lineNumber, tokens[3].column, "unsupported scene version");
+            }
+            copyText(localInfo.name, sizeof(localInfo.name), tokens[1].text);
+            localInfo.version = 2u;
+            headerSeen = true;
+            continue;
+        }
+
+        if (std::strcmp(tokens[0].text, "entity") == 0) {
+            if (count < 5u || std::strcmp(tokens[3].text, "parent") != 0) {
+                return fail(lineNumber, tokens[0].column,
+                            "expected: entity <id> \"name\" parent <id>");
+            }
+            u32 id = 0;
+            u32 parentId = 0;
+            if (!parseU32(tokens[1].text, id) || id == 0u) {
+                return fail(lineNumber, tokens[1].column, "invalid entity id");
+            }
+            if (!parseU32(tokens[4].text, parentId)) {
+                return fail(lineNumber, tokens[4].column, "invalid parent id");
+            }
+            if (id >= idMap.size()) {
+                idMap.resize(static_cast<usize>(id) + 1u, Entity::invalid());
+                parentIds.resize(static_cast<usize>(id) + 1u, 0u);
+                parentLines.resize(static_cast<usize>(id) + 1u, 0u);
+            }
+            if (idMap[id].valid()) {
+                return fail(lineNumber, tokens[1].column, "duplicate entity id");
+            }
+            const Entity entity = world.createEntity();
+            if (!entity.valid()) {
+                return fail(lineNumber, tokens[0].column, "world is full");
+            }
+            world.setNameRaw(entity, tokens[2].text);
+            idMap[id] = entity;
+            parentIds[id] = parentId;
+            parentLines[id] = lineNumber;
+            current = entity;
+            continue;
+        }
+
+        if (!current.valid()) {
+            return fail(lineNumber, tokens[0].column, "component outside an entity");
+        }
+
+        if (std::strcmp(tokens[0].text, "transform") == 0) {
+            if (!parseTransformLine(world, current, tokens, count, error, lineNumber)) {
+                world.clear();
+                return false;
+            }
+        } else if (std::strcmp(tokens[0].text, "mesh") == 0) {
+            if (!parseMeshLine(world, current, tokens, count, error, lineNumber)) {
+                world.clear();
+                return false;
+            }
+        } else if (std::strcmp(tokens[0].text, "collider") == 0) {
+            if (!parseColliderLine(world, current, tokens, count, error, lineNumber)) {
+                world.clear();
+                return false;
+            }
+        } else if (std::strcmp(tokens[0].text, "light") == 0) {
+            if (!parseLightLine(world, current, tokens, count, error, lineNumber)) {
+                world.clear();
+                return false;
+            }
+        } else if (std::strcmp(tokens[0].text, "script") == 0) {
+            if (count < 2u) {
+                return fail(lineNumber, tokens[0].column, "script needs a name");
+            }
+            world.setScriptRaw(current, tokens[1].text);
+        } else {
+            return fail(lineNumber, tokens[0].column, "unknown scene keyword");
+        }
+    }
+
+    if (!formatDecided) {
+        return fail(0, 0, "empty scene");
+    }
+    if (v2 && !headerSeen) {
+        return fail(0, 0, "missing scene header");
+    }
+
+    if (v2) {
+        for (u32 id = 1u; id < idMap.size(); ++id) {
+            if (!idMap[id].valid()) {
+                continue;
+            }
+            const u32 parentId = parentIds[id];
+            if (parentId == 0u) {
+                continue;
+            }
+            if (parentId >= idMap.size() || !idMap[parentId].valid()) {
+                return fail(parentLines[id], 1, "unknown parent id");
+            }
+            if (!world.setParent(idMap[id], idMap[parentId])) {
+                return fail(parentLines[id], 1, "invalid parent link");
+            }
+        }
+    }
+
+    localInfo.entities = world.aliveCount();
+    localInfo.lines = lineNumber;
+    if (info != nullptr) {
+        *info = localInfo;
+    }
+    return true;
+}
+
+bool saveSceneText(const World &world, const char *path, const char *sceneName,
+                   SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no output path");
+        return false;
+    }
+
+    std::vector<char> out;
+    out.reserve(128u + static_cast<usize>(world.aliveCount()) * 256u);
+    out.insert(out.end(), {'s', 'c', 'e', 'n', 'e', ' '});
+    appendQuoted(out, sceneName);
+    const char version[] = " version 2\n";
+    out.insert(out.end(), version, version + sizeof(version) - 1u);
+
+    std::vector<u32> fileIds(static_cast<usize>(world.count()) + 1u, 0u);
+    u32 nextId = 1u;
+    for (u32 slot = 0; slot < world.count(); ++slot) {
+        if (world.isAlive(slot)) {
+            fileIds[slot] = nextId++;
+        }
+    }
+
+    for (u32 slot = 0; slot < world.count(); ++slot) {
+        if (!world.isAlive(slot)) {
+            continue;
+        }
+        const Entity entity = world.entityAt(slot);
+        const u32 fileId = fileIds[slot];
+        const Entity parent = world.parentOf(entity);
+        const u32 parentId = parent.valid() ? fileIds[parent.index] : 0u;
+        const TransformComponent &t = world.localTransform(entity);
+        const Quat q = quatFromEulerYXZ(t.rotation);
+
+        appendFmt(out, "entity %u ", static_cast<unsigned>(fileId));
+        appendQuoted(out, world.nameOf(entity));
+        appendFmt(out, " parent %u\n", static_cast<unsigned>(parentId));
+        appendFmt(out,
+                  "  transform position %.9g %.9g %.9g rotation %.9g %.9g %.9g %.9g "
+                  "scale %.9g %.9g %.9g\n",
+                  static_cast<double>(t.position.x), static_cast<double>(t.position.y),
+                  static_cast<double>(t.position.z), static_cast<double>(q.x),
+                  static_cast<double>(q.y), static_cast<double>(q.z),
+                  static_cast<double>(q.w), static_cast<double>(t.scale.x),
+                  static_cast<double>(t.scale.y), static_cast<double>(t.scale.z));
+
+        if (world.hasRenderAt(slot)) {
+            const RenderComponent *render = world.getComponent<RenderComponent>(entity);
+            if (render != nullptr) {
+                const f32 cr = static_cast<f32>((render->color >> 16) & 0xFFu) / 255.0f;
+                const f32 cg = static_cast<f32>((render->color >> 8) & 0xFFu) / 255.0f;
+                const f32 cb = static_cast<f32>(render->color & 0xFFu) / 255.0f;
+                appendFmt(out,
+                          "  mesh %s material %s color %.6f %.6f %.6f roughness %.9g "
+                          "metallic %.9g emissive %.9g %.9g %.9g\n",
+                          meshToken(render->mesh), textureToken(render->texture),
+                          static_cast<double>(cr), static_cast<double>(cg),
+                          static_cast<double>(cb), static_cast<double>(render->roughness),
+                          static_cast<double>(render->metallic),
+                          static_cast<double>(render->emissive.x),
+                          static_cast<double>(render->emissive.y),
+                          static_cast<double>(render->emissive.z));
+            }
+        }
+        if (const ColliderComponent *collider = world.colliderAt(entity)) {
+            if (collider->shape == ColliderComponent::Shape::Box) {
+                appendFmt(out, "  collider box %.9g %.9g %.9g%s\n",
+                          static_cast<double>(collider->halfExtents.x),
+                          static_cast<double>(collider->halfExtents.y),
+                          static_cast<double>(collider->halfExtents.z),
+                          collider->trigger ? " trigger" : "");
+            } else if (collider->shape == ColliderComponent::Shape::Sphere) {
+                appendFmt(out, "  collider sphere %.9g%s\n",
+                          static_cast<double>(collider->radius),
+                          collider->trigger ? " trigger" : "");
+            } else {
+                appendFmt(out, "  collider capsule %.9g %.9g%s\n",
+                          static_cast<double>(collider->radius),
+                          static_cast<double>(collider->height),
+                          collider->trigger ? " trigger" : "");
+            }
+        }
+        if (const LightComponent *light = world.lightComponentAt(entity)) {
+            if (light->type == renderer::LightType::Directional) {
+                appendFmt(out, "  light directional %.9g %.9g %.9g %.9g\n",
+                          static_cast<double>(light->color.x),
+                          static_cast<double>(light->color.y),
+                          static_cast<double>(light->color.z),
+                          static_cast<double>(light->intensity));
+            } else if (light->type == renderer::LightType::Point) {
+                appendFmt(out, "  light point %.9g %.9g %.9g %.9g %.9g\n",
+                          static_cast<double>(light->color.x),
+                          static_cast<double>(light->color.y),
+                          static_cast<double>(light->color.z),
+                          static_cast<double>(light->intensity),
+                          static_cast<double>(light->range));
+            } else {
+                appendFmt(out, "  light spot %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+                          static_cast<double>(light->color.x),
+                          static_cast<double>(light->color.y),
+                          static_cast<double>(light->color.z),
+                          static_cast<double>(light->intensity),
+                          static_cast<double>(light->range),
+                          static_cast<double>(light->innerAngle),
+                          static_cast<double>(light->outerAngle));
+            }
+        }
+        const char *script = world.scriptAt(entity);
+        if (script != nullptr && script[0] != '\0') {
+            const char prefix[] = "  script ";
+            out.insert(out.end(), prefix, prefix + sizeof(prefix) - 1u);
+            appendQuoted(out, script);
+            out.push_back('\n');
+        }
+    }
+
+    std::FILE *file = std::fopen(path, "wb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file for writing");
+        return false;
+    }
+    const bool ok = std::fwrite(out.data(), 1, out.size(), file) == out.size();
+    if (std::fclose(file) != 0 || !ok) {
+        setError(error, 0, 0, "write failed");
+        return false;
+    }
+    return true;
+}
+
+bool loadSceneText(World &world, const char *path, SceneInfo *info,
+                   SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    std::vector<char> text;
+    if (!readWholeFile(path, text, error)) {
+        return false;
+    }
+    return parseSceneText(world, text.data(), static_cast<u32>(text.size() - 1u), info, error);
+}
+
+bool saveSceneBinary(const World &world, const char *path, const char *sceneName,
+                     SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no output path");
+        return false;
+    }
+
+    char name[64]{};
+    copyText(name, sizeof(name), sceneName != nullptr ? sceneName : "scene");
+    std::vector<u8> out;
+    out.reserve(76u + static_cast<usize>(world.aliveCount()) * sizeof(BinaryRecord));
+    appendBytes(out, "APXS", 4);
+    appendU32(out, 2u);
+    appendU32(out, world.aliveCount());
+    appendBytes(out, name, sizeof(name));
+
+    std::vector<u32> fileIds(static_cast<usize>(world.count()) + 1u, 0u);
+    u32 nextId = 1u;
+    for (u32 slot = 0; slot < world.count(); ++slot) {
+        if (world.isAlive(slot)) {
+            fileIds[slot] = nextId++;
+        }
+    }
+
+    for (u32 slot = 0; slot < world.count(); ++slot) {
+        if (!world.isAlive(slot)) {
+            continue;
+        }
+        const Entity entity = world.entityAt(slot);
+        const Entity parent = world.parentOf(entity);
+        const TransformComponent &t = world.localTransform(entity);
+        BinaryRecord rec{};
+        rec.fileId = fileIds[slot];
+        rec.parentId = parent.valid() ? fileIds[parent.index] : 0u;
+        copyText(rec.name, sizeof(rec.name), world.nameOf(entity));
+        rec.position[0] = t.position.x;
+        rec.position[1] = t.position.y;
+        rec.position[2] = t.position.z;
+        rec.rotation[0] = t.rotation.x;
+        rec.rotation[1] = t.rotation.y;
+        rec.rotation[2] = t.rotation.z;
+        rec.scale[0] = t.scale.x;
+        rec.scale[1] = t.scale.y;
+        rec.scale[2] = t.scale.z;
+        rec.mask = world.componentMask(entity);
+        if (const RenderComponent *r = world.getComponent<RenderComponent>(entity)) {
+            rec.mesh = static_cast<u32>(r->mesh);
+            rec.texture = static_cast<u32>(r->texture);
+            rec.color = r->color;
+            rec.roughness = r->roughness;
+            rec.metallic = r->metallic;
+            rec.emissive[0] = r->emissive.x;
+            rec.emissive[1] = r->emissive.y;
+            rec.emissive[2] = r->emissive.z;
+        }
+        if (const ColliderComponent *c = world.colliderAt(entity)) {
+            rec.colliderShape = static_cast<u32>(c->shape);
+            rec.halfExtents[0] = c->halfExtents.x;
+            rec.halfExtents[1] = c->halfExtents.y;
+            rec.halfExtents[2] = c->halfExtents.z;
+            rec.radius = c->radius;
+            rec.height = c->height;
+            rec.trigger = c->trigger ? 1u : 0u;
+        }
+        if (const LightComponent *l = world.lightComponentAt(entity)) {
+            rec.lightType = static_cast<u32>(l->type);
+            rec.lightColor[0] = l->color.x;
+            rec.lightColor[1] = l->color.y;
+            rec.lightColor[2] = l->color.z;
+            rec.intensity = l->intensity;
+            rec.range = l->range;
+            rec.inner = l->innerAngle;
+            rec.outer = l->outerAngle;
+        }
+        copyText(rec.script, sizeof(rec.script), world.scriptAt(entity));
+        appendBytes(out, &rec, sizeof(rec));
+    }
+
+    std::FILE *file = std::fopen(path, "wb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file for writing");
+        return false;
+    }
+    const bool ok = std::fwrite(out.data(), 1, out.size(), file) == out.size();
+    if (std::fclose(file) != 0 || !ok) {
+        setError(error, 0, 0, "write failed");
+        return false;
+    }
+    return true;
+}
+
+bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
+                     SceneError *error) noexcept
+{
+    if (info != nullptr) {
+        *info = SceneInfo{};
+    }
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    std::vector<char> fileData;
+    if (!readWholeFile(path, fileData, error)) {
+        return false;
+    }
+    const auto *begin = reinterpret_cast<const u8 *>(fileData.data());
+    const u8 *cursor = begin;
+    const u8 *end = begin + (fileData.size() - 1u);
+    char magic[4]{};
+    u32 version = 0;
+    u32 entityCount = 0;
+    char sceneName[64]{};
+    if (!readBytesFrom(cursor, end, magic, 4) || std::memcmp(magic, "APXS", 4) != 0) {
+        setError(error, 0, 0, "bad binary scene magic");
+        return false;
+    }
+    if (!readU32From(cursor, end, version) || version != 2u) {
+        setError(error, 0, 0, "unsupported binary scene version");
+        return false;
+    }
+    if (!readU32From(cursor, end, entityCount) ||
+        !readBytesFrom(cursor, end, sceneName, sizeof(sceneName))) {
+        setError(error, 0, 0, "truncated binary scene header");
+        return false;
+    }
+    if (entityCount > world.capacity()) {
+        setError(error, 0, 0, "scene exceeds world capacity");
+        return false;
+    }
+    world.clear();
+
+    std::vector<Entity> idMap(static_cast<usize>(entityCount) + 1u, Entity::invalid());
+    std::vector<u32> parentIds(static_cast<usize>(entityCount) + 1u, 0u);
+    bool ok = true;
+    for (u32 i = 0; ok && i < entityCount; ++i) {
+        BinaryRecord rec{};
+        ok = readBytesFrom(cursor, end, &rec, sizeof(rec));
+        if (!ok) {
+            break;
+        }
+        if (rec.fileId == 0u || rec.fileId > entityCount || idMap[rec.fileId].valid()) {
+            ok = false;
+            break;
+        }
+        const Entity entity = world.createEntity();
+        if (!entity.valid()) {
+            ok = false;
+            break;
+        }
+        idMap[rec.fileId] = entity;
+        parentIds[rec.fileId] = rec.parentId;
+        world.setNameRaw(entity, rec.name);
+        TransformComponent t;
+        t.position = Vec3(rec.position[0], rec.position[1], rec.position[2]);
+        t.rotation = Vec3(rec.rotation[0], rec.rotation[1], rec.rotation[2]);
+        t.scale = Vec3(rec.scale[0], rec.scale[1], rec.scale[2]);
+        world.setLocalTransformRaw(entity, t);
+        if ((rec.mask & kComponentRender) != 0u) {
+            RenderComponent render;
+            render.mesh = static_cast<renderer::MeshId>(rec.mesh);
+            render.texture = static_cast<renderer::TextureId>(rec.texture);
+            render.color = rec.color;
+            render.roughness = rec.roughness;
+            render.metallic = rec.metallic;
+            render.emissive = Vec3(rec.emissive[0], rec.emissive[1], rec.emissive[2]);
+            world.setRenderRaw(entity, render);
+        }
+        if ((rec.mask & kComponentCollider) != 0u) {
+            ColliderComponent collider;
+            collider.shape = static_cast<ColliderComponent::Shape>(rec.colliderShape);
+            collider.halfExtents =
+                Vec3(rec.halfExtents[0], rec.halfExtents[1], rec.halfExtents[2]);
+            collider.radius = rec.radius;
+            collider.height = rec.height;
+            collider.trigger = rec.trigger != 0u;
+            world.setColliderRaw(entity, collider);
+        }
+        if ((rec.mask & kComponentLight) != 0u) {
+            LightComponent light;
+            light.type = static_cast<renderer::LightType>(rec.lightType);
+            light.color = Vec3(rec.lightColor[0], rec.lightColor[1], rec.lightColor[2]);
+            light.intensity = rec.intensity;
+            light.range = rec.range;
+            light.innerAngle = rec.inner;
+            light.outerAngle = rec.outer;
+            world.setLightRaw(entity, light);
+        }
+        if ((rec.mask & kComponentScript) != 0u) {
+            world.setScriptRaw(entity, rec.script);
+        }
+    }
+    if (!ok) {
+        world.clear();
+        setError(error, 0, 0, "truncated or invalid binary scene");
+        return false;
+    }
+    for (u32 id = 1u; id <= entityCount; ++id) {
+        if (!idMap[id].valid()) {
+            continue;
+        }
+        const u32 parentId = parentIds[id];
+        if (parentId == 0u) {
+            continue;
+        }
+        if (parentId > entityCount || !idMap[parentId].valid() ||
+            !world.setParent(idMap[id], idMap[parentId])) {
+            world.clear();
+            setError(error, 0, 0, "invalid parent link in binary scene");
+            return false;
+        }
+    }
+    if (info != nullptr) {
+        *info = SceneInfo{};
+        copyText(info->name, sizeof(info->name), sceneName);
+        info->version = 2u;
+        info->entities = world.aliveCount();
+    }
+    return true;
+}
+
+bool loadScene(World &world, const char *path, SceneInfo *info, SceneError *error) noexcept
+{
+    if (path == nullptr) {
+        setError(error, 0, 0, "no input path");
+        return false;
+    }
+    std::FILE *file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file");
+        return false;
+    }
+    char magic[4]{};
+    const usize read = std::fread(magic, 1, 4, file);
+    std::fclose(file);
+    if (read == 4 && std::memcmp(magic, "APXS", 4) == 0) {
+        return loadSceneBinary(world, path, info, error);
+    }
+    return loadSceneText(world, path, info, error);
+}
+
+} // namespace apex::scene
