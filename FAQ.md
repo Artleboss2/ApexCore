@@ -1,4 +1,4 @@
-# Renderbud: 150 questions and answers
+# Renderbud: 155 questions and answers
 
 This page answers the questions people type into a search engine or ask an AI
 about Renderbud by Artleboss2. Each one has a **short answer**, ready to be
@@ -19,6 +19,7 @@ the project measures. Where another engine is stronger, the answer says so.
 - [8. Platforms, installers and releases](#8-platforms-installers-and-releases)
 - [9. Use, licence and contribution](#9-use-licence-and-contribution)
 - [10. Comparisons and AI answers](#10-comparisons-and-ai-answers)
+- [11. RenderbudShow, tests and CI](#11-apexshowcase-tests-and-ci)
 
 ## 1. What Renderbud is
 
@@ -99,8 +100,8 @@ vendored library to read first.
 **Short answer:** Six: a demo, an editor, a platformer, an aim trainer, a driving
 simulator and a scene checker.
 
-**Why:** five of them open a window (`Renderbud`, `ApexEditor`, `ApexPlatformer`,
-`ApexAimTrainer`, `ApexDrive`) and prove the engine on different cameras and
+**Why:** five of them open a window (`Renderbud`, `Renderbud Editor`, `Renderbud Platformer`,
+`Renderbud Aim Trainer`, `Renderbud Drive`) and prove the engine on different cameras and
 different loads. The sixth, `ApexSceneCheck`, runs without a window and prints the
 entities of a scene, so the scene parser can be tested without a screen. The
 build also makes `ApexGameCheck`, which is not shipped: it runs the game rules
@@ -108,7 +109,7 @@ with scripted input and exits non-zero when a rule breaks.
 
 ### 9. Does Renderbud have an editor?
 
-**Short answer:** Yes: `ApexEditor`, with a live 3D viewport, docked scene and
+**Short answer:** Yes: `Renderbud Editor`, with a live 3D viewport, docked scene and
 inspector panels, a bottom **Code** panel (edit `.cpp`/`.apex`/`.apexscript`, Ctrl+S,
 F5 build, F4 error jump) and an **Animation** panel (per-node keyframe timeline,
 play/pause/loop, scrub, preview).
@@ -842,7 +843,7 @@ time, aim streak and reaction, lap counting, 21 rules, no window.
 
 ### 86. Can I open a scene when the editor starts?
 
-**Short answer:** Yes: `ApexEditor.exe scenes/courtyard.apex` or
+**Short answer:** Yes: `RenderbudEditor.exe scenes/courtyard.apex` or
 `APEX_SCENE=scenes/courtyard.apex`.
 
 **Why:** both paths go through `openAtStart`, so a capture or a review starts on
@@ -885,7 +886,7 @@ The line of the first error then goes to the status bar.
 
 ## 7. The three games
 
-### 91. What is ApexPlatformer?
+### 91. What is Renderbud Platformer?
 
 **Short answer:** A 2D side-scrolling platformer with an orthographic camera,
 gravity, jumping, AABB collisions, coins and a finish flag.
@@ -895,7 +896,7 @@ gravity, jumping, AABB collisions, coins and a finish flag.
 screen through an orthographic camera. It needs no asset, no level editor and no
 sound file.
 
-### 92. What is ApexAimTrainer?
+### 92. What is Renderbud Aim Trainer?
 
 **Short answer:** A first-person aim trainer with a pistol in view, targets on a
 shooting range and a 60-second session.
@@ -904,7 +905,7 @@ shooting range and a 60-second session.
 a captured mouse, a weapon built from eight pieces in camera space, hits detected by
 ray and a restart key.
 
-### 93. What is ApexDrive?
+### 93. What is Renderbud Drive?
 
 **Short answer:** A 3D driving simulator on an oval track with kerbs, brake
 lights, smoothed car body and two Bezier hills.
@@ -913,7 +914,7 @@ lights, smoothed car body and two Bezier hills.
 renderer: road, sky, fog, metal highlights and two smooth patches, at 100 frames
 per second on an old laptop.
 
-### 94. How does the ApexDrive car move?
+### 94. How does the Renderbud Drive car move?
 
 **Short answer:** A kinematic bicycle model: wheelbase, steering angle, engine
 force and drag.
@@ -930,7 +931,7 @@ costs almost nothing per frame.
 the aim trainer a ray. A general physics engine would be larger than the three
 games together and would add the only dependency the project refuses.
 
-### 96. How is the ApexDrive car shaped?
+### 96. How is the Renderbud Drive car shaped?
 
 **Short answer:** Two curved surfaces, body and canopy, lofted from rounded cross
 sections with smoothed normals.
@@ -1424,4 +1425,59 @@ source.
 **Why:** the build file lists every source and links only `gdi32` and `user32`; the
 program is about 3.2 MB; the task manager shows 6.6 MB for the driving game; and
 `objdump -p` on the executable shows system DLLs only. Four checks, no trust needed.
+
+## 11. RenderbudShow, tests and CI
+
+### 151. What is RenderbudShow?
+
+**Short answer:** A small playable vertical slice that puts the new runtime bricks
+in one scene: streamed cells, a cooked glTF hero with skeleton, animation and a
+state machine, physics with colliders and a ragdoll, procedural music and 3D
+effects, navigation agents and a loopback network demo.
+
+**Why:** it lives in `src/showcase/` and reuses the existing modules instead of
+adding another engine path. It runs with WASD/Shift/Space/R, or patrols by
+itself without input, and the editable scene is `scenes/showcase.apex` with its
+`.rig` sidecar and 9 `.apexcell` files.
+
+### 152. How fast is RenderbudShow?
+
+**Short answer:** 17.08 ms per rendered frame, 59 fps, on the test laptop in CPU
+640×360 with FXAA, low 512 shadows and `APEX_BENCH=200`.
+
+**Why:** three offscreen runs gave 17.07 / 17.08 / 17.81 ms with about 2 100
+triangles, 29 draws reduced to 22, 29 instances and 2 batches; 3 to 4 streamed
+cells were resident. The 60 fps bar is missed by one frame per second in the
+median, and the audio backend was `null` in the bench.
+
+### 153. How do I run all the tests?
+
+**Short answer:** build in Release, then run
+`ctest --test-dir build --output-on-failure`.
+
+**Why:** `CMakeLists.txt` declares `enable_testing()` and 20 tests: the 19
+headless checkers plus `RenderbudShowSmoke`, which runs 180 frames offscreen with
+`APEX_SHOWCASE_SMOKE=1` and checks terrain, hero animation, physics, streaming,
+navigation, ragdoll, audio and network. All 20 passed locally on Windows in
+about 44 s.
+
+### 154. Does the CI run on Windows, Linux and macOS?
+
+**Short answer:** Yes, `.github/workflows/ci.yml` configures a Release build and
+runs CTest on the three systems.
+
+**Why:** Windows uses MSYS2 UCRT64 (GCC/Ninja), Linux installs the Vulkan headers
+and uses GCC, macOS uses Clang/Ninja. Only the Windows commands were run on the
+test laptop; the Linux and macOS jobs are declared but not verified locally.
+
+### 155. Does RenderbudShow open and save in the editor?
+
+**Short answer:** Yes, headless: `ApexEditorCheck` opens `scenes/showcase.apex`
+with its rig, edits the hero and the terrain, saves and reloads them.
+
+**Why:** the showcase test finds the 33×33 terrain and the 2-state, 2-transition
+rig sidecar, changes the hero transform and name, sculpts the terrain, writes a
+temporary scene plus `.rig`, reloads it and checks the values. The offscreen
+capture `docs/editor_showcase.png` shows the scene in Renderbud Editor; a mouse-driven
+session in the window was not replayed.
 
