@@ -25,11 +25,14 @@ constexpr u32 kMaxPatchVertices = 16384;
 constexpr u32 kMaxPatchIndices = 49152;
 constexpr u32 kMaxRuntimeVertices = 16384;
 constexpr u32 kMaxRuntimeIndices = 49152;
+constexpr u32 kMaxTerrainVertices = 12288;
+constexpr u32 kMaxTerrainIndices = 49152;
 constexpr u32 kMaxSkinnedVertices = 8192;
 constexpr u32 kMaxSkinnedIndices = 24576;
 constexpr u32 kMaxVertices =
-    kMaxPatchVertices + kMaxRuntimeVertices + kMaxSkinnedVertices;
-constexpr u32 kMaxIndices = kMaxPatchIndices + kMaxRuntimeIndices + kMaxSkinnedIndices;
+    kMaxPatchVertices + kMaxRuntimeVertices + kMaxTerrainVertices + kMaxSkinnedVertices;
+constexpr u32 kMaxIndices =
+    kMaxPatchIndices + kMaxRuntimeIndices + kMaxTerrainIndices + kMaxSkinnedIndices;
 
 struct Builder {
     Vertex *vertices;
@@ -718,9 +721,13 @@ bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
     geometry.runtimeVertexCapacity = kMaxRuntimeVertices;
     geometry.runtimeIndexBase = kMaxPatchIndices;
     geometry.runtimeIndexCapacity = kMaxRuntimeIndices;
-    geometry.skinnedVertexBase = kMaxPatchVertices + kMaxRuntimeVertices;
+    geometry.terrainVertexBase = kMaxPatchVertices + kMaxRuntimeVertices;
+    geometry.terrainVertexCapacity = kMaxTerrainVertices;
+    geometry.terrainIndexBase = kMaxPatchIndices + kMaxRuntimeIndices;
+    geometry.terrainIndexCapacity = kMaxTerrainIndices;
+    geometry.skinnedVertexBase = kMaxPatchVertices + kMaxRuntimeVertices + kMaxTerrainVertices;
     geometry.skinnedVertexCapacity = kMaxSkinnedVertices;
-    geometry.skinnedIndexBase = kMaxPatchIndices + kMaxRuntimeIndices;
+    geometry.skinnedIndexBase = kMaxPatchIndices + kMaxRuntimeIndices + kMaxTerrainIndices;
     geometry.skinnedIndexCapacity = kMaxSkinnedIndices;
 
     Builder b{geometry.vertices, geometry.indices};
@@ -762,10 +769,25 @@ bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
     for (u32 mesh = 0; mesh < kMeshCount; ++mesh) {
         const MeshRange &range = geometry.meshes[mesh];
         f32 radius = 0.0f;
+        Vec3 mn(0.0f, 0.0f, 0.0f);
+        Vec3 mx(0.0f, 0.0f, 0.0f);
+        if (range.vertexCount > 0u) {
+            mn = geometry.vertices[range.firstVertex].position;
+            mx = mn;
+        }
         for (u32 i = 0; i < range.vertexCount; ++i) {
-            radius = std::fmax(radius, length(geometry.vertices[range.firstVertex + i].position));
+            const Vec3 &p = geometry.vertices[range.firstVertex + i].position;
+            radius = std::fmax(radius, length(p));
+            mn.x = p.x < mn.x ? p.x : mn.x;
+            mn.y = p.y < mn.y ? p.y : mn.y;
+            mn.z = p.z < mn.z ? p.z : mn.z;
+            mx.x = p.x > mx.x ? p.x : mx.x;
+            mx.y = p.y > mx.y ? p.y : mx.y;
+            mx.z = p.z > mx.z ? p.z : mx.z;
         }
         geometry.meshRadius[mesh] = radius;
+        geometry.meshBoundsMin[mesh] = mn;
+        geometry.meshBoundsMax[mesh] = mx;
     }
 
     return geometry.vertexCount < kMaxVertices && geometry.indexCount < kMaxIndices;
