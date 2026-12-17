@@ -11,6 +11,7 @@
 
 #include "core/arena.h"
 #include "core/world.h"
+#include "editor/EditorCode.h"
 #include "editor/EditorCommands.h"
 #include "editor/EditorDocument.h"
 #include "editor/EditorGizmo.h"
@@ -110,6 +111,52 @@ public:
     [[nodiscard]] bool gizmoDragging() const noexcept { return drag_.active; }
     [[nodiscard]] Vec3 selectionPivot() const noexcept;
 
+    // ---- Node animation (Animation panel) --------------------------------
+    [[nodiscard]] bool setNodeAnimation(NodeId id, const scene::AnimationComponent &animation);
+    [[nodiscard]] bool addAnimationClip(NodeId id, const char *name, f32 duration, bool loop);
+    [[nodiscard]] bool removeAnimationClip(NodeId id, u32 clip);
+    [[nodiscard]] bool addAnimationKey(NodeId id, u32 clip, f32 time,
+                                       const scene::TransformComponent &transform);
+    [[nodiscard]] bool removeAnimationKey(NodeId id, u32 clip, u32 key);
+    [[nodiscard]] bool moveAnimationKey(NodeId id, u32 clip, u32 key, f32 time);
+    [[nodiscard]] bool setAnimationKeyTransform(NodeId id, u32 clip, u32 key,
+                                                const scene::TransformComponent &transform);
+    [[nodiscard]] bool setAnimationClipLoop(NodeId id, u32 clip, bool loop);
+
+    // Preview writes the sampled transform into the scene node without marking
+    // the scene dirty; stop restores the node's edit transform.
+    [[nodiscard]] bool startAnimationPreview(NodeId id, u32 clip);
+    [[nodiscard]] bool setAnimationPreviewPlaying(bool playing);
+    [[nodiscard]] bool setAnimationPreviewTime(f32 time, World *world = nullptr);
+    [[nodiscard]] bool tickAnimationPreview(f32 dt, World *world = nullptr);
+    [[nodiscard]] bool stopAnimationPreview();
+    [[nodiscard]] bool animationPreviewActive() const noexcept { return previewActive_; }
+    [[nodiscard]] bool animationPreviewPlaying() const noexcept { return previewPlaying_; }
+    [[nodiscard]] f32 animationPreviewTime() const noexcept { return previewTime_; }
+    [[nodiscard]] u32 animationPreviewClip() const noexcept { return previewClip_; }
+    [[nodiscard]] NodeId animationPreviewNode() const noexcept { return previewNode_; }
+
+    // ---- Code files (Code panel) -----------------------------------------
+    [[nodiscard]] bool openCodeFile(const char *path);
+    void scanCodeFiles(const char *directory, u32 maxFiles = 16);
+    [[nodiscard]] u32 codeFileCount() const noexcept
+    {
+        return static_cast<u32>(codeFiles_.size());
+    }
+    [[nodiscard]] CodeBuffer *codeFile(u32 index) noexcept;
+    [[nodiscard]] const CodeBuffer *codeFile(u32 index) const noexcept;
+    [[nodiscard]] CodeBuffer *activeCodeFile() noexcept;
+    [[nodiscard]] const CodeBuffer *activeCodeFile() const noexcept;
+    [[nodiscard]] u32 activeCodeIndex() const noexcept { return activeCode_; }
+    [[nodiscard]] bool setActiveCodeFile(u32 index) noexcept;
+    [[nodiscard]] bool saveActiveCodeFile();
+    void setBuildCommand(const char *command);
+    [[nodiscard]] const std::string &buildCommand() const noexcept { return buildCommand_; }
+    [[nodiscard]] bool buildActiveCode();
+    [[nodiscard]] bool lastBuildOk() const noexcept { return lastBuild_.ok; }
+    [[nodiscard]] int lastBuildExit() const noexcept { return lastBuild_.exitCode; }
+    [[nodiscard]] const std::string &lastBuildOutput() const noexcept { return lastBuild_.output; }
+
     // ---- World sync -------------------------------------------------------
     void syncWorld(World &world) const;
 
@@ -150,6 +197,7 @@ private:
     void pruneSelection() noexcept;
     void setMessage(const std::string &message);
     void refreshSceneWatchHash() noexcept;
+    void applyAnimationPreview() noexcept;
 
     EditorScene scene_;
     std::vector<NodeId> selection_;
@@ -182,6 +230,18 @@ private:
     std::string sceneWatchPath_;
     u64 sceneWatchHash_ = 0;
     bool sceneWatchActive_ = false;
+
+    NodeId previewNode_ = kNoNode;
+    u32 previewClip_ = 0;
+    f32 previewTime_ = 0.0f;
+    bool previewPlaying_ = false;
+    bool previewActive_ = false;
+    scene::TransformComponent previewRest_{};
+
+    std::vector<CodeBuffer> codeFiles_;
+    u32 activeCode_ = 0;
+    std::string buildCommand_;
+    CodeBuildResult lastBuild_{};
 
     std::string lastMessage_;
 };
