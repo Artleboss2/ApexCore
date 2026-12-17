@@ -1143,7 +1143,8 @@ bool saveSceneBinary(const World &world, const char *path, const char *sceneName
         rec.scale[2] = t.scale.z;
         // Animation clips are text-only: the binary record keeps its 220-byte
         // layout, so the animation bit is cleared in the binary form.
-        rec.mask = world.componentMask(entity) & ~kComponentAnimation;
+        rec.mask = world.componentMask(entity) & ~kComponentAnimation &
+                   ~kComponentSkinnedAnimation;
         if (const RenderComponent *r = world.getComponent<RenderComponent>(entity)) {
             rec.mesh = static_cast<u32>(r->mesh);
             rec.texture = static_cast<u32>(r->texture);
