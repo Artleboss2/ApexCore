@@ -74,6 +74,28 @@ bool RenderNodeCommand::undo(EditorScene &scene)
     return true;
 }
 
+bool AnimationNodeCommand::execute(EditorScene &scene)
+{
+    SceneNode *node = scene.find(id_);
+    if (node == nullptr) {
+        return false;
+    }
+    node->animation = after_;
+    node->hasAnimation = after_.clipCount > 0u;
+    return true;
+}
+
+bool AnimationNodeCommand::undo(EditorScene &scene)
+{
+    SceneNode *node = scene.find(id_);
+    if (node == nullptr) {
+        return false;
+    }
+    node->animation = before_;
+    node->hasAnimation = before_.clipCount > 0u;
+    return true;
+}
+
 bool ParentNodeCommand::execute(EditorScene &scene)
 {
     SceneNode *node = scene.find(child_);
