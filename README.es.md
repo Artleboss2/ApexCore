@@ -58,9 +58,9 @@ Tres consecuencias, que se convirtieron en las reglas del proyecto:
 
 | Ejecutable | Tipo | Controles |
 | --- | --- | --- |
-| `ApexPlatformer` | plataformas 2D, cámara ortográfica, colisiones AABB, gravedad, salto, monedas, bandera de meta | A/D o flechas, Espacio para saltar, R para reiniciar |
-| `ApexAimTrainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, R para reiniciar, Escape libera el puntero |
-| `ApexDrive` | simulador de conducción 3D: modelo de bicicleta (distancia entre ejes, dirección, fuerza del motor, resistencia), pista ovalada, bordillos, luces de freno, cronómetro de vuelta | W/S acelerar y frenar, A/D girar, R para reiniciar |
+| `Renderbud Platformer` | plataformas 2D, cámara ortográfica, colisiones AABB, gravedad, salto, monedas, bandera de meta | A/D o flechas, Espacio para saltar, R para reiniciar |
+| `Renderbud Aim Trainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, R para reiniciar, Escape libera el puntero |
+| `Renderbud Drive` | simulador de conducción 3D: modelo de bicicleta (distancia entre ejes, dirección, fuerza del motor, resistencia), pista ovalada, bordillos, luces de freno, cronómetro de vuelta | W/S acelerar y frenar, A/D girar, R para reiniciar |
 
 El personaje del juego de plataformas es un conjunto de siete cajas texturizadas
 (cuerpo, cabeza, gorra, brazos, piernas) animadas por rotación. La pistola del
@@ -82,7 +82,7 @@ búfer de píxeles del programa, así que nunca hay un escritorio alrededor.
 
 ## El editor
 
-`ApexEditor` es la ventana donde se escribe código, una escena o un juego
+`Renderbud Editor` es la ventana donde se escribe código, una escena o un juego
 completo. El panel de la derecha tiene seis archivos en pestañas: un `.apex`
 coloca las entidades, un `.cpp` lleva la lógica del juego. Ningún archivo que
 abrir a mano: se escribe el texto, se pulsa **F5**, la escena se vuelve a leer o
@@ -168,7 +168,7 @@ mallas, y el rasterizador no cambia ni una línea.
   del volumen visible antes de cualquier cálculo.
 
 `APEX_PROFILE=1` imprime la salud de la caché: `patches 0 tesselles, 2 en cache`,
-la prueba de que una imagen quieta no cuesta nada. En `ApexDrive`, las dos
+la prueba de que una imagen quieta no cuesta nada. En `Renderbud Drive`, las dos
 colinas de la ovalada son dos parches.
 
 Una escena es una línea por entidad:
@@ -200,8 +200,8 @@ El analizador está en `src/editor/SceneParser.cpp`, compartido por el editor y
 por un verificador sin ventana. Por eso una escena puede abrirse al arrancar:
 
 ```sh
-./build/ApexEditor.exe scenes/courtyard.apex
-APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
+./build/Renderbud Editor.exe scenes/courtyard.apex
+APEX_SCENE=scenes/courtyard.apex ./build/Renderbud Editor.exe
 ```
 
 ![Segunda escena en el editor](docs/editor-courtyard.png)
@@ -239,7 +239,7 @@ editable y en un archivo STEP.
 La caja es una fuente paramétrica (`models/crate.scad`), la misma pieza como
 STL, y una cabecera C++ escrita por la herramienta de horneado. La malla
 horneada responde a `Mesh::Prop` en C++ y al nombre `crate` en una escena;
-`ApexDrive` pone tres
+`Renderbud Drive` pone tres
 junto a la línea de salida y `scenes/courtyard.apex` coloca tres en el patio.
 Sin la cabecera el motor sigue compilando, y la pieza simplemente no dibuja
 nada. Detalles: [models/README.md](models/README.md).
@@ -289,13 +289,13 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/Renderbud.exe        # demo
-./build/ApexEditor.exe      # editor: code on the right, render on the left
-./build/ApexEditor.exe scenes/courtyard.apex
+./build/Renderbud Editor.exe      # editor: code on the right, render on the left
+./build/Renderbud Editor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
 ./build/ApexGameCheck.exe   # reglas de los juegos, entrada guionizada, sin ventana
-./build/ApexPlatformer.exe
-./build/ApexAimTrainer.exe
-./build/ApexDrive.exe
+./build/Renderbud Platformer.exe
+./build/Renderbud Aim Trainer.exe
+./build/Renderbud Drive.exe
 ```
 
 Los cinco ejecutables también arrancan con doble clic. Están compilados como
@@ -327,9 +327,9 @@ La ventana se cierra con la cruz, o con `Engine::quit()`. El título muestra
 Para una captura reproducible (documentación, test):
 
 ```sh
-APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
-APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
-APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
+APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/Renderbud Drive.exe
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/Renderbud Drive.exe   # time per phase
+APEX_THREADS=1 ./build/Renderbud Drive.exe                                            # one thread only
 ```
 
 El motor renderiza 60 fotogramas, escribe `frame.bmp` (24 bits) y sale: no hace
@@ -425,7 +425,7 @@ rápido sigue mostrando 60 fps. El bench es la cifra que se compara con un
 presupuesto de 16,6 ms por fotograma.
 
 ```text
-APEX_BENCH=200 ./build/ApexDrive.exe
+APEX_BENCH=200 ./build/Renderbud Drive.exe
 [bench] 200 frames | build 0.03 ms | raster 7.45 ms | total 7.48 ms |
         134 fps render | 2159 triangles, 273409 pixels |
         render 640x360, 4 threads
@@ -435,9 +435,9 @@ Misma máquina (4 núcleos, 640×360, cuatro hilos de render):
 
 | Escena | Triángulos | Píxeles | Fotograma | fps de render |
 | --- | --- | --- | --- | --- |
-| `ApexDrive` | 2 159 | 273 409 | 7,45 ms | 134 |
-| `ApexAimTrainer` | 2 597 | 173 364 | 4,98 ms | 200 |
-| `ApexPlatformer` | 114 | 18 531 | 0,56 ms | 1 730 |
+| `Renderbud Drive` | 2 159 | 273 409 | 7,45 ms | 134 |
+| `Renderbud Aim Trainer` | 2 597 | 173 364 | 4,98 ms | 200 |
+| `Renderbud Platformer` | 114 | 18 531 | 0,56 ms | 1 730 |
 | demo `Renderbud` (96 objetos) | 9 517 | 228 575 | 12,05 ms | 83 |
 
 Un fotograma a 60 fps dispone de 16,6 ms. La escena de conducción gasta 5,6: tiene
@@ -605,7 +605,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
 - Editor verificado por mensajes, sin tocar el puntero: un clic en la línea 6
   columna 8 del panel de código, luego `flecha abajo`, dan `Ligne 7, Col 8` en la
   barra de estado (captura de la ventana).
-- Editor de código verificado por mensajes: `ApexEditor.exe src/games/Drive.cpp`
+- Editor de código verificado por mensajes: `Renderbud Editor.exe src/games/Drive.cpp`
   abre `Drive.cpp` en su pestaña, mantiene la escena por defecto en el viewport
   (7 entidades), `Ctrl+S` reescribe el archivo y `F5` lanza la compilación
   (`build ok` en la barra de estado, `build.log` = `ninja: no work to do`).
@@ -616,7 +616,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   `Ctrl+Inicio` coloca el cursor al principio del archivo.
 - Parches verificados: `APEX_PROFILE=1` imprime `0 tesselles, 2 en cache` en una
   imagen quieta, y la captura de la conducción muestra las dos colinas suaves.
-- Icono verificado: `ExtractAssociatedIcon` sobre `ApexDrive.exe` devuelve el
+- Icono verificado: `ExtractAssociatedIcon` sobre `Renderbud Drive.exe` devuelve el
   triángulo cian, las esquinas de todos los tamaños son transparentes, y los seis
   ejecutables son subsistema GUI salvo `ApexSceneCheck` (herramienta de consola).
 - Compilación silenciosa verificada: F5 en el editor escribe
