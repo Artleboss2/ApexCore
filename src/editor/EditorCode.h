@@ -25,6 +25,7 @@ public:
     };
 
     [[nodiscard]] static Language languageForPath(const char *path) noexcept;
+    [[nodiscard]] static const char *languageName(Language language) noexcept;
     // Fills `kinds` with one class per byte: 0 plain, 1 keyword, 2 string,
     // 3 comment, 4 number, 5 preprocessor.
     static void classifyLine(Language language, const std::string &line,
