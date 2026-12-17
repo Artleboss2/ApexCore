@@ -25,10 +25,18 @@ struct MeshVertex {
     f32 weights[4]{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
+// One additional cooked level of detail of a primitive (cooked model v4).
+struct MeshLod {
+    std::vector<MeshVertex> vertices;
+    std::vector<u32> indices;
+};
+
 struct MeshPrimitive {
     std::vector<MeshVertex> vertices;
     std::vector<u32> indices;
     i32 material = -1;
+    // Levels after the base mesh: lods[0] is LOD 1, lods[1] is LOD 2, ...
+    std::vector<MeshLod> lods;
 };
 
 struct Mesh {
@@ -44,6 +52,14 @@ struct Material {
     Vec3 emissive{0.0f, 0.0f, 0.0f};
     i32 baseColorTexture = -1;
     bool doubleSided = false;
+    // Extended material parameters (cooked model v3).
+    u32 alphaMode = 0;  // renderer::AlphaMode
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    f32 emissiveIntensity = 1.0f;
+    f32 uvScaleX = 1.0f;
+    f32 uvScaleY = 1.0f;
+    u32 preset = 0;  // renderer::MaterialPreset
 };
 
 struct AnimationChannel {
