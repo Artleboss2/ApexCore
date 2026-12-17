@@ -116,6 +116,10 @@ const char *panelName(PanelId panel) noexcept
         return "Inspector";
     case PanelId::Console:
         return "Console";
+    case PanelId::Code:
+        return "Code";
+    case PanelId::Animation:
+        return "Animation";
     default:
         return "?";
     }
@@ -161,9 +165,12 @@ void EditorLayout::resetDefault()
     zones[static_cast<u32>(DockZone::Left)].tabs.push_back(PanelId::Hierarchy);
     zones[static_cast<u32>(DockZone::Right)].tabs.push_back(PanelId::Inspector);
     zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Console);
+    zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Code);
+    zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Animation);
+    zones[static_cast<u32>(DockZone::Bottom)].active = 0;
     leftWidth = 220.0f;
     rightWidth = 260.0f;
-    bottomHeight = 140.0f;
+    bottomHeight = 170.0f;
 }
 
 bool EditorLayout::dock(PanelId panel, DockZone zone, u32 tabIndex)
