@@ -552,8 +552,11 @@ struct PreparedDraw {
     bool normalMap = false;
     bool cull = false;
     bool affine = false;
-    MipLevel mips[renderer::kAtlasMipCount]{};
-    MipLevel normalMips[renderer::kAtlasMipCount]{};
+    u32 mipCount = renderer::kAtlasMipCount;
+    f32 texelSize = 64.0f;
+    i32 lodOffsetBits = 115 << 23;
+    MipLevel mips[renderer::kMaxRuntimeMips]{};
+    MipLevel normalMips[renderer::kMaxRuntimeMips]{};
 };
 
 // One clipped, projected triangle stored once for the whole frame. Tile bins
@@ -785,7 +788,8 @@ public:
     void execute(const renderer::RenderCommand *commands, u32 count, u32 *target,
                  const renderer::Geometry &geometry, const renderer::LinearAtlas *atlas,
                  const renderer::LightBuffer &lights, Vec3 skyColor,
-                 const ViewInfo &view) noexcept;
+                 const ViewInfo &view,
+                 const renderer::RuntimeTextureTable *textures = nullptr) noexcept;
 
     [[nodiscard]] u32 width() const noexcept { return width_; }
     [[nodiscard]] u32 height() const noexcept { return height_; }
@@ -836,6 +840,7 @@ private:
         f32 farPlane = 1200.0f;
         const renderer::Geometry *geometry = nullptr;
         const renderer::LinearAtlas *atlas = nullptr;
+        const renderer::RuntimeTextureTable *textures = nullptr;
         const renderer::LightBuffer *lights = nullptr;
         const ShadowFrame *shadow = nullptr;
         Vec3 sky{0.0f, 0.0f, 0.0f};
