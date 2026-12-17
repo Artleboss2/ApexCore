@@ -31,12 +31,23 @@ Pose Skeleton::bindPose() const noexcept
 
 void Skeleton::computeWorld(const Pose &pose, std::vector<Mat4> &world) const noexcept
 {
+    std::vector<u8> ready(joints.size(), 0);
+    computeWorld(pose, world, ready);
+}
+
+void Skeleton::computeWorld(const Pose &pose, std::vector<Mat4> &world,
+                            std::vector<u8> &ready) const noexcept
+{
     const usize count = joints.size();
-    world.assign(count, Mat4::identity());
+    world.resize(count);
+    ready.resize(count);
+    for (usize i = 0; i < count; ++i) {
+        world[i] = Mat4::identity();
+        ready[i] = 0;
+    }
     if (count == 0) {
         return;
     }
-    std::vector<u8> ready(count, 0);
     for (usize pass = 0; pass < count; ++pass) {
         bool progress = false;
         for (usize i = 0; i < count; ++i) {
@@ -68,10 +79,18 @@ void Skeleton::computeSkinPalette(const Pose &pose, const Mat4 &model,
                                   std::vector<Mat4> &palette) const noexcept
 {
     std::vector<Mat4> world;
-    computeWorld(pose, world);
+    std::vector<u8> ready;
+    computeSkinPalette(pose, model, palette, world, ready);
+}
+
+void Skeleton::computeSkinPalette(const Pose &pose, const Mat4 &model,
+                                  std::vector<Mat4> &palette, std::vector<Mat4> &worldScratch,
+                                  std::vector<u8> &readyScratch) const noexcept
+{
+    computeWorld(pose, worldScratch, readyScratch);
     palette.resize(joints.size());
     for (usize i = 0; i < joints.size(); ++i) {
-        palette[i] = model * world[i] * joints[i].inverseBind;
+        palette[i] = model * worldScratch[i] * joints[i].inverseBind;
     }
 }
 
