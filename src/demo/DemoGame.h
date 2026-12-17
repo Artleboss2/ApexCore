@@ -20,6 +20,7 @@ private:
     f32 radius_[kObjectCount]{};
     f32 size_[kObjectCount]{};
     u32 entity_[kObjectCount]{};
+    Entity assetEntity_ = Entity::invalid();
 
     f32 time_ = 0.0f;
     char status_[64]{};
