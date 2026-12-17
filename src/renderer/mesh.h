@@ -91,6 +91,11 @@ struct Geometry {
     u32 runtimeIndexBase = 0;
     u32 runtimeIndexCapacity = 0;
     u32 runtimeIndexCount = 0;
+    // Dynamic region rewritten each frame by the runtime skeletal animator.
+    u32 skinnedVertexBase = 0;
+    u32 skinnedVertexCapacity = 0;
+    u32 skinnedIndexBase = 0;
+    u32 skinnedIndexCapacity = 0;
     MeshRange meshes[kMeshCount]{};
     // Radius of the sphere around the origin that holds each mesh. The view
     // cull cannot use the entity scale alone: a baked mesh has its own size, and
