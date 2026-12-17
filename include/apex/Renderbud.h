@@ -24,6 +24,7 @@
 #include "assets/runtime.h"
 #include "assets/wav.h"
 #include "animation/animation.h"
+#include "animation/runtime_anim.h"
 #include "audio/audio.h"
 #include "core/camera.h"
 #include "core/math.h"
@@ -192,6 +193,9 @@ public:
     [[nodiscard]] renderer::PatchScene &patches() noexcept;
     // Runtime registry of cooked models (.apxb) and textures (.apxt).
     [[nodiscard]] assets::RuntimeAssets &assets() noexcept;
+    // Runtime skeletal animator: fixed step after onFixedUpdate, skinning and
+    // bounds update at render before the entity draw loop.
+    [[nodiscard]] animation::RuntimeAnimator &animations() noexcept;
     // Loads a cooked model and spawns it at position with scale. Returns an
     // invalid entity and fills error on failure; the handle stays alive as long
     // as the entity reference exists.
@@ -200,6 +204,11 @@ public:
                                     assets::AssetError *error = nullptr) noexcept;
     [[nodiscard]] Entity spawnModel(assets::RuntimeModelHandle handle, Vec3 position,
                                     Vec3 scale = Vec3(1.0f)) noexcept;
+    // Loads a cooked skinned model, spawns it and binds an animator slot.
+    // Returns an invalid entity and fills error when the model has no skin.
+    [[nodiscard]] Entity spawnAnimatedModel(const char *path, Vec3 position,
+                                            Vec3 scale = Vec3(1.0f),
+                                            assets::AssetError *error = nullptr) noexcept;
 
     void setClearColor(Vec3 rgb) noexcept;
     // Exposure of the linear HDR pipeline, applied before ACES tone mapping.
