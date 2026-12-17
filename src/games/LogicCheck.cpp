@@ -206,6 +206,40 @@ void checkLaps()
     expect(!countedEarly, "lap: crossing the line after 10 m counts no lap");
 }
 
+void checkAimSettings()
+{
+    gamelogic::AimSettings settings;
+    expect(near(settings.sensitivity, 0.0022f), "aim settings: default sensitivity");
+    settings.sensitivity = 9.0f;
+    settings.sensitivity = gamelogic::clampAimSensitivity(settings.sensitivity);
+    expect(near(settings.sensitivity, gamelogic::kAimSensitivityMax),
+           "aim settings: sensitivity is clamped at the top");
+    settings.sensitivity = gamelogic::clampAimSensitivity(0.0f);
+    expect(near(settings.sensitivity, gamelogic::kAimSensitivityMin),
+           "aim settings: sensitivity is clamped at the bottom");
+    expect(gamelogic::aimTargetCount(0u) == 6u && gamelogic::aimTargetCount(1u) == 4u &&
+               gamelogic::aimTargetCount(2u) == 2u && gamelogic::aimTargetCount(3u) == 1u,
+           "aim settings: performance modes set 6, 4, 2 or 1 targets");
+    bool colorsDiffer = true;
+    for (apex::u32 i = 1u; i < gamelogic::kAimColorCount; ++i) {
+        const apex::Vec3 a = gamelogic::aimCrosshairColor(i);
+        const apex::Vec3 b = gamelogic::aimCrosshairColor(0u);
+        colorsDiffer = colorsDiffer && (a.x != b.x || a.y != b.y || a.z != b.z);
+        const apex::Vec3 c = gamelogic::aimTargetColor(i);
+        const apex::Vec3 d = gamelogic::aimTargetColor(0u);
+        colorsDiffer = colorsDiffer && (c.x != d.x || c.y != d.y || c.z != d.z);
+    }
+    expect(colorsDiffer, "aim settings: every crosshair and target colour is distinct");
+    settings.sensitivity = 0.004f;
+    settings.performanceMode = 2u;
+    settings.crosshairColor = 3u;
+    settings.targetColor = 4u;
+    settings.reset();
+    expect(near(settings.sensitivity, 0.0022f) && settings.performanceMode == 0u &&
+               settings.crosshairColor == 0u && settings.targetColor == 0u,
+           "aim settings: reset restores the defaults");
+}
+
 void checkCrosshair()
 {
     const gamelogic::CrosshairLayout layout = gamelogic::crosshairFor(640, 360);
@@ -377,6 +411,7 @@ int main()
     checkHeldSpace();
     checkLook();
     checkAim();
+    checkAimSettings();
     checkLaps();
     checkCrosshair();
     checkJumpLayouts();
