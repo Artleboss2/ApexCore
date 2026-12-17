@@ -1,7 +1,9 @@
 #pragma once
 
-// Collision shapes: box, sphere, capsule (Y axis) and static triangle mesh.
-// Shapes are centred on their body position and rotated by the body quaternion.
+// Collision shapes: box, sphere, capsule (Y axis), static triangle mesh and
+// compound (ordered list of local convex sub-shapes).
+// Primitive shapes are centred on their body position and rotated by the body
+// quaternion; compound parts carry their own local offset and rotation.
 
 #include <vector>
 
@@ -59,6 +61,19 @@ enum class ShapeType : u32 {
     Sphere = 1,
     Capsule = 2,
     Mesh = 3,
+    Compound = 4,
+};
+
+// One local primitive of a compound shape. Only convex primitives are valid
+// sub-shapes; the parent body frame carries localPosition/localRotation.
+struct CompoundPart {
+    ShapeType type = ShapeType::Box;
+    Vec3 boxHalfExtents{0.5f, 0.5f, 0.5f};
+    f32 sphereRadius = 0.5f;
+    f32 capsuleRadius = 0.5f;
+    f32 capsuleHalfHeight = 0.5f;
+    Vec3 localPosition{0.0f, 0.0f, 0.0f};
+    Quat localRotation{0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 struct Shape {
@@ -68,12 +83,14 @@ struct Shape {
     f32 capsuleRadius = 0.5f;
     f32 capsuleHalfHeight = 0.5f; // half length of the inner segment, Y axis
     std::vector<Triangle> triangles;
+    std::vector<CompoundPart> parts;
     Aabb localAabb{};
 
     [[nodiscard]] static Shape box(Vec3 halfExtents) noexcept;
     [[nodiscard]] static Shape sphere(f32 radius) noexcept;
     [[nodiscard]] static Shape capsule(f32 radius, f32 halfHeight) noexcept;
     [[nodiscard]] static Shape mesh(const std::vector<Triangle> &triangles) noexcept;
+    [[nodiscard]] static Shape compound(std::vector<CompoundPart> parts) noexcept;
 
     void updateAabb() noexcept;
     [[nodiscard]] Aabb worldAabb(Vec3 position, Quat rotation) const noexcept;
@@ -81,5 +98,27 @@ struct Shape {
     [[nodiscard]] f32 minExtent() const noexcept;
     void massProperties(f32 density, f32 &mass, Vec3 &inertia) const noexcept;
 };
+
+// Builds a primitive Shape from one compound part. No heap allocation: the
+// returned shape contains no triangles or sub-parts.
+[[nodiscard]] Shape shapeFromPart(const CompoundPart &part) noexcept;
+
+// Precomputed fracture template: cooked pieces in the parent body local frame.
+struct FracturePieceDesc {
+    Shape shape;
+    Vec3 localPosition{0.0f, 0.0f, 0.0f};
+    Quat localRotation{0.0f, 0.0f, 0.0f, 1.0f};
+    f32 density = 1.0f;
+};
+
+struct FractureTemplate {
+    std::vector<FracturePieceDesc> pieces;
+};
+
+// Cooks a regular box grid into a reusable fracture template. Each piece is a
+// box centred on its grid cell in the parent local frame.
+[[nodiscard]] FractureTemplate cookFractureBox(Vec3 halfExtents, u32 divisionsX,
+                                               u32 divisionsY, u32 divisionsZ,
+                                               f32 density = 1.0f) noexcept;
 
 } // namespace apex::physics
