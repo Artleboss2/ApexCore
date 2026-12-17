@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "assets/cooker.h"
 #include "core/arena.h"
 #include "core/world.h"
 #include "editor/EditorCode.h"
@@ -136,6 +137,62 @@ public:
     [[nodiscard]] u32 animationPreviewClip() const noexcept { return previewClip_; }
     [[nodiscard]] NodeId animationPreviewNode() const noexcept { return previewNode_; }
 
+    // ---- Skeletal rig / clips / state machine (Animation panel) -----------
+    // Imports the skin and clips of the node's cooked model (.apxb) into a
+    // rig asset; optionally saves the .apexrig file at rigPath.
+    [[nodiscard]] bool importRigForNode(NodeId id, const char *rigPath = nullptr);
+    [[nodiscard]] bool setNodeRig(NodeId id, const animation::RigAsset &rig,
+                                  const char *label = "Rig");
+    [[nodiscard]] bool saveNodeRig(NodeId id, const char *path);
+    [[nodiscard]] bool loadNodeRig(NodeId id, const char *path);
+    [[nodiscard]] bool addRigTrack(NodeId id, u32 clip, u32 joint, animation::TrackPath path);
+    [[nodiscard]] bool removeRigTrack(NodeId id, u32 clip, u32 track);
+    [[nodiscard]] bool addRigKey(NodeId id, u32 clip, u32 track, f32 time, const f32 *values,
+                                 u32 valueCount);
+    [[nodiscard]] bool removeRigKey(NodeId id, u32 clip, u32 track, u32 key);
+    [[nodiscard]] bool moveRigKey(NodeId id, u32 clip, u32 track, u32 key, f32 time);
+    [[nodiscard]] bool setRigKeyValue(NodeId id, u32 clip, u32 track, u32 key, const f32 *values,
+                                      u32 valueCount);
+    [[nodiscard]] bool setRigClipLoop(NodeId id, u32 clip, bool loop);
+    [[nodiscard]] bool addRigState(NodeId id, const char *name, u32 clip);
+    [[nodiscard]] bool removeRigState(NodeId id, u32 state);
+    [[nodiscard]] bool setRigState(NodeId id, u32 state, const char *name, u32 clip, bool loop,
+                                   f32 speed);
+    [[nodiscard]] bool addRigTransition(NodeId id, u32 from, u32 to, f32 duration,
+                                        const char *trigger);
+    [[nodiscard]] bool removeRigTransition(NodeId id, u32 transition);
+    [[nodiscard]] bool setRigTransition(NodeId id, u32 transition, u32 from, u32 to, f32 duration,
+                                        const char *trigger);
+    [[nodiscard]] bool setRigInitialState(NodeId id, u32 state);
+
+    // Skeletal preview samples into a private pose and never edits the scene
+    // or marks it dirty. Stop clears the preview; the edit pose stays intact.
+    [[nodiscard]] bool startRigPreview(NodeId id, u32 clip);
+    [[nodiscard]] bool startRigMachinePreview(NodeId id);
+    [[nodiscard]] bool setRigPreviewPlaying(bool playing);
+    [[nodiscard]] bool setRigPreviewTime(f32 time, World *world = nullptr);
+    [[nodiscard]] bool tickRigPreview(f32 dt, World *world = nullptr);
+    [[nodiscard]] bool triggerRigPreview(const char *trigger);
+    [[nodiscard]] bool setRigPreviewState(u32 state, f32 fade = 0.0f);
+    [[nodiscard]] bool stopRigPreview();
+    [[nodiscard]] bool rigPreviewActive() const noexcept { return rigPreviewActive_; }
+    [[nodiscard]] bool rigPreviewPlaying() const noexcept { return rigPreviewPlaying_; }
+    [[nodiscard]] bool rigPreviewMachine() const noexcept { return rigPreviewMachineActive_; }
+    [[nodiscard]] f32 rigPreviewTime() const noexcept { return rigPreviewTime_; }
+    [[nodiscard]] u32 rigPreviewClip() const noexcept { return rigPreviewClip_; }
+    [[nodiscard]] NodeId rigPreviewNode() const noexcept { return rigPreviewNode_; }
+    [[nodiscard]] const animation::Pose *rigPreviewPose() const noexcept
+    {
+        return rigPreviewActive_ ? &rigPreviewPose_ : nullptr;
+    }
+    [[nodiscard]] const animation::Skeleton *rigPreviewSkeleton() const noexcept
+    {
+        return rigPreviewActive_ ? &rigPreviewRig_.skeleton : nullptr;
+    }
+    [[nodiscard]] u32 rigPreviewState() const noexcept;
+    [[nodiscard]] bool rigPreviewTransitioning() const noexcept;
+    [[nodiscard]] f32 rigPreviewTransitionProgress() const noexcept;
+
     // ---- Code files (Code panel) -----------------------------------------
     [[nodiscard]] bool openCodeFile(const char *path);
     void scanCodeFiles(const char *directory, u32 maxFiles = 16);
@@ -156,6 +213,65 @@ public:
     [[nodiscard]] bool lastBuildOk() const noexcept { return lastBuild_.ok; }
     [[nodiscard]] int lastBuildExit() const noexcept { return lastBuild_.exitCode; }
     [[nodiscard]] const std::string &lastBuildOutput() const noexcept { return lastBuild_.output; }
+
+    // ---- Project assets (Asset panel) ------------------------------------
+    // Initialises the Cooker on the project asset folder (root/assets by
+    // default, or root itself when that folder is absent) and scans sources.
+    [[nodiscard]] bool openProject(const char *root, const char *assetSubdir = "assets");
+    [[nodiscard]] bool refreshAssets();
+    [[nodiscard]] u32 assetCount() const noexcept
+    {
+        return static_cast<u32>(assets_.size());
+    }
+    [[nodiscard]] const assets::ScannedAsset *asset(u32 index) const noexcept;
+    [[nodiscard]] bool cookAsset(u32 index);
+    [[nodiscard]] bool cookAllAssets();
+    [[nodiscard]] const std::string &assetSourceDir() const noexcept { return assetSourceDir_; }
+    [[nodiscard]] const std::string &assetCacheDir() const noexcept { return assetCacheDir_; }
+    [[nodiscard]] const std::string &lastAssetError() const noexcept { return lastAssetError_; }
+    [[nodiscard]] bool lastAssetOk() const noexcept { return lastAssetOk_; }
+    [[nodiscard]] u32 lastCookedCount() const noexcept { return lastCooked_; }
+    [[nodiscard]] u32 lastFailedCount() const noexcept { return lastFailed_; }
+
+    // Places a cooked model (.apxb) as a new selected node, or replaces the
+    // asset reference of an existing node. Both are undoable commands.
+    [[nodiscard]] NodeId placeModelAsset(const char *assetPath,
+                                         Vec3 position = Vec3(0.0f, 0.5f, 0.0f),
+                                         const char *name = nullptr);
+    [[nodiscard]] bool replaceNodeAsset(NodeId id, const char *assetPath);
+
+    // ---- Terrain tools ----------------------------------------------------
+    // One heightmap terrain per scene. Create, select, sculpt (raise/lower/
+    // smooth) and paint a layer; every edit is an undoable command.
+    [[nodiscard]] bool createTerrain(const terrain::TerrainDesc &desc = {});
+    [[nodiscard]] bool selectTerrain();
+    [[nodiscard]] bool terrainSelected() const noexcept { return terrainSelected_; }
+    [[nodiscard]] const terrain::Terrain *terrain() const noexcept
+    {
+        return scene_.hasTerrain ? &scene_.terrain : nullptr;
+    }
+    [[nodiscard]] terrain::Terrain *terrain() noexcept
+    {
+        return scene_.hasTerrain ? &scene_.terrain : nullptr;
+    }
+    void setTerrainTool(terrain::BrushMode mode) noexcept { terrainTool_ = mode; }
+    [[nodiscard]] terrain::BrushMode terrainTool() const noexcept { return terrainTool_; }
+    void setTerrainBrushRadius(f32 radius) noexcept
+    {
+        terrainBrushRadius_ = clampf(radius, 0.25f, 64.0f);
+    }
+    [[nodiscard]] f32 terrainBrushRadius() const noexcept { return terrainBrushRadius_; }
+    void setTerrainBrushStrength(f32 strength) noexcept
+    {
+        terrainBrushStrength_ = clampf(strength, 0.01f, 4.0f);
+    }
+    [[nodiscard]] f32 terrainBrushStrength() const noexcept { return terrainBrushStrength_; }
+    void setTerrainPaintLayer(u32 layer) noexcept { terrainPaintLayer_ = layer; }
+    [[nodiscard]] u32 terrainPaintLayer() const noexcept { return terrainPaintLayer_; }
+    [[nodiscard]] bool applyTerrainBrush(f32 worldX, f32 worldZ, f32 radius, f32 strength,
+                                         terrain::BrushMode mode, u32 layer = 0u);
+    [[nodiscard]] bool applyTerrainTool(f32 worldX, f32 worldZ);
+    [[nodiscard]] bool setTerrainMaterial(renderer::TextureId material);
 
     // ---- World sync -------------------------------------------------------
     void syncWorld(World &world) const;
@@ -198,10 +314,19 @@ private:
     void setMessage(const std::string &message);
     void refreshSceneWatchHash() noexcept;
     void applyAnimationPreview() noexcept;
+    [[nodiscard]] bool commitRig(NodeId id, const animation::RigAsset &before, bool beforeHas,
+                                 animation::RigAsset after, const char *label);
+    void sampleRigPreview() noexcept;
+    [[nodiscard]] bool rescanAssets() noexcept;
 
     EditorScene scene_;
     std::vector<NodeId> selection_;
     NodeId active_ = kNoNode;
+    bool terrainSelected_ = false;
+    terrain::BrushMode terrainTool_ = terrain::BrushMode::Raise;
+    f32 terrainBrushRadius_ = 4.0f;
+    f32 terrainBrushStrength_ = 0.5f;
+    u32 terrainPaintLayer_ = 1u;
     CommandStack commands_;
     EditorLayout layout_;
     GizmoSettings gizmo_{};
@@ -209,6 +334,16 @@ private:
     bool dirty_ = false;
     std::string scenePath_;
     std::string sceneName_ = "scene";
+
+    assets::Cooker cooker_;
+    std::vector<assets::ScannedAsset> assets_;
+    std::string projectRoot_;
+    std::string assetSourceDir_;
+    std::string assetCacheDir_;
+    std::string lastAssetError_;
+    bool lastAssetOk_ = false;
+    u32 lastCooked_ = 0u;
+    u32 lastFailed_ = 0u;
 
     memory::ArenaAllocator ioArena_;
     World ioWorld_;
@@ -237,6 +372,17 @@ private:
     bool previewPlaying_ = false;
     bool previewActive_ = false;
     scene::TransformComponent previewRest_{};
+
+    animation::RigAsset rigPreviewRig_{};
+    animation::Pose rigPreviewPose_{};
+    animation::StateMachine rigPreviewMachine_{};
+    animation::RootMotion rigPreviewRoot_{};
+    NodeId rigPreviewNode_ = kNoNode;
+    u32 rigPreviewClip_ = 0u;
+    f32 rigPreviewTime_ = 0.0f;
+    bool rigPreviewPlaying_ = false;
+    bool rigPreviewActive_ = false;
+    bool rigPreviewMachineActive_ = false;
 
     std::vector<CodeBuffer> codeFiles_;
     u32 activeCode_ = 0;
