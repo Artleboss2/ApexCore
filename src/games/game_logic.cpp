@@ -42,8 +42,22 @@ void Look::reset() noexcept
 
 void Look::move(apex::f32 deltaX, apex::f32 deltaY, apex::f32 sensitivity) noexcept
 {
-    yaw += deltaX * sensitivity;
+    yaw -= deltaX * sensitivity;
     pitch = apex::clampf(pitch - deltaY * sensitivity, -pitchLimit, pitchLimit);
+}
+
+ViewBasis viewBasis(apex::f32 yaw, apex::f32 pitch) noexcept
+{
+    const apex::f32 cp = std::cos(pitch);
+    const apex::f32 sp = std::sin(pitch);
+    const apex::f32 cy = std::cos(yaw);
+    const apex::f32 sy = std::sin(yaw);
+
+    ViewBasis basis;
+    basis.forward = apex::Vec3(-sy * cp, sp, -cy * cp);
+    basis.right = apex::Vec3(cy, 0.0f, -sy);
+    basis.up = apex::normalize(apex::cross(basis.right, basis.forward));
+    return basis;
 }
 
 apex::f32 reactionSeconds(apex::f32 now, apex::f32 appeared) noexcept
