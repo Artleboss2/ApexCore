@@ -9,7 +9,7 @@ Note : aucun commit n'a ete fait pendant cette campagne.
 
 1. Build
 --------
-Commande : cmake --build build --target ApexEditor ApexEditorCheck ApexSceneV2Check ApexSceneCheck ApexGameCheck -j 4
+Commande : cmake --build build --target Renderbud Editor ApexEditorCheck ApexSceneV2Check ApexSceneCheck ApexGameCheck -j 4
 Resultat : code de sortie 0, 0 avertissement, 0 erreur.
 Campagne precedente : build propre 40/40 cibles.
 
@@ -40,26 +40,26 @@ Mode : 200 trames, 640x360, 4 threads, raster CPU, rendu par defaut (PBR + FXAA 
 Un seul programme lance a la fois ; charge CPU non relevee pendant ces passages.
 Chiffres tels qu'imprimes par le programme ([bench] total).
 
-ApexDrive (2946 triangles, 230400 pixels)
+Renderbud Drive (2946 triangles, 230400 pixels)
   Passage 1 : 4.70 ms | 213 fps
   Passage 2 : 4.71 ms | 212 fps
   Passage 3 : 4.80 ms | 208 fps
   Mediane   : 4.71 ms / 212 fps
   Cible >= 140 fps (140-160) : tenue.
 
-ApexDrive - matrice ombres / AA (un passage chacune)
+Renderbud Drive - matrice ombres / AA (un passage chacune)
   APEX_SHADOWS=0                                   : 3.18 ms / 314 fps
   APEX_SHADOW_QUALITY=low APEX_SHADOW_RES=512      : 4.23 ms / 236 fps
   APEX_AA=msaa4                                    : 6.15 ms / 163 fps
   APEX_AA=off                                      : 5.52 ms / 181 fps (bruit machine, plus lent que FXAA)
   APEX_SHADOW_BAKE=1                               : 7.28 ms / 137 fps (camera mobile : bake reinvalide chaque frame)
 
-ApexAimTrainer (9361 triangles, 230400 pixels)
+Renderbud Aim Trainer (9361 triangles, 230400 pixels)
   Passage 1 : 5.60 ms | 178 fps
   Passage 2 : 5.59 ms | 179 fps
   Mediane   : 5.59 ms / 179 fps
 
-ApexPlatformer (252 triangles, 230400 pixels)
+Renderbud Platformer (252 triangles, 230400 pixels)
   Passage 1 : 2.15 ms | 465 fps
   Passage 2 : 2.21 ms | 452 fps
   Mediane   : 2.18 ms / 458 fps
@@ -209,3 +209,90 @@ centre de cellule (petits colliders ou maillages : AABB), pas d'obstacles
 dynamiques dans la grille, separation O(N^2) avec iterations configurables,
 tampons A* non reentrants, chemin lisse limite a maxPathPoints. Detail dans
 docs/nav.md.
+
+8. Stress rendering, LOD et instancing (17/12/2026)
+---------------------------------------------------
+Commande build : cmake --build build --target ApexStress ApexAssetCheck ApexGameCheck -j 4
+Resultat : code de sortie 0, 0 avertissement, 0 erreur.
+Tests    : ApexAssetCheck.exe : all rules ok (dont clustering LOD, .apxb v4
+           aller-retour) ; ApexGameCheck.exe : all rules ok.
+Machine  : Windows, Git Bash MSYS2, GCC Release -O3, GPU Intel(R) HD Graphics 5500
+           (GPU integre, 1 Gio), raster CPU 4 threads.
+Scene    : ApexStress, 3 modeles cuits v4 (1472/868/252, 1280/616/136,
+           2480/912/252 triangles), 31 instances, 50 384 triangles de base (LOD0),
+           32 lumieres (16 evaluees par pixel), camera en orbite.
+
+CPU 640x360, defaut (ombres off, AA off), APEX_BENCH=200, 3 passages :
+  Passage 1 : 25,19 ms | 40 fps | 8 036 triangles | draws 24->9 | instances 24
+  Passage 2 : 25,31 ms | 40 fps | 8 033 triangles | lots 4 | culledBoxes 8
+  Passage 3 : 25,50 ms | 39 fps | 8 035 triangles | LOD 2/16/5/0
+  Mediane   : 25,31 ms / 40 fps
+  Ombres medium 512 (1 passage) : 24,86 ms / 40 fps
+  Cible >= 60 fps (50k triangles, 16 lumieres, ombres) : MANQUEE (40 fps reel).
+
+GPU D3D11 1080p, 50k triangles de base, defaut, APEX_BENCH=200, 3 passages :
+  69,48 / 70,16 / 69,29 ms | 14 fps | mediane 69,48 ms
+  Triangles dessines : 16 058 a 16 072 | draws 22->8 | instances 22 | lots 5
+  culledBoxes 10 | LOD 1/13/7/0
+
+GPU D3D11 1080p, APEX_STRESS_MULT=5 (155 instances, 251 920 triangles de base) :
+  Passage 1 : 98,58 ms | 10 fps | 80 261 triangles | draws 111->10 | culled 45
+  Passage 2 : 100,08 ms | 10 fps | 80 639 triangles | draws 112->10 | culled 44
+  Passage 3 : 100,76 ms | 10 fps | 80 843 triangles | draws 109->10 | culled 47
+  Mediane   : 100,08 ms / 10 fps | instances 109-112 | lots 9 | LOD ~11/69/30
+  Cible >= 60 fps (250k triangles) : MANQUEE (10 fps reel, GPU integre).
+
+Captures : docs/stress.png (CPU 640x360) et docs/stress_gpu.png (D3D11),
+           trame 90, relues apres conversion BMP -> PNG.
+Detail : docs/stress.md.
+Code : modifications locales non commitees, aucun commit/push effectue.
+
+9. RenderbudShow, CTest et audit final (17/12/2026)
+--------------------------------------------------
+Commande build : cmake --build build -j 4
+Resultat : code de sortie 0, 0 avertissement, 0 erreur (Release, MSYS2 UCRT64,
+g++ 15.2, CMake 4.2, Ninja, 4 threads CPU).
+Machine  : Windows, Git Bash MSYS2, GPU Intel HD Graphics 5500, raster CPU
+           4 threads, audio nul, hors ecran.
+Scene    : RenderbudShow, terrain heightfield 72 m (33x33, 2 couches), 9 cellules
+           streamees (24 m, 3 props + 1 dependance), heros glTF cuit avec clips
+           Idle/Walk, 6 caisses dynamiques, ragdoll 7 joints, 4 agents de nav,
+           musique procedurale 4 s et effets 3D, reseau loopback UDP.
+
+Bench CPU 640x360, FXAA, ombres low 512, APEX_BENCH=200, APEX_AUDIO=0, 3 passages :
+  Passage 1 : 17,07 ms | 59 fps | 2 103 triangles | draws 29->22 | instances 29
+  Passage 2 : 17,08 ms | 59 fps | 2 107 triangles | lots 2 | culledBoxes 14
+  Passage 3 : 17,81 ms | 56 fps | 2 133 triangles | LOD 6/0/0/0
+  Mediane   : 17,08 ms / 59 fps | cellules chargees 4 / 3 / 3
+  Controle final apres docs : 17,42 ms / 57 fps | 2 106 triangles (meme scene).
+  Cible 60 fps : MANQUEE de peu (59 fps median, 56 au pire passage).
+
+Smoke CTest (APEX_OFFSCREEN=1 APEX_BENCH=180 APEX_SHOWCASE_SMOKE=1 APEX_AUDIO=0
+APEX_GPU=0) :
+  [showcase-smoke] ok: cells=4 props=12 hero=animating bodies=26 ragdoll=7
+                    nav=4/4 audio=null net=connected/2 snapshots steps=106
+  APEX_SHOWCASE_NET=0 : net=off/0, sortie 0.
+
+CTest : enable_testing() + 20 tests (19 checkers + RenderbudShowSmoke), WORKING_
+DIRECTORY racine du depot. Resultat local Windows : 20/20 verts, 43,7 s
+(ApexStreamCheck ~18,7 s, ApexSimCheck ~15,1 s, RenderbudShowSmoke ~3,4 s).
+Ecart corrige : ApexSceneV2Check mettait un scene::CommandBuffer de 8 192
+commandes (environ 2 Mio) sur la pile Windows de 1 Mio -> 0xC00000FD ; place en
+stockage statique dans le test, sans changement moteur.
+
+Editeur : ApexEditorCheck (testShowcaseScene) ouvre scenes/showcase.apex, trouve
+le terrain 33x33 et le rig sidecar (2 clips, 2 etats, 2 transitions), modifie
+la transform et le nom du heros, sculpte le terrain, sauvegarde .apex + .rig
+temporaires, recharge et verifie. Captures : docs/showcase.png (640x360, trame
+90) et docs/editor_showcase.png (1280x720, 12 trames), relues apres BMP -> PNG.
+
+CI : .github/workflows/ci.yml (Windows MSYS2 UCRT64, Linux Vulkan, macOS Clang) :
+configure Release + build + ctest. installers.yml lance aussi ctest Linux/macOS.
+Seules les commandes Windows ont ete executees ici ; Linux/macOS non verifies.
+
+Limites : audio verifie sur backend nul seulement, ragdoll non skinne sur le
+maillage du heros, streaming recopie manuellement vers le monde du moteur (pas
+de mesure zero-allocation dans RenderbudShow), reseau loopback mono-processus,
+edition interactive a la souris non rejouee, 59 fps median. Detail et hors-
+perimetre dans docs/showcase.md et PLAN.md section 17.
+Code : modifications locales non commitees, aucun commit/push effectue.
