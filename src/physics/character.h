@@ -28,6 +28,11 @@ struct CharacterController {
     {
         shape = Shape::capsule(radius, halfHeight);
     }
+    // Compound controller support: the shape is a local list of convex parts;
+    // static/world overlap queries test each part exactly. Character vs body
+    // resolution uses the shape support function (convex hull approximation)
+    // unless the caller supplies a primitive shape.
+    void setCompound(const Shape &compoundShape) noexcept { shape = compoundShape; }
     void setPosition(Vec3 p) noexcept
     {
         position = p;
