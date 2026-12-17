@@ -83,23 +83,25 @@ autour.
 
 ## L'éditeur
 
-`ApexEditor` est la fenêtre où on code, scène ou jeu complet. Le panneau de
-droite contient six fichiers en onglets : un `.apex` place les entités, un `.cpp`
-porte la logique du jeu. Pas de fichier à ouvrir à la main : on écrit le texte,
-on appuie sur **F5**, la scène est relue ou le projet est recompilé, et le rendu
-suit à gauche.
+`ApexEditor` est la fenêtre où on code, scène ou jeu complet. Un `.apex` place
+les entités, un `.cpp` porte la logique du jeu, un `.apexscript` le script. Pas
+de fichier à ouvrir à la main : on écrit le texte, on appuie sur **F5**, la scène
+est relue ou le projet est recompilé, et le rendu suit dans le viewport.
 
 ![Éditeur](docs/editor.png)
 
-La fenêtre a quatre zones : la liste des entités à gauche (mise à jour en
-direct), le rendu 3D au centre, l'éditeur de code à droite, et la barre d'état en
-bas (ligne, colonne, nombre d'entités, état du fichier).
+La fenêtre est un dock : **Hiérarchie** et **Inspecteur** à gauche, viewport 3D
+au centre, et en bas trois onglets **Console**, **Code** et **Animation** (Console
+actif par défaut). La timeline d'animation édite les clés de transformation par
+nœud (2 clips × 8 clés, format `.apex` v2), avec lecture/pause, boucle, scrub et
+un aperçu dans le viewport ; chaque édition passe par une commande annulable.
 
 | Zone | Rôle |
 | --- | --- |
-| `SCENE` | une ligne par entité : maillage et position |
-| viewport | le rendu du monde, caméra perspective |
-| `scene.apex`, `Drive.cpp` | le texte du fichier actif, coloré : commentaires, chaînes, `#include`, mots-clés, types, nombres |
+| `Hiérarchie` | une ligne par entité : maillage et position, sélection multiple |
+| viewport | le rendu du monde, caméra perspective, aperçu d'animation |
+| `Inspecteur` | transformation, matériau, composant Animation |
+| bas (Console / Code / Animation) | journal, éditeur de texte coloré, timeline de clés |
 | barre d'état | ligne et colonne du curseur, fichier actif, nombre d'entités, message de compilation |
 
 ![Panneau de code](docs/editor-code.png)
@@ -688,25 +690,31 @@ APEX_BENCH=100 ./build/ApexPbr.exe
         render 1280x720, 4 threads
 ```
 
-Machine de test (quatre threads, **médiane de trois passages**,
-`APEX_BENCH=100`) avec le rendu PBR et FXAA par défaut :
+Machine de test (quatre threads, Release, `APEX_BENCH=200`, PBR et FXAA par
+defaut, un seul programme lance a la fois), campagne du 17 decembre 2026 :
 
-| Scène | Résolution | Triangles | Pixels | Raster | i/s |
+| Scene | Resolution | Triangles | Pixels | Raster | i/s |
 | --- | --- | --- | --- | --- | --- |
-| `ApexDrive` | 640×360 | 2 167 | 273 424 | 33,31 ms | 30 |
-| `ApexAimTrainer` | 640×360 | 4 232 | 173 432 | 26,28 ms | 38 |
-| `ApexPlatformer` | 640×360 | 116 | 18 545 | 3,52 ms | 284 |
-| démo `Renderbud` | 640×360 | ~12 300 | ~227 500 | 34,44 ms | 29 |
-| `ApexPbr` (référence) | 1280×720 | 7 801 | 778 065 | 100,29 ms | 10 |
+| `ApexDrive` | 640×360 | 2 946 | 230 400 | 4,70 / 4,71 / 4,80 ms | 213 / 212 / 208 |
+| `ApexAimTrainer` | 640×360 | 9 361 | 230 400 | 5,59–5,60 ms | 178–179 |
+| `ApexPlatformer` | 640×360 | 252 | 230 400 | 2,15–2,21 ms | 452–465 |
+| demo `Renderbud` | 640×360 | 27 257 | 230 400 | 8,55 ms | 117 |
+| `ApexPbr` (reference) | 1280×720 | 7 801 | 778 065 | 100,29 ms | 10 |
 
-`ApexPbr`, même machine, `APEX_AA=off` : **98,72 ms** avec normal map,
-**83,35 ms** avec `APEX_NORMALMAP=0` ; le normal map coûte ≈15,4 ms (≈15,6 %)
-et FXAA ≈1,6 ms (≈1,6 %). Les scènes existantes coûtent maintenant 1,8 à 2,7×
-plus cher qu'avant le PBR (campagne AA précédente : Drive 12,8 ms, Aim 10,0 ms,
-Platformer 1,5 ms, démo 14,8 ms en 640×360). À 640×360, la conduite (30 i/s),
-l'aim trainer (38 i/s) et la démo (29 i/s) ne tiennent plus les 60 fps sur ce
-CPU ; la plateforme reste à 284 i/s. En 1280×720, `ApexPbr` tourne à ~10 i/s :
-c'est une scène de référence lourde, pas une scène de jeu.
+`ApexPbr` est repris de la campagne precedente (non remesure). La cible de
+conduite, **≥140 i/s à 640×360 sur 4 threads CPU**, est tenue : `ApexDrive`
+tourne à 208–213 i/s (mediane 4,71 ms / 212 i/s). Matrice ombres/AA sur
+`ApexDrive` (meme protocole) : `APEX_SHADOWS=0` 3,18 ms / 314 i/s ;
+`APEX_SHADOW_QUALITY=low APEX_SHADOW_RES=512` 4,23 ms / 236 i/s ;
+`APEX_AA=msaa4` 6,15 ms / 163 i/s ; `APEX_SHADOW_BAKE=1` 7,28 ms / 137 i/s
+(camera mobile : le bake est reinvalide chaque frame) ; `APEX_AA=off`
+5,52 ms / 181 i/s (passage unique, bruit machine). Les jeux tiennent tous le
+budget de 16,6 ms a 60 fps en 640×360.
+
+`ApexPbr`, meme machine, `APEX_AA=off` : **98,72 ms** avec normal map,
+**83,35 ms** avec `APEX_NORMALMAP=0` ; le normal map coute ≈15,4 ms (≈15,6 %)
+et FXAA ≈1,6 ms (≈1,6 %). En 1280×720, `ApexPbr` tourne a ~10 i/s :
+c'est une scene de reference lourde, pas une scene de jeu.
 
 Même bench pour la profondeur, sur `ApexDrive` lors de la campagne profondeur
 (machine plus chargée) : **f32 17,16 ms / 58 i/s**, **u16 (`APEX_DEPTH16=1`)
@@ -722,9 +730,10 @@ Images AA : `docs/aa-drive.png` (les quatre modes sur ApexDrive), `docs/aa-roof.
 (caméra en orbite lente, FXAA et MSAA 4× à deux images rapprochées : aucun
 autre artefact, pas de scintillement avec le mouvement lent).
 
-Une frame à 60 fps dispose de 16,6 ms. Avec le PBR complet, seule la plateforme
-tient ce budget sur ce CPU en 640×360 ; les deux jeux 3D et la démo sont à
-26–34 ms et `ApexPbr` 720p à ~100 ms. `APEX_PROFILE=1` imprime les mêmes
+Une frame à 60 fps dispose de 16,6 ms. Avec le PBR complet, les trois jeux et
+la démo tiennent ce budget en 640×360 sur ce CPU (2,2 à 8,6 ms mesurés), et la
+cible de 140–160 i/s est tenue pour `ApexDrive` ; `ApexPbr` 720p reste une
+scène de référence lourde (~10 i/s). `APEX_PROFILE=1` imprime les mêmes
 compteurs, avec le temps de chaque phase (les pixels comptés dépassent un peu
 l'écran, parce que l'herbe sous la route est encore dessinée).
 
@@ -736,9 +745,9 @@ soit la résolution. Renderbud vise les scènes petites et stylisées : quelques
 milliers de triangles, huit textures procédurales de 64 pixels avec leurs normal
 maps, jusqu'à 16 lumières évaluées par pixel. Dans ce budget il est petit
 (arène de 12 à 48 Mio, zéro allocation par frame), déterministe et démarre en
-quelques millisecondes. Il tient 284 i/s sur la scène plateforme, 29 à 38 i/s
-sur les deux jeux 3D et la démo avec FXAA par défaut, et ~10 i/s sur la scène
-de référence `ApexPbr` en 1280×720.
+quelques millisecondes. Il tient 452–465 i/s sur la scène plateforme, 117 à
+213 i/s sur l'aim trainer, la conduite et la démo avec FXAA par défaut, et
+~10 i/s sur la scène de référence `ApexPbr` en 1280×720.
 
 ### Textures et maillages
 
@@ -835,7 +844,7 @@ int main() {
 | Élément | Rôle |
 | --- | --- |
 | `apex::Config` | titre, taille de fenêtre, résolution interne, capacité, taille de l'arène |
-| `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
+| `apex::Game` | `onStart`, `onFixedUpdate`, `onFrame` (interpolation au rythme du rendu), `onOverlay` (HUD), `onShutdown` |
 | `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setAlbedo`, `setTexture`, `setMaterial`, `setRoughness`, `setMetallic`, `setEmissive`, `clearLights`, `addDirectionalLight`, `addPointLight`, `addSpotLight`, `count` |
 | `apex::Camera` | `lookFrom(position, target)`, `setPerspective(fov)`, `setOrthographic(halfHeight)` |
@@ -847,6 +856,9 @@ Règles dans les rappels :
 
 - `onFixedUpdate` reçoit toujours `1/60` s. Ne lis pas l'horloge : le moteur
   fournit le temps, la simulation reste reproductible.
+- `onFrame(engine, frameSeconds, alpha)` est appelé une fois par frame rendue,
+  après les pas fixes, avec `alpha` entre l'état précédent et l'état courant :
+  c'est là qu'on interpole ou lisse caméra, visée et arme.
 - Aucune allocation : pas de `new`, `malloc`, `std::vector` ni `std::string`.
   La capacité est fixée dans `Config`, `spawn()` refuse au-delà.
 - Une entité = un maillage, une échelle (1 = une unité), une couleur et une
