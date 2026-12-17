@@ -111,6 +111,10 @@ public:
     [[nodiscard]] bool reloadModel(RuntimeModelHandle handle,
                                    AssetError *error = nullptr) noexcept;
     [[nodiscard]] bool reload(const char *path, AssetError *error = nullptr) noexcept;
+    // Reloads every loaded model/texture whose path matches the cooked product
+    // (exact path or same file name). Returns the number of reloaded assets.
+    [[nodiscard]] u32 reloadProduct(const char *productPath,
+                                    AssetError *error = nullptr) noexcept;
     [[nodiscard]] bool addRefModel(RuntimeModelHandle handle) noexcept;
     [[nodiscard]] bool releaseModel(RuntimeModelHandle handle) noexcept;
     [[nodiscard]] u32 modelRefCount(RuntimeModelHandle handle) const noexcept;
