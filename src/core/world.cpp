@@ -30,6 +30,86 @@ Mat4 localMatrix(const scene::TransformComponent &t) noexcept
            Mat4::scaling(t.scale);
 }
 
+void putU16(u8 *out, u16 value) noexcept
+{
+    out[0] = static_cast<u8>(value & 0xFFu);
+    out[1] = static_cast<u8>((value >> 8) & 0xFFu);
+}
+
+void putU32(u8 *out, u32 value) noexcept
+{
+    out[0] = static_cast<u8>(value & 0xFFu);
+    out[1] = static_cast<u8>((value >> 8) & 0xFFu);
+    out[2] = static_cast<u8>((value >> 16) & 0xFFu);
+    out[3] = static_cast<u8>((value >> 24) & 0xFFu);
+}
+
+u16 getU16(const u8 *in) noexcept
+{
+    return static_cast<u16>(static_cast<u16>(in[0]) | (static_cast<u16>(in[1]) << 8));
+}
+
+u32 getU32(const u8 *in) noexcept
+{
+    return static_cast<u32>(in[0]) | (static_cast<u32>(in[1]) << 8) |
+           (static_cast<u32>(in[2]) << 16) | (static_cast<u32>(in[3]) << 24);
+}
+
+u32 floatBits(f32 value) noexcept
+{
+    u32 bits = 0u;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+f32 bitsFloat(u32 bits) noexcept
+{
+    f32 value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+bool validateStateHeader(const u8 *data, u32 size, u32 &tick, u32 &count) noexcept
+{
+    if (data == nullptr || size < kWorldStateHeaderBytes) {
+        return false;
+    }
+    if (getU32(data) != kWorldStateMagic || getU16(data + 4) != kWorldStateVersion ||
+        getU16(data + 6) != 0u) {
+        return false;
+    }
+    tick = getU32(data + 8);
+    count = getU32(data + 12);
+    if (count > World::kMaxEntities) {
+        return false;
+    }
+    const usize expected = static_cast<usize>(kWorldStateHeaderBytes) +
+                           static_cast<usize>(count) * kWorldStateEntityBytes;
+    return expected == size;
+}
+
+bool readStateEntity(const u8 *entry, WorldEntityState &out) noexcept
+{
+    out.slot = getU32(entry);
+    out.generation = getU32(entry + 4);
+    out.position = Vec3(bitsFloat(getU32(entry + 8)), bitsFloat(getU32(entry + 12)),
+                        bitsFloat(getU32(entry + 16)));
+    out.rotation = Vec3(bitsFloat(getU32(entry + 20)), bitsFloat(getU32(entry + 24)),
+                        bitsFloat(getU32(entry + 28)));
+    out.animationClip = getU32(entry + 32);
+    out.animationTime = bitsFloat(getU32(entry + 36));
+    if (out.generation == 0u || out.slot >= World::kMaxEntities) {
+        return false;
+    }
+    if (!std::isfinite(out.position.x) || !std::isfinite(out.position.y) ||
+        !std::isfinite(out.position.z) || !std::isfinite(out.rotation.x) ||
+        !std::isfinite(out.rotation.y) || !std::isfinite(out.rotation.z) ||
+        !std::isfinite(out.animationTime)) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
@@ -50,6 +130,8 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
     animation_ = arena.allocateArray<scene::AnimationComponent>(capacity);
     skinnedAnimation_ = arena.allocateArray<scene::SkinnedAnimationComponent>(capacity);
     name_ = arena.allocateArray<scene::NameComponent>(capacity);
+    animClip_ = arena.allocateArray<u32>(capacity);
+    animTime_ = arena.allocateArray<f32>(capacity);
     mask_ = arena.allocateArray<u32>(capacity);
     generation_ = arena.allocateArray<u32>(capacity);
     alive_ = arena.allocateArray<u8>(capacity);
@@ -70,7 +152,8 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
     const bool ok = local_ != nullptr && previous_ != nullptr && render_ != nullptr &&
                     collider_ != nullptr && lightComp_ != nullptr && script_ != nullptr &&
                     animation_ != nullptr && skinnedAnimation_ != nullptr &&
-                    name_ != nullptr && mask_ != nullptr && generation_ != nullptr &&
+                    name_ != nullptr && animClip_ != nullptr && animTime_ != nullptr &&
+                    mask_ != nullptr && generation_ != nullptr &&
                     alive_ != nullptr && parent_ != nullptr && firstChild_ != nullptr &&
                     nextSibling_ != nullptr && prevSibling_ != nullptr &&
                     world_ != nullptr && renderWorld_ != nullptr && order_ != nullptr &&
@@ -107,6 +190,8 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
         animation_[i] = scene::AnimationComponent{};
         skinnedAnimation_[i] = scene::SkinnedAnimationComponent{};
         name_[i] = scene::NameComponent{};
+        animClip_[i] = 0u;
+        animTime_[i] = 0.0f;
         world_[i] = Mat4::identity();
         renderWorld_[i] = Mat4::identity();
         order_[i] = kInvalidEntity;
@@ -123,7 +208,7 @@ usize World::byteSize() const noexcept
                 sizeof(scene::ColliderComponent) + sizeof(scene::LightComponent) +
                 sizeof(scene::ScriptComponent) + sizeof(scene::AnimationComponent) +
                 sizeof(scene::SkinnedAnimationComponent) + sizeof(scene::NameComponent) +
-                sizeof(u32) * 11u + sizeof(u8) * 2u + sizeof(Mat4) * 2u) +
+                sizeof(u32) * 12u + sizeof(f32) + sizeof(u8) * 2u + sizeof(Mat4) * 2u) +
            static_cast<usize>(renderer::kMaxWorldLights) * sizeof(renderer::Light);
 }
 
@@ -149,6 +234,8 @@ void World::clear() noexcept
         animation_[i] = scene::AnimationComponent{};
         skinnedAnimation_[i] = scene::SkinnedAnimationComponent{};
         name_[i] = scene::NameComponent{};
+        animClip_[i] = 0u;
+        animTime_[i] = 0.0f;
         world_[i] = Mat4::identity();
         renderWorld_[i] = Mat4::identity();
         order_[i] = kInvalidEntity;
@@ -161,6 +248,7 @@ void World::clear() noexcept
     freeHead_ = kInvalidEntity;
     lightCount_ = 0;
     transformsDirty_ = true;
+    terrain_.clear();
 }
 
 Entity World::createEntity() noexcept
@@ -188,6 +276,8 @@ Entity World::createEntity() noexcept
     animation_[slot] = scene::AnimationComponent{};
     skinnedAnimation_[slot] = scene::SkinnedAnimationComponent{};
     name_[slot] = scene::NameComponent{};
+    animClip_[slot] = 0u;
+    animTime_[slot] = 0.0f;
     parent_[slot] = kInvalidEntity;
     firstChild_[slot] = kInvalidEntity;
     nextSibling_[slot] = kInvalidEntity;
@@ -1264,6 +1354,193 @@ void World::beginStep() noexcept
             previous_[i] = local_[i];
         }
     }
+}
+
+void World::setSimpleAnimation(Entity entity, u32 clip, f32 time) noexcept
+{
+    if (!isValid(entity)) {
+        return;
+    }
+    animClip_[entity.index] = clip;
+    animTime_[entity.index] = (std::isfinite(time) && time >= 0.0f) ? time : 0.0f;
+}
+
+u32 World::simpleAnimationClip(Entity entity) const noexcept
+{
+    return isValid(entity) ? animClip_[entity.index] : 0u;
+}
+
+f32 World::simpleAnimationTime(Entity entity) const noexcept
+{
+    return isValid(entity) ? animTime_[entity.index] : 0.0f;
+}
+
+u32 World::serializeState(u8 *out, u32 capacity, u32 tick) const noexcept
+{
+    if (out == nullptr || capacity < kWorldStateHeaderBytes) {
+        return 0u;
+    }
+    u32 count = 0u;
+    for (u32 i = 0; i < slotCount_; ++i) {
+        if (alive_[i] != 0u) {
+            ++count;
+        }
+    }
+    // Snapshots fit one packet: serialize the lowest slots that fit instead of
+    // dropping the whole snapshot when the world grows past the budget. A
+    // caller with a tiny buffer still gets 0, never a truncated packet.
+    const u32 fit = (capacity - kWorldStateHeaderBytes) / kWorldStateEntityBytes;
+    if (count > fit) {
+        count = fit;
+    }
+    if (count == 0u && aliveCount_ > 0u) {
+        return 0u;
+    }
+    const usize total = static_cast<usize>(kWorldStateHeaderBytes) +
+                        static_cast<usize>(count) * kWorldStateEntityBytes;
+    if (total > capacity) {
+        return 0u;
+    }
+    putU32(out, kWorldStateMagic);
+    putU16(out + 4, kWorldStateVersion);
+    putU16(out + 6, 0u);
+    putU32(out + 8, tick);
+    putU32(out + 12, count);
+    u32 offset = kWorldStateHeaderBytes;
+    u32 written = 0u;
+    for (u32 i = 0; i < slotCount_ && written < count; ++i) {
+        if (alive_[i] == 0u) {
+            continue;
+        }
+        ++written;
+        u8 *entry = out + offset;
+        putU32(entry, i);
+        putU32(entry + 4, generation_[i]);
+        putU32(entry + 8, floatBits(local_[i].position.x));
+        putU32(entry + 12, floatBits(local_[i].position.y));
+        putU32(entry + 16, floatBits(local_[i].position.z));
+        putU32(entry + 20, floatBits(local_[i].rotation.x));
+        putU32(entry + 24, floatBits(local_[i].rotation.y));
+        putU32(entry + 28, floatBits(local_[i].rotation.z));
+        putU32(entry + 32, animClip_[i]);
+        putU32(entry + 36, floatBits(animTime_[i]));
+        offset += kWorldStateEntityBytes;
+    }
+    return offset;
+}
+
+bool World::parseState(const u8 *data, u32 size, u32 &outTick,
+                       WorldEntityState *outEntities, u32 maxEntities,
+                       u32 &outCount) noexcept
+{
+    outCount = 0u;
+    if (outEntities == nullptr && maxEntities > 0u) {
+        return false;
+    }
+    u32 tick = 0u;
+    u32 count = 0u;
+    if (!validateStateHeader(data, size, tick, count) || count > maxEntities) {
+        return false;
+    }
+    u32 previousSlot = 0u;
+    for (u32 i = 0; i < count; ++i) {
+        WorldEntityState entry{};
+        if (!readStateEntity(data + kWorldStateHeaderBytes + i * kWorldStateEntityBytes, entry)) {
+            return false;
+        }
+        if (i > 0u && entry.slot <= previousSlot) {
+            return false;
+        }
+        previousSlot = entry.slot;
+        outEntities[i] = entry;
+    }
+    outTick = tick;
+    outCount = count;
+    return true;
+}
+
+bool World::deserializeState(const u8 *data, u32 size, u32 *outTick) noexcept
+{
+    u32 tick = 0u;
+    u32 count = 0u;
+    if (!validateStateHeader(data, size, tick, count) || count > capacity_) {
+        return false;
+    }
+    u32 previousSlot = 0u;
+    for (u32 i = 0; i < count; ++i) {
+        WorldEntityState entry{};
+        if (!readStateEntity(data + kWorldStateHeaderBytes + i * kWorldStateEntityBytes, entry) ||
+            entry.slot >= capacity_ || (i > 0u && entry.slot <= previousSlot)) {
+            return false;
+        }
+        previousSlot = entry.slot;
+    }
+    clear();
+    for (u32 i = 0; i < count; ++i) {
+        const u8 *entry = data + kWorldStateHeaderBytes + i * kWorldStateEntityBytes;
+        WorldEntityState state{};
+        (void)readStateEntity(entry, state);
+        const u32 slot = state.slot;
+        generation_[slot] = state.generation;
+        alive_[slot] = 1;
+        mask_[slot] = scene::kComponentTransform | scene::kComponentName;
+        local_[slot] = scene::TransformComponent{};
+        local_[slot].position = state.position;
+        local_[slot].rotation = state.rotation;
+        previous_[slot] = local_[slot];
+        animClip_[slot] = state.animationClip;
+        animTime_[slot] = state.animationTime;
+        if (slot + 1u > slotCount_) {
+            slotCount_ = slot + 1u;
+        }
+        ++aliveCount_;
+    }
+    transformsDirty_ = true;
+    updateTransforms();
+    if (outTick != nullptr) {
+        *outTick = tick;
+    }
+    return true;
+}
+
+bool World::applyState(const WorldEntityState *entities, u32 count) noexcept
+{
+    if ((entities == nullptr && count > 0u) || count > capacity_) {
+        return false;
+    }
+    u32 previousSlot = 0u;
+    for (u32 i = 0; i < count; ++i) {
+        const WorldEntityState &entry = entities[i];
+        if (entry.slot >= capacity_ || entry.generation == 0u ||
+            (i > 0u && entry.slot <= previousSlot) || !std::isfinite(entry.position.x) ||
+            !std::isfinite(entry.position.y) || !std::isfinite(entry.position.z) ||
+            !std::isfinite(entry.rotation.x) || !std::isfinite(entry.rotation.y) ||
+            !std::isfinite(entry.rotation.z) || !std::isfinite(entry.animationTime)) {
+            return false;
+        }
+        previousSlot = entry.slot;
+    }
+    clear();
+    for (u32 i = 0; i < count; ++i) {
+        const WorldEntityState &entry = entities[i];
+        const u32 slot = entry.slot;
+        generation_[slot] = entry.generation;
+        alive_[slot] = 1;
+        mask_[slot] = scene::kComponentTransform | scene::kComponentName;
+        local_[slot] = scene::TransformComponent{};
+        local_[slot].position = entry.position;
+        local_[slot].rotation = entry.rotation;
+        previous_[slot] = local_[slot];
+        animClip_[slot] = entry.animationClip;
+        animTime_[slot] = entry.animationTime;
+        if (slot + 1u > slotCount_) {
+            slotCount_ = slot + 1u;
+        }
+        ++aliveCount_;
+    }
+    transformsDirty_ = true;
+    updateTransforms();
+    return true;
 }
 
 } // namespace apex
