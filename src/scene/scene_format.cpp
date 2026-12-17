@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace apex::scene {
@@ -306,6 +307,9 @@ bool parseMeshLine(World &world, Entity entity, const Token *tokens, u32 count,
         return false;
     }
     RenderComponent render;
+    if (const RenderComponent *existing = world.getComponent<RenderComponent>(entity)) {
+        render = *existing;
+    }
     if (!parseMeshToken(tokens[1].text, render.mesh)) {
         setError(error, lineNumber, tokens[1].column, "unknown mesh");
         return false;
@@ -356,6 +360,29 @@ bool parseMeshLine(World &world, Entity entity, const Token *tokens, u32 count,
             return false;
         }
     }
+    world.setRenderRaw(entity, render);
+    return true;
+}
+
+bool parseAssetLine(World &world, Entity entity, const Token *tokens, u32 count,
+                    SceneError *error, u32 lineNumber) noexcept
+{
+    if (count != 2u) {
+        setError(error, lineNumber, tokens[0].column,
+                 "expected: asset \"path/to/model.apxb\"");
+        return false;
+    }
+    const usize length = std::strlen(tokens[1].text);
+    if (length == 0u || length >= kMaxAssetPath) {
+        setError(error, lineNumber, tokens[1].column, "asset path is empty or too long");
+        return false;
+    }
+    RenderComponent render;
+    if (const RenderComponent *existing = world.getComponent<RenderComponent>(entity)) {
+        render = *existing;
+    }
+    copyText(render.assetPath, sizeof(render.assetPath), tokens[1].text);
+    render.assetToken = 0u;
     world.setRenderRaw(entity, render);
     return true;
 }
@@ -640,6 +667,7 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
     bool headerSeen = false;
     u32 lineNumber = 0;
     Entity current = Entity::invalid();
+    u32 animClipIndex = 0xFFFFFFFFu;
     std::vector<Entity> idMap;
     std::vector<u32> parentIds;
     std::vector<u32> parentLines;
@@ -737,6 +765,7 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
             parentIds[id] = parentId;
             parentLines[id] = lineNumber;
             current = entity;
+            animClipIndex = 0xFFFFFFFFu;
             continue;
         }
 
@@ -751,6 +780,11 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
             }
         } else if (std::strcmp(tokens[0].text, "mesh") == 0) {
             if (!parseMeshLine(world, current, tokens, count, error, lineNumber)) {
+                world.clear();
+                return false;
+            }
+        } else if (std::strcmp(tokens[0].text, "asset") == 0) {
+            if (!parseAssetLine(world, current, tokens, count, error, lineNumber)) {
                 world.clear();
                 return false;
             }
@@ -769,6 +803,80 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
                 return fail(lineNumber, tokens[0].column, "script needs a name");
             }
             world.setScriptRaw(current, tokens[1].text);
+        } else if (std::strcmp(tokens[0].text, "animation") == 0) {
+            if (count < 7u || std::strcmp(tokens[1].text, "clip") != 0 ||
+                std::strcmp(tokens[3].text, "duration") != 0 ||
+                std::strcmp(tokens[5].text, "loop") != 0) {
+                return fail(lineNumber, tokens[0].column,
+                            "expected: animation clip \"name\" duration <s> loop <0|1>");
+            }
+            f32 duration = 0.0f;
+            u32 loop = 0;
+            if (!parseFloat(tokens[4].text, duration) || duration <= 0.0f) {
+                return fail(lineNumber, tokens[4].column, "invalid animation duration");
+            }
+            if (!parseU32(tokens[6].text, loop) || loop > 1u) {
+                return fail(lineNumber, tokens[6].column, "animation loop must be 0 or 1");
+            }
+            if (!world.hasComponent<AnimationComponent>(current)) {
+                (void)world.addComponent<AnimationComponent>(current);
+            }
+            AnimationComponent *anim = world.animationAt(current);
+            if (anim == nullptr || anim->clipCount >= kMaxAnimationClips) {
+                return fail(lineNumber, tokens[0].column, "too many animation clips");
+            }
+            AnimationClip &clip = anim->clips[anim->clipCount];
+            clip = AnimationClip{};
+            copyText(clip.name, sizeof(clip.name), tokens[2].text);
+            clip.duration = duration;
+            clip.loop = loop != 0u;
+            clip.keyCount = 0;
+            animClipIndex = anim->clipCount;
+            ++anim->clipCount;
+        } else if (std::strcmp(tokens[0].text, "key") == 0) {
+            if (animClipIndex == 0xFFFFFFFFu) {
+                return fail(lineNumber, tokens[0].column, "key outside an animation");
+            }
+            if (count < 14u || std::strcmp(tokens[2].text, "position") != 0 ||
+                std::strcmp(tokens[6].text, "rotation") != 0 ||
+                std::strcmp(tokens[10].text, "scale") != 0) {
+                return fail(lineNumber, tokens[0].column,
+                            "expected: key <time> position x y z rotation rx ry rz scale sx sy sz");
+            }
+            f32 time = 0.0f;
+            Vec3 position{};
+            Vec3 rotation{};
+            Vec3 scale{};
+            if (!parseFloat(tokens[1].text, time) || time < 0.0f) {
+                return fail(lineNumber, tokens[1].column, "invalid key time");
+            }
+            if (!parseVec3(tokens, 3, position) || !parseVec3(tokens, 7, rotation) ||
+                !parseVec3(tokens, 11, scale)) {
+                return fail(lineNumber, tokens[3].column, "invalid key values");
+            }
+            AnimationComponent *anim = world.animationAt(current);
+            if (anim == nullptr || animClipIndex >= anim->clipCount) {
+                return fail(lineNumber, tokens[0].column, "key has no animation clip");
+            }
+            AnimationClip &clip = anim->clips[animClipIndex];
+            if (clip.keyCount >= kMaxAnimationKeys) {
+                return fail(lineNumber, tokens[0].column, "too many animation keys");
+            }
+            AnimationKey &key = clip.keys[clip.keyCount];
+            key.time = time;
+            key.transform.position = position;
+            key.transform.rotation = rotation;
+            key.transform.scale = scale;
+            ++clip.keyCount;
+            // Keep keys sorted by time so sampling is a simple scan.
+            for (u32 k = clip.keyCount - 1u; k > 0u; --k) {
+                if (clip.keys[k - 1u].time <= clip.keys[k].time) {
+                    break;
+                }
+                const AnimationKey swap = clip.keys[k - 1u];
+                clip.keys[k - 1u] = clip.keys[k];
+                clip.keys[k] = swap;
+            }
         } else {
             return fail(lineNumber, tokens[0].column, "unknown scene keyword");
         }
@@ -872,6 +980,12 @@ bool saveSceneText(const World &world, const char *path, const char *sceneName,
                           static_cast<double>(render->emissive.x),
                           static_cast<double>(render->emissive.y),
                           static_cast<double>(render->emissive.z));
+                if (render->assetPath[0] != '\0') {
+                    const char assetPrefix[] = "  asset ";
+                    out.insert(out.end(), assetPrefix, assetPrefix + sizeof(assetPrefix) - 1u);
+                    appendQuoted(out, render->assetPath);
+                    out.push_back('\n');
+                }
             }
         }
         if (const ColliderComponent *collider = world.colliderAt(entity)) {
@@ -915,6 +1029,33 @@ bool saveSceneText(const World &world, const char *path, const char *sceneName,
                           static_cast<double>(light->range),
                           static_cast<double>(light->innerAngle),
                           static_cast<double>(light->outerAngle));
+            }
+        }
+        if (const AnimationComponent *anim = world.animationAt(entity)) {
+            for (u32 c = 0; c < anim->clipCount && c < kMaxAnimationClips; ++c) {
+                const AnimationClip &clip = anim->clips[c];
+                const char clipPrefix[] = "  animation clip ";
+                out.insert(out.end(), clipPrefix, clipPrefix + sizeof(clipPrefix) - 1u);
+                appendQuoted(out, clip.name);
+                appendFmt(out, " duration %.9g loop %u\n",
+                          static_cast<double>(clip.duration), clip.loop ? 1u : 0u);
+                for (u32 k = 0; k < clip.keyCount && k < kMaxAnimationKeys; ++k) {
+                    const AnimationKey &key = clip.keys[k];
+                    const TransformComponent &t = key.transform;
+                    appendFmt(out,
+                              "    key %.9g position %.9g %.9g %.9g rotation %.9g %.9g %.9g "
+                              "scale %.9g %.9g %.9g\n",
+                              static_cast<double>(key.time),
+                              static_cast<double>(t.position.x),
+                              static_cast<double>(t.position.y),
+                              static_cast<double>(t.position.z),
+                              static_cast<double>(t.rotation.x),
+                              static_cast<double>(t.rotation.y),
+                              static_cast<double>(t.rotation.z),
+                              static_cast<double>(t.scale.x),
+                              static_cast<double>(t.scale.y),
+                              static_cast<double>(t.scale.z));
+                }
             }
         }
         const char *script = world.scriptAt(entity);
@@ -1000,7 +1141,9 @@ bool saveSceneBinary(const World &world, const char *path, const char *sceneName
         rec.scale[0] = t.scale.x;
         rec.scale[1] = t.scale.y;
         rec.scale[2] = t.scale.z;
-        rec.mask = world.componentMask(entity);
+        // Animation clips are text-only: the binary record keeps its 220-byte
+        // layout, so the animation bit is cleared in the binary form.
+        rec.mask = world.componentMask(entity) & ~kComponentAnimation;
         if (const RenderComponent *r = world.getComponent<RenderComponent>(entity)) {
             rec.mesh = static_cast<u32>(r->mesh);
             rec.texture = static_cast<u32>(r->texture);
@@ -1032,6 +1175,32 @@ bool saveSceneBinary(const World &world, const char *path, const char *sceneName
         }
         copyText(rec.script, sizeof(rec.script), world.scriptAt(entity));
         appendBytes(out, &rec, sizeof(rec));
+    }
+
+    // Optional asset extension after the fixed 220-byte records: old scenes
+    // have no trailer, and old readers already ignore trailing bytes. Only
+    // emitted when at least one entity references a cooked model.
+    {
+        u32 assetCount = 0u;
+        for (u32 slot = 0u; slot < world.count(); ++slot) {
+            if (world.isAlive(slot) && world.hasAssetAt(slot)) {
+                ++assetCount;
+            }
+        }
+        if (assetCount > 0u) {
+            appendBytes(out, "ASET", 4);
+            appendU32(out, assetCount);
+            for (u32 slot = 0u; slot < world.count(); ++slot) {
+                if (!world.isAlive(slot) || !world.hasAssetAt(slot)) {
+                    continue;
+                }
+                const char *assetPath = world.assetPathAt(slot);
+                const u32 pathLen = static_cast<u32>(std::strlen(assetPath));
+                appendU32(out, fileIds[slot]);
+                appendU32(out, pathLen);
+                appendBytes(out, assetPath, pathLen);
+            }
+        }
     }
 
     std::FILE *file = std::fopen(path, "wb");
@@ -1088,6 +1257,7 @@ bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
 
     std::vector<Entity> idMap(static_cast<usize>(entityCount) + 1u, Entity::invalid());
     std::vector<u32> parentIds(static_cast<usize>(entityCount) + 1u, 0u);
+    std::vector<std::string> assetPaths(static_cast<usize>(entityCount) + 1u);
     bool ok = true;
     for (u32 i = 0; ok && i < entityCount; ++i) {
         BinaryRecord rec{};
@@ -1150,6 +1320,47 @@ bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
         world.clear();
         setError(error, 0, 0, "truncated or invalid binary scene");
         return false;
+    }
+    if (static_cast<usize>(end - cursor) >= 8u && std::memcmp(cursor, "ASET", 4) == 0) {
+        cursor += 4;
+        u32 assetCount = 0u;
+        if (!readU32From(cursor, end, assetCount) || assetCount > entityCount) {
+            world.clear();
+            setError(error, 0, 0, "truncated binary asset extension");
+            return false;
+        }
+        for (u32 a = 0u; a < assetCount; ++a) {
+            u32 fileId = 0u;
+            u32 pathLen = 0u;
+            if (!readU32From(cursor, end, fileId) || !readU32From(cursor, end, pathLen) ||
+                fileId == 0u || fileId > entityCount || pathLen == 0u ||
+                pathLen >= kMaxAssetPath ||
+                static_cast<usize>(end - cursor) < pathLen) {
+                world.clear();
+                setError(error, 0, 0, "invalid binary asset extension");
+                return false;
+            }
+            if (!idMap[fileId].valid()) {
+                world.clear();
+                setError(error, 0, 0, "asset references an unknown entity");
+                return false;
+            }
+            assetPaths[fileId].assign(reinterpret_cast<const char *>(cursor), pathLen);
+            cursor += pathLen;
+        }
+        for (u32 id = 1u; id <= entityCount; ++id) {
+            if (assetPaths[id].empty()) {
+                continue;
+            }
+            RenderComponent render;
+            if (const RenderComponent *existing =
+                    world.getComponent<RenderComponent>(idMap[id])) {
+                render = *existing;
+            }
+            copyText(render.assetPath, sizeof(render.assetPath), assetPaths[id].c_str());
+            render.assetToken = 0u;
+            world.setRenderRaw(idMap[id], render);
+        }
     }
     for (u32 id = 1u; id <= entityCount; ++id) {
         if (!idMap[id].valid()) {
