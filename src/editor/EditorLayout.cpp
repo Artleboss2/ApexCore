@@ -120,6 +120,8 @@ const char *panelName(PanelId panel) noexcept
         return "Code";
     case PanelId::Animation:
         return "Animation";
+    case PanelId::Asset:
+        return "Asset";
     default:
         return "?";
     }
@@ -167,6 +169,7 @@ void EditorLayout::resetDefault()
     zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Console);
     zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Code);
     zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Animation);
+    zones[static_cast<u32>(DockZone::Bottom)].tabs.push_back(PanelId::Asset);
     zones[static_cast<u32>(DockZone::Bottom)].active = 0;
     leftWidth = 220.0f;
     rightWidth = 260.0f;
