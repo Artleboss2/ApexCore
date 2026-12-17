@@ -71,6 +71,7 @@ public:
 private:
     void restart(apex::Engine &engine) noexcept;
     void drawPauseMenu(apex::Engine &engine) noexcept;
+    void drawWinOverlay(apex::Engine &engine) noexcept;
     void updateCharacter(apex::Engine &engine) noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
 
@@ -88,6 +89,8 @@ private:
     apex::u32 collected_ = 0;
     apex::f32 clock_ = 0.0f;
     apex::f32 bestTime_ = 0.0f;
+    apex::f32 winTime_ = 0.0f;
+    apex::f32 facing_ = 1.0f; // +1 faces right, -1 faces left
     gamelogic::JumpAids jump_;
     apex::physics::PhysicsWorld physics_;
     apex::physics::CharacterController controller_;
@@ -97,10 +100,13 @@ private:
     apex::Entity body_;
     apex::Entity head_;
     apex::Entity cap_;
-    apex::Entity armLeft_;
-    apex::Entity armRight_;
-    apex::Entity legLeft_;
-    apex::Entity legRight_;
+    apex::Entity capBrim_;
+    apex::Entity nose_;
+    apex::Entity eye_;
+    apex::Entity armFront_;
+    apex::Entity armBack_;
+    apex::Entity legFront_;
+    apex::Entity legBack_;
 
     apex::Entity coinEntity_[kCoinCount]{};
     Coin coins_[kCoinCount]{};
@@ -166,48 +172,66 @@ void buildPlatformerPrefabs(apex::scene::PrefabLibrary &lib) noexcept
     goal.nodes[2].transform.scale = Vec3(1.3f, 0.8f, 0.08f);
     (void)lib.add(goal);
 
+    // Profile character: built facing +X, so the orthographic side camera
+    // sees the nose, one eye, the cap brim, one arm and one leg in profile.
+    // Rotating the root by 180 degrees turns the hero to the left.
     Prefab character{};
     std::snprintf(character.name, sizeof(character.name), "%s", "character");
-    character.nodeCount = 8;
+    character.nodeCount = 11;
     node(character.nodes[0], "character", -1);
     character.nodes[0].hasRender = false;
     node(character.nodes[1], "body", 0);
     character.nodes[1].render.mesh = Mesh::Box;
     character.nodes[1].render.color = packColor(Vec3(0.18f, 0.36f, 0.78f));
-    character.nodes[1].transform.scale = Vec3(0.78f, 0.70f, 0.62f);
+    character.nodes[1].transform.scale = Vec3(0.46f, 0.70f, 0.58f);
     node(character.nodes[2], "head", 0);
     character.nodes[2].render.mesh = Mesh::Box;
     character.nodes[2].render.texture = Texture::Wood;
     character.nodes[2].render.color = packColor(Vec3(1.0f, 0.84f, 0.68f));
     character.nodes[2].render.roughness = renderer::materialRoughness(Texture::Wood);
     character.nodes[2].render.metallic = renderer::materialMetallic(Texture::Wood);
-    character.nodes[2].transform.position = Vec3(0.0f, 0.62f, 0.0f);
-    character.nodes[2].transform.scale = Vec3(0.58f, 0.52f, 0.55f);
+    character.nodes[2].transform.position = Vec3(0.02f, 0.62f, 0.0f);
+    character.nodes[2].transform.scale = Vec3(0.46f, 0.50f, 0.48f);
     node(character.nodes[3], "cap", 0);
     character.nodes[3].render.mesh = Mesh::Box;
     character.nodes[3].render.color = packColor(Vec3(0.86f, 0.20f, 0.18f));
     character.nodes[3].transform.position = Vec3(0.0f, 0.93f, 0.0f);
-    character.nodes[3].transform.scale = Vec3(0.64f, 0.16f, 0.60f);
-    node(character.nodes[4], "armLeft", 0);
+    character.nodes[3].transform.scale = Vec3(0.50f, 0.16f, 0.52f);
+    node(character.nodes[4], "capBrim", 0);
     character.nodes[4].render.mesh = Mesh::Box;
-    character.nodes[4].render.color = packColor(Vec3(1.0f, 0.84f, 0.68f));
-    character.nodes[4].transform.position = Vec3(-0.50f, -0.02f, 0.0f);
-    character.nodes[4].transform.scale = Vec3(0.18f, 0.52f, 0.45f);
-    node(character.nodes[5], "armRight", 0);
+    character.nodes[4].render.color = packColor(Vec3(0.70f, 0.14f, 0.12f));
+    character.nodes[4].transform.position = Vec3(0.33f, 0.88f, 0.0f);
+    character.nodes[4].transform.scale = Vec3(0.30f, 0.07f, 0.46f);
+    node(character.nodes[5], "nose", 0);
     character.nodes[5].render.mesh = Mesh::Box;
-    character.nodes[5].render.color = packColor(Vec3(1.0f, 0.84f, 0.68f));
-    character.nodes[5].transform.position = Vec3(0.50f, -0.02f, 0.0f);
-    character.nodes[5].transform.scale = Vec3(0.18f, 0.52f, 0.45f);
-    node(character.nodes[6], "legLeft", 0);
+    character.nodes[5].render.color = packColor(Vec3(1.0f, 0.78f, 0.60f));
+    character.nodes[5].transform.position = Vec3(0.27f, 0.60f, 0.0f);
+    character.nodes[5].transform.scale = Vec3(0.14f, 0.13f, 0.18f);
+    node(character.nodes[6], "eye", 0);
     character.nodes[6].render.mesh = Mesh::Box;
-    character.nodes[6].render.color = packColor(Vec3(0.22f, 0.26f, 0.42f));
-    character.nodes[6].transform.position = Vec3(-0.20f, -0.68f, 0.0f);
-    character.nodes[6].transform.scale = Vec3(0.28f, 0.55f, 0.55f);
-    node(character.nodes[7], "legRight", 0);
+    character.nodes[6].render.color = packColor(Vec3(0.06f, 0.07f, 0.09f));
+    character.nodes[6].transform.position = Vec3(0.14f, 0.71f, 0.245f);
+    character.nodes[6].transform.scale = Vec3(0.09f, 0.11f, 0.03f);
+    node(character.nodes[7], "armFront", 0);
     character.nodes[7].render.mesh = Mesh::Box;
-    character.nodes[7].render.color = packColor(Vec3(0.22f, 0.26f, 0.42f));
-    character.nodes[7].transform.position = Vec3(0.20f, -0.68f, 0.0f);
-    character.nodes[7].transform.scale = Vec3(0.28f, 0.55f, 0.55f);
+    character.nodes[7].render.color = packColor(Vec3(0.18f, 0.36f, 0.78f));
+    character.nodes[7].transform.position = Vec3(0.02f, -0.02f, 0.37f);
+    character.nodes[7].transform.scale = Vec3(0.20f, 0.52f, 0.16f);
+    node(character.nodes[8], "armBack", 0);
+    character.nodes[8].render.mesh = Mesh::Box;
+    character.nodes[8].render.color = packColor(Vec3(0.14f, 0.28f, 0.62f));
+    character.nodes[8].transform.position = Vec3(0.02f, -0.02f, -0.37f);
+    character.nodes[8].transform.scale = Vec3(0.20f, 0.52f, 0.16f);
+    node(character.nodes[9], "legFront", 0);
+    character.nodes[9].render.mesh = Mesh::Box;
+    character.nodes[9].render.color = packColor(Vec3(0.22f, 0.26f, 0.42f));
+    character.nodes[9].transform.position = Vec3(0.0f, -0.68f, 0.18f);
+    character.nodes[9].transform.scale = Vec3(0.28f, 0.55f, 0.20f);
+    node(character.nodes[10], "legBack", 0);
+    character.nodes[10].render.mesh = Mesh::Box;
+    character.nodes[10].render.color = packColor(Vec3(0.16f, 0.20f, 0.34f));
+    character.nodes[10].transform.position = Vec3(0.0f, -0.68f, -0.18f);
+    character.nodes[10].transform.scale = Vec3(0.28f, 0.55f, 0.20f);
     (void)lib.add(character);
 }
 
@@ -279,27 +303,43 @@ void Platformer::onStart(apex::Engine &engine) noexcept
         (void)prefabs_.instantiate(world, "goal", apex::Entity::invalid(), &ov, 1u);
     }
 
-    // Character: one root plus seven child boxes, all from the character prefab.
+    // Character: one root plus the profile parts, from the character prefab.
     {
         apex::scene::PrefabOverride ov;
         ov.node = 0;
         ov.fields = apex::scene::kOverridePosition;
         ov.transform.position = apex::Vec3(x_, y_, 0.9f);
-        apex::Entity nodes[8]{};
+        apex::Entity nodes[11]{};
         characterRoot_ = prefabs_.instantiate(world, "character", apex::Entity::invalid(), &ov, 1u,
-                                              nodes, 8u);
+                                              nodes, 11u);
         body_ = nodes[1];
         head_ = nodes[2];
         cap_ = nodes[3];
-        armLeft_ = nodes[4];
-        armRight_ = nodes[5];
-        legLeft_ = nodes[6];
-        legRight_ = nodes[7];
+        capBrim_ = nodes[4];
+        nose_ = nodes[5];
+        eye_ = nodes[6];
+        armFront_ = nodes[7];
+        armBack_ = nodes[8];
+        legFront_ = nodes[9];
+        legBack_ = nodes[10];
     }
 
     restart(engine);
     if (std::getenv("APEX_UI_PAUSE") != nullptr) {
         paused_ = true;
+    }
+    // Capture hook: show the profile hero celebrating at the goal.
+    if (std::getenv("APEX_PLATFORMER_WIN") != nullptr) {
+        won_ = true;
+        winTime_ = 0.85f;
+        x_ = 85.4f;
+        prevX_ = x_;
+        y_ = 1.2f;
+        prevY_ = y_;
+        controller_.setPosition(apex::Vec3(x_, y_, 0.0f));
+        cameraX_ = apex::clampf(x_, -2.0f, 76.0f);
+        apex::World &world = engine.world();
+        world.setPosition(characterRoot_, apex::Vec3(x_, y_, 0.9f));
     }
 }
 
@@ -314,6 +354,8 @@ void Platformer::restart(apex::Engine &engine) noexcept
     onGround_ = false;
     controller_.setPosition(apex::Vec3(x_, y_, 0.0f));
     won_ = false;
+    winTime_ = 0.0f;
+    facing_ = 1.0f;
     collected_ = 0;
     jumps_ = 0;
     runTime_ = 0.0f;
@@ -323,6 +365,12 @@ void Platformer::restart(apex::Engine &engine) noexcept
 
     apex::World &world = engine.world();
     world.setPosition(characterRoot_, apex::Vec3(x_, y_, 0.9f));
+    world.setRotationY(characterRoot_, 0.0f);
+    world.setRotationZ(armFront_, 0.0f);
+    world.setRotationZ(armBack_, 0.0f);
+    world.setRotationZ(legFront_, 0.0f);
+    world.setRotationZ(legBack_, 0.0f);
+    world.setRotationZ(cap_, 0.0f);
     for (apex::u32 i = 0; i < kCoinCount; ++i) {
         coins_[i].taken = false;
         if (coinEntity_[i].valid()) {
@@ -336,13 +384,29 @@ void Platformer::updateCharacter(apex::Engine &engine) noexcept
 {
     apex::World &world = engine.world();
 
-    // Legs swing while running, arms follow: a cheap run cycle made of rotation.
+    // Profile: the root faces right (+X) or left (-X), and limbs swing around
+    // Z, the axis the side camera looks along, so the run reads from the side.
+    world.setRotationY(characterRoot_, facing_ > 0.0f ? 0.0f : apex::kPi);
+    if (won_) {
+        // Victory dance: both arms raised and waving, legs kicking, cap spinning.
+        const apex::f32 t = winTime_;
+        world.setPosition(armFront_, apex::Vec3(0.02f, 0.30f + 0.05f * std::sin(t * 12.0f), 0.37f));
+        world.setPosition(armBack_, apex::Vec3(0.02f, 0.30f - 0.05f * std::sin(t * 12.0f), -0.37f));
+        world.setRotationZ(armFront_, std::sin(t * 9.0f) * 0.55f);
+        world.setRotationZ(armBack_, -std::sin(t * 9.0f) * 0.55f);
+        world.setRotationZ(legFront_, std::sin(t * 10.0f) * 0.35f);
+        world.setRotationZ(legBack_, -std::sin(t * 10.0f) * 0.35f);
+        world.setRotationZ(cap_, std::sin(t * 8.0f) * 0.30f);
+        return;
+    }
+    world.setPosition(armFront_, apex::Vec3(0.02f, -0.02f, 0.37f));
+    world.setPosition(armBack_, apex::Vec3(0.02f, -0.02f, -0.37f));
+    world.setRotationZ(cap_, 0.0f);
     const apex::f32 swing = std::sin(runTime_ * 12.0f) * (onGround_ ? 0.55f : 0.15f);
-
-    world.setRotationX(armLeft_, swing);
-    world.setRotationX(armRight_, -swing);
-    world.setRotationX(legLeft_, -swing);
-    world.setRotationX(legRight_, swing);
+    world.setRotationZ(armFront_, swing);
+    world.setRotationZ(armBack_, -swing);
+    world.setRotationZ(legFront_, -swing);
+    world.setRotationZ(legBack_, swing);
 }
 
 void Platformer::updateStatus(apex::Engine &engine) noexcept
@@ -353,6 +417,44 @@ void Platformer::updateStatus(apex::Engine &engine) noexcept
                   static_cast<double>(clock_), static_cast<double>(bestTime_),
                   static_cast<unsigned>(jumps_), won_ ? " | GAGNE !" : "");
     engine.setStatus(status_);
+}
+
+void Platformer::drawWinOverlay(apex::Engine &engine) noexcept
+{
+    const apex::i32 w = static_cast<apex::i32>(engine.config().renderWidth);
+    const apex::i32 h = static_cast<apex::i32>(engine.config().renderHeight);
+    // Falling confetti behind the banner, animated from the win clock.
+    const apex::Vec3 confetti[4] = {apex::Vec3(0.98f, 0.78f, 0.20f), apex::Vec3(0.96f, 0.32f, 0.30f),
+                                    apex::Vec3(0.34f, 0.78f, 0.96f), apex::Vec3(0.52f, 0.90f, 0.44f)};
+    for (apex::u32 i = 0; i < 40u; ++i) {
+        const apex::f32 sx = apex::hash01(i, 11u);
+        const apex::f32 sy = apex::hash01(i, 23u);
+        const apex::f32 span = static_cast<apex::f32>(h + 30);
+        const apex::f32 fall = std::fmod(winTime_ * (60.0f + 50.0f * sx) + sy * span, span);
+        const apex::i32 cx = static_cast<apex::i32>(sx * static_cast<apex::f32>(w) +
+                                                    std::sin(winTime_ * 3.0f + sy * 9.0f) * 16.0f);
+        const apex::i32 cy = static_cast<apex::i32>(fall) - 16;
+        engine.fillRect(cx, cy, 5, 4, confetti[i % 4u]);
+    }
+    // Pulsing gold banner in the upper third of the 640x360 frame.
+    const char *title = "GAGNE !";
+    const apex::i32 titlePx = 24;
+    const apex::i32 titleW = engine.textWidth(title, titlePx);
+    const apex::i32 bannerW = titleW + 64;
+    const apex::i32 bannerH = 66;
+    const apex::i32 bx = (w - bannerW) / 2;
+    const apex::i32 by = 30 + static_cast<apex::i32>(std::sin(winTime_ * 6.0f) * 4.0f);
+    engine.fillRect(bx - 4, by - 4, bannerW + 8, bannerH + 8, apex::Vec3(0.10f, 0.06f, 0.02f));
+    engine.fillRect(bx, by, bannerW, bannerH,
+                    apex::Vec3(0.98f, 0.72f + 0.10f * std::sin(winTime_ * 5.0f), 0.18f));
+    engine.drawText(bx + (bannerW - titleW) / 2, by + 7, apex::Vec3(0.18f, 0.08f, 0.02f), title,
+                    titlePx, true);
+    char sub[64];
+    std::snprintf(sub, sizeof(sub), "Pieces %u/%u   Temps %.1f s",
+                  static_cast<unsigned>(collected_), static_cast<unsigned>(kCoinCount),
+                  static_cast<double>(clock_));
+    const apex::i32 subW = engine.textWidth(sub, 10);
+    engine.drawText(bx + (bannerW - subW) / 2, by + 44, apex::Vec3(0.24f, 0.12f, 0.04f), sub, 10, true);
 }
 
 void Platformer::drawPauseMenu(apex::Engine &engine) noexcept
@@ -423,7 +525,9 @@ void Platformer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
     // motion stays smooth at any render rate.
     const apex::f32 rx = prevX_ + (x_ - prevX_) * alpha;
     const apex::f32 ry = prevY_ + (y_ - prevY_) * alpha;
-    world.setPosition(characterRoot_, apex::Vec3(rx, ry, 0.9f));
+    // Victory hop: the visual root bounces while the physics body stays put.
+    const apex::f32 hop = won_ ? std::fabs(std::sin(winTime_ * 7.0f)) * 0.42f : 0.0f;
+    world.setPosition(characterRoot_, apex::Vec3(rx, ry + hop, 0.9f));
     const apex::f32 dt = frameSeconds > 0.0f ? frameSeconds : (1.0f / 60.0f);
     const apex::f32 targetX = apex::clampf(rx, -2.0f, 76.0f);
     cameraX_ += (targetX - cameraX_) * (1.0f - std::exp(-9.0f * dt));
@@ -439,6 +543,9 @@ void Platformer::onOverlay(apex::Engine &engine) noexcept
     }
     if (paused_) {
         drawPauseMenu(engine);
+    }
+    if (won_ && !paused_) {
+        drawWinOverlay(engine);
     }
 }
 
@@ -508,11 +615,18 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     }
 
     clock_ += dt;
+    if (std::fabs(velocityX_) > 0.15f) {
+        facing_ = velocityX_ > 0.0f ? 1.0f : -1.0f;
+    }
     if (x_ > 84.5f && !won_) {
         won_ = true;
+        winTime_ = 0.0f;
         if (bestTime_ <= 0.0f || clock_ < bestTime_) {
             bestTime_ = clock_;
         }
+    }
+    if (won_) {
+        winTime_ += dt;
     }
 
     updateCharacter(engine);
