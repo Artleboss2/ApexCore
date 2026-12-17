@@ -31,6 +31,7 @@ inline constexpr u32 kComponentLight = 1u << 3;
 inline constexpr u32 kComponentScript = 1u << 4;
 inline constexpr u32 kComponentName = 1u << 5;
 inline constexpr u32 kComponentAnimation = 1u << 6;
+inline constexpr u32 kComponentSkinnedAnimation = 1u << 7;
 
 struct TransformComponent {
     Vec3 position{0.0f, 0.0f, 0.0f};
@@ -107,6 +108,16 @@ struct AnimationClip {
 struct AnimationComponent {
     u32 clipCount = 0;
     AnimationClip clips[kMaxAnimationClips]{};
+};
+
+// Runtime skeletal animation link. The heavy state (skeleton, clips, pose,
+// state machine, skinning buffers) lives in animation::RuntimeAnimator; this
+// component stores the handle plus the per-entity playback settings.
+struct SkinnedAnimationComponent {
+    u32 animatorToken = 0u;
+    bool loop = true;
+    f32 speed = 1.0f;
+    bool applyRootMotion = true;
 };
 
 // Prefab override bits. A setter on an instantiated entity marks the field it
