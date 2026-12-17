@@ -62,6 +62,7 @@ enum class ShapeType : u32 {
     Capsule = 2,
     Mesh = 3,
     Compound = 4,
+    Heightfield = 5,
 };
 
 // One local primitive of a compound shape. Only convex primitives are valid
@@ -84,6 +85,10 @@ struct Shape {
     f32 capsuleHalfHeight = 0.5f; // half length of the inner segment, Y axis
     std::vector<Triangle> triangles;
     std::vector<CompoundPart> parts;
+    // Heightfield: square grid centred on the body position, heights along Y.
+    std::vector<f32> heights;
+    u32 heightResolution = 0u;
+    f32 heightSize = 0.0f;
     Aabb localAabb{};
 
     [[nodiscard]] static Shape box(Vec3 halfExtents) noexcept;
@@ -91,6 +96,12 @@ struct Shape {
     [[nodiscard]] static Shape capsule(f32 radius, f32 halfHeight) noexcept;
     [[nodiscard]] static Shape mesh(const std::vector<Triangle> &triangles) noexcept;
     [[nodiscard]] static Shape compound(std::vector<CompoundPart> parts) noexcept;
+    [[nodiscard]] static Shape heightfield(u32 resolution, f32 size,
+                                           const std::vector<f32> &heights) noexcept;
+
+    // Height and normal at a local XZ position (bilinear interpolation).
+    [[nodiscard]] f32 heightAtLocal(f32 x, f32 z) const noexcept;
+    [[nodiscard]] Vec3 heightNormalLocal(f32 x, f32 z) const noexcept;
 
     void updateAabb() noexcept;
     [[nodiscard]] Aabb worldAabb(Vec3 position, Quat rotation) const noexcept;
