@@ -132,6 +132,7 @@ add_library(renderbud STATIC
   src/physics/physics_world.cpp
   src/physics/scene_bridge.cpp
   src/physics/character.cpp
+  src/nav/navigation.cpp
   src/sim/simulation.cpp
   src/platform/gamepad.cpp
   src/audio/audio.cpp
@@ -417,6 +418,15 @@ target_compile_options(ApexServicesCheck PRIVATE
 add_executable(ApexPhysicsCheck src/physics/PhysicsCheck.cpp)
 target_link_libraries(ApexPhysicsCheck PRIVATE renderbud)
 target_compile_options(ApexPhysicsCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless navigation check: grid from static colliders, navmesh components,
+# deterministic A* + line-of-sight smoothing, agent requests/separation and a
+# 256-agent crowd around an obstacle with zero allocations in the fixed step.
+add_executable(ApexNavCheck src/nav/NavCheck.cpp)
+target_link_libraries(ApexNavCheck PRIVATE renderbud)
+target_compile_options(ApexNavCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
