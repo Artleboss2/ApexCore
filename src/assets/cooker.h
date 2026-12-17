@@ -39,6 +39,34 @@ struct CookReport {
     std::vector<CookFileResult> files;
 };
 
+enum class AssetKind : u8 {
+    Model = 0,
+    Texture,
+    Audio,
+};
+
+enum class CookedState : u8 {
+    NotCooked = 0,
+    Cooked,
+    Outdated,
+};
+
+// One source asset discovered by Cooker::scanAssets(), with its cooked state.
+struct ScannedAsset {
+    std::string source;   // path usable by cookFile()
+    std::string relative; // path relative to the source directory
+    std::string product;  // expected cooked product path
+    AssetKind kind = AssetKind::Model;
+    CookedState state = CookedState::NotCooked;
+};
+
+// Generates the cooked mesh LOD chain (vertex clustering, two extra levels
+// when the reduction is significant) for every primitive of the model.
+void generateModelLods(ModelData &model) noexcept;
+
+[[nodiscard]] const char *assetKindName(AssetKind kind) noexcept;
+[[nodiscard]] const char *cookedStateName(CookedState state) noexcept;
+
 class Cooker {
 public:
     Cooker() = default;
@@ -54,7 +82,11 @@ public:
     CookReport cookDirectory(const char *sourceDir = nullptr) noexcept;
     bool saveManifest() noexcept;
 
-    static constexpr u32 kCookerVersion = 2;
+    // Lists known source assets under the source directory (sorted) and compares
+    // each one with the manifest and product file to report its cooked state.
+    bool scanAssets(std::vector<ScannedAsset> &out) const noexcept;
+
+    static constexpr u32 kCookerVersion = 3;
     static constexpr u32 kManifestVersion = 1;
 
 private:
