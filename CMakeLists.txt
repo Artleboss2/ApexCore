@@ -117,6 +117,7 @@ add_library(renderbud STATIC
   src/animation/blend.cpp
   src/animation/state_machine.cpp
   src/animation/gltf_anim.cpp
+  src/animation/runtime_anim.cpp
   src/script/lexer.cpp
   src/script/compiler.cpp
   src/script/vm.cpp
@@ -347,6 +348,17 @@ target_compile_options(ApexSceneV2Check PRIVATE
 add_executable(ApexUiCheck src/ui/UiCheck.cpp)
 target_link_libraries(ApexUiCheck PRIVATE renderbud)
 target_compile_options(ApexUiCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless runtime animation check: bind pose, looping clip, state machine
+# transitions, root motion, events, 1/4-thread determinism, zero-allocation
+# frame loop and skinning time.
+add_executable(ApexRuntimeAnimCheck
+  src/animation/RuntimeAnimCheck.cpp
+)
+target_link_libraries(ApexRuntimeAnimCheck PRIVATE renderbud)
+target_compile_options(ApexRuntimeAnimCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
