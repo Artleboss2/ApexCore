@@ -32,6 +32,12 @@ struct SkinningOutput {
 [[nodiscard]] bool skinningSimdEnabled() noexcept;
 void skinMeshCPU(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &mesh,
                  const Mat4 &model, SkinningOutput &out) noexcept;
+// Zero-allocation runtime variants: paletteScratch and out are preallocated.
+void skinMeshCPU(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &mesh,
+                 const Mat4 &model, SkinningOutput &out,
+                 std::vector<Mat4> &paletteScratch) noexcept;
+void skinMeshCPU(const SkinnedMesh &mesh, const std::vector<Mat4> &palette,
+                 SkinningOutput &out) noexcept;
 void skinMeshScalar(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &mesh,
                     const Mat4 &model, SkinningOutput &out) noexcept;
 
