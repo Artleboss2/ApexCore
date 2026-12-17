@@ -91,6 +91,7 @@ add_library(renderbud STATIC
   src/scene/prefab.cpp
   src/scene/command_buffer.cpp
   src/scene/scene_format.cpp
+  src/scene/streaming.cpp
   src/assets/io.cpp
   src/assets/inflate.cpp
   src/assets/image.cpp
@@ -342,6 +343,15 @@ endforeach()
 add_executable(ApexSceneV2Check src/scene/SceneV2Check.cpp)
 target_link_libraries(ApexSceneV2Check PRIVATE renderbud)
 target_compile_options(ApexSceneV2Check PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless streaming check: generated 100k+ entity world in cells, camera path,
+# synchronous reference comparison, resident cap, asset refcounts/reload,
+# memory peak, load time and zero-allocation steady frames.
+add_executable(ApexStreamCheck src/scene/StreamingCheck.cpp)
+target_link_libraries(ApexStreamCheck PRIVATE renderbud)
+target_compile_options(ApexStreamCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
