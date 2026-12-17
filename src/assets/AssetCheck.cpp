@@ -594,6 +594,57 @@ void testPipeline()
     check(model.sceneRoots.size() == 1 && model.sceneRoots[0] == 0,
           "gltf: scene root imported");
 
+    // Cooked model v4: vertex-clustering LODs are generated and round-trip
+    // through the binary product with the same triangle counts.
+    {
+        ModelData lodModel;
+        Mesh lodMesh;
+        std::snprintf(lodMesh.name, sizeof(lodMesh.name), "LodGrid");
+        MeshPrimitive grid;
+        constexpr u32 kSide = 12u;
+        for (u32 z = 0u; z <= kSide; ++z) {
+            for (u32 x = 0u; x <= kSide; ++x) {
+                MeshVertex v;
+                const f32 fx = static_cast<f32>(x) / static_cast<f32>(kSide) - 0.5f;
+                const f32 fz = static_cast<f32>(z) / static_cast<f32>(kSide) - 0.5f;
+                v.position = Vec3(fx, std::sin(fx * 6.0f) * 0.16f, fz);
+                v.uv = Vec2(static_cast<f32>(x) / static_cast<f32>(kSide),
+                            static_cast<f32>(z) / static_cast<f32>(kSide));
+                grid.vertices.push_back(v);
+            }
+        }
+        for (u32 z = 0u; z < kSide; ++z) {
+            for (u32 x = 0u; x < kSide; ++x) {
+                const u32 a = z * (kSide + 1u) + x;
+                const u32 b = a + kSide + 1u;
+                grid.indices.insert(grid.indices.end(), {a, b, a + 1u, a + 1u, b, b + 1u});
+            }
+        }
+        computeNormalsAndTangents(grid);
+        const u32 baseTriangles = static_cast<u32>(grid.indices.size() / 3u);
+        lodMesh.primitives.push_back(std::move(grid));
+        lodModel.meshes.push_back(std::move(lodMesh));
+        generateModelLods(lodModel);
+        const MeshPrimitive &lodPrimitive = lodModel.meshes[0].primitives[0];
+        check(!lodPrimitive.lods.empty() &&
+                  lodPrimitive.lods[0].indices.size() / 3u < baseTriangles &&
+                  lodPrimitive.lods[0].indices.size() >= 24u,
+              "cook: vertex clustering builds a smaller LOD 1");
+        const u32 lodTriangles = static_cast<u32>(lodPrimitive.lods[0].indices.size() / 3u);
+        const std::string lodPath = cacheDir + "/lod.apxb";
+        check(saveCookedModel(lodModel, lodPath.c_str(), &error),
+              "cook: v4 model with LODs writes");
+        ModelData lodLoaded;
+        check(loadCookedModel(lodPath.c_str(), lodLoaded, &error) &&
+                  lodLoaded.meshes.size() == 1u &&
+                  lodLoaded.meshes[0].primitives.size() == 1u &&
+                  lodLoaded.meshes[0].primitives[0].lods.size() ==
+                      lodPrimitive.lods.size() &&
+                  lodLoaded.meshes[0].primitives[0].lods[0].indices.size() / 3u ==
+                      lodTriangles,
+              "cook: v4 LOD chain survives the binary round-trip");
+    }
+
     // Incremental: changing the shared texture recooks the texture and the
     // model that depends on it, while the other assets stay cached.
     const std::string modelPath = cacheDir + "/model.apxb";
