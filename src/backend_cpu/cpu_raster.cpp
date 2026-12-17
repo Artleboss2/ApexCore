@@ -6349,4 +6349,393 @@ u64 CpuRaster::rasterizeTriangle(const ScreenVertex in[3], const PreparedDraw &d
                        : rasterizeSpan<false, false>(span);
 }
 
+// ---- Portable 2D overlay ----------------------------------------------------
+// Straight-alpha 0x00RRGGBB compositing into the back buffer. The UI and the
+// legacy HUD helpers share these routines, so no overlay path depends on GDI
+// or on the window layer.
+namespace overlay {
+
+// Straight alpha: dst and src are 0x00RRGGBB, alpha is 0..255.
+u32 blendRgb(u32 dst, u32 src, u32 alpha) noexcept
+{
+    if (alpha == 0u) {
+        return dst;
+    }
+    if (alpha >= 255u) {
+        return src & 0x00FFFFFFu;
+    }
+    const u32 inv = 255u - alpha;
+    const u32 dr = (dst >> 16) & 0xFFu;
+    const u32 dg = (dst >> 8) & 0xFFu;
+    const u32 db = dst & 0xFFu;
+    const u32 sr = (src >> 16) & 0xFFu;
+    const u32 sg = (src >> 8) & 0xFFu;
+    const u32 sb = src & 0xFFu;
+    const u32 r = (sr * alpha + dr * inv + 127u) / 255u;
+    const u32 g = (sg * alpha + dg * inv + 127u) / 255u;
+    const u32 b = (sb * alpha + db * inv + 127u) / 255u;
+    return (r << 16) | (g << 8) | b;
+}
+
+void fillRect(u32 *target, u32 width, u32 height, const Clip &clip, f32 x, f32 y, f32 w,
+              f32 h, u32 rgb, u32 alpha) noexcept
+{
+    if (target == nullptr || w <= 0.0f || h <= 0.0f || alpha == 0u) {
+        return;
+    }
+    i32 x0 = static_cast<i32>(std::floor(x));
+    i32 y0 = static_cast<i32>(std::floor(y));
+    i32 x1 = static_cast<i32>(std::ceil(x + w));
+    i32 y1 = static_cast<i32>(std::ceil(y + h));
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    if (x1 > static_cast<i32>(width)) {
+        x1 = static_cast<i32>(width);
+    }
+    if (y1 > static_cast<i32>(height)) {
+        y1 = static_cast<i32>(height);
+    }
+    const i32 cx0 = clip.x > x0 ? clip.x : x0;
+    const i32 cy0 = clip.y > y0 ? clip.y : y0;
+    const i32 cx1 = clip.x + clip.w < x1 ? clip.x + clip.w : x1;
+    const i32 cy1 = clip.y + clip.h < y1 ? clip.y + clip.h : y1;
+    if (cx0 >= cx1 || cy0 >= cy1) {
+        return;
+    }
+    const u32 color = rgb & 0x00FFFFFFu;
+    for (i32 py = cy0; py < cy1; ++py) {
+        u32 *row = target + static_cast<usize>(py) * width;
+        if (alpha >= 255u) {
+            for (i32 px = cx0; px < cx1; ++px) {
+                row[px] = color;
+            }
+        } else {
+            for (i32 px = cx0; px < cx1; ++px) {
+                row[px] = blendRgb(row[px], color, alpha);
+            }
+        }
+    }
+}
+
+void fillRoundedRect(u32 *target, u32 width, u32 height, const Clip &clip, f32 x, f32 y,
+                     f32 w, f32 h, f32 radius, u32 fillRgb, u32 fillAlpha, u32 borderRgb,
+                     u32 borderAlpha, f32 borderWidth) noexcept
+{
+    if (target == nullptr || w <= 0.0f || h <= 0.0f ||
+        ((fillAlpha == 0u) && (borderAlpha == 0u || borderWidth <= 0.0f))) {
+        return;
+    }
+    if (radius < 0.0f) {
+        radius = 0.0f;
+    }
+    const f32 maxRadius = (w < h ? w : h) * 0.5f;
+    if (radius > maxRadius) {
+        radius = maxRadius;
+    }
+    const f32 cx = x + w * 0.5f;
+    const f32 cy = y + h * 0.5f;
+    const f32 hx = w * 0.5f - radius;
+    const f32 hy = h * 0.5f - radius;
+    i32 px0 = static_cast<i32>(std::floor(x));
+    i32 py0 = static_cast<i32>(std::floor(y));
+    i32 px1 = static_cast<i32>(std::ceil(x + w));
+    i32 py1 = static_cast<i32>(std::ceil(y + h));
+    if (px0 < 0) {
+        px0 = 0;
+    }
+    if (py0 < 0) {
+        py0 = 0;
+    }
+    if (px1 > static_cast<i32>(width)) {
+        px1 = static_cast<i32>(width);
+    }
+    if (py1 > static_cast<i32>(height)) {
+        py1 = static_cast<i32>(height);
+    }
+    const i32 cx0 = clip.x > px0 ? clip.x : px0;
+    const i32 cy0 = clip.y > py0 ? clip.y : py0;
+    const i32 cx1 = clip.x + clip.w < px1 ? clip.x + clip.w : px1;
+    const i32 cy1 = clip.y + clip.h < py1 ? clip.y + clip.h : py1;
+    if (cx0 >= cx1 || cy0 >= cy1) {
+        return;
+    }
+    const u32 fill = fillRgb & 0x00FFFFFFu;
+    const u32 border = borderRgb & 0x00FFFFFFu;
+    const bool hasFill = fillAlpha != 0u;
+    const bool hasBorder = borderAlpha != 0u && borderWidth > 0.0f;
+    for (i32 py = cy0; py < cy1; ++py) {
+        u32 *row = target + static_cast<usize>(py) * width;
+        const f32 ly = (static_cast<f32>(py) + 0.5f) - cy;
+        for (i32 px = cx0; px < cx1; ++px) {
+            const f32 lx = (static_cast<f32>(px) + 0.5f) - cx;
+            const f32 qx = std::fabs(lx) - hx;
+            const f32 qy = std::fabs(ly) - hy;
+            const f32 ox = qx > 0.0f ? qx : 0.0f;
+            const f32 oy = qy > 0.0f ? qy : 0.0f;
+            const f32 outside = std::sqrt(ox * ox + oy * oy);
+            const f32 inner = qx > qy ? qx : qy;
+            const f32 d = outside + (inner < 0.0f ? inner : 0.0f) - radius;
+            const f32 outerCov = clampf(0.5f - d, 0.0f, 1.0f);
+            if (outerCov <= 0.0f) {
+                continue;
+            }
+            u32 dst = row[px];
+            if (hasFill) {
+                const u32 a = static_cast<u32>(outerCov * static_cast<f32>(fillAlpha) + 0.5f);
+                if (a >= 255u) {
+                    dst = fill;
+                } else if (a > 0u) {
+                    dst = blendRgb(dst, fill, a);
+                }
+            }
+            if (hasBorder) {
+                const f32 innerD = d + borderWidth;
+                const f32 innerCov = clampf(0.5f - innerD, 0.0f, 1.0f);
+                const f32 ringCov = outerCov - innerCov;
+                if (ringCov > 0.0f) {
+                    const u32 a = static_cast<u32>(ringCov * static_cast<f32>(borderAlpha) + 0.5f);
+                    if (a >= 255u) {
+                        dst = border;
+                    } else if (a > 0u) {
+                        dst = blendRgb(dst, border, a);
+                    }
+                }
+            }
+            row[px] = dst;
+        }
+    }
+}
+
+void fillCircle(u32 *target, u32 width, u32 height, const Clip &clip, f32 cx, f32 cy,
+                f32 radius, u32 rgb, u32 alpha) noexcept
+{
+    if (target == nullptr || radius <= 0.0f || alpha == 0u) {
+        return;
+    }
+    const f32 x0f = cx - radius;
+    const f32 y0f = cy - radius;
+    i32 x0 = static_cast<i32>(std::floor(x0f));
+    i32 y0 = static_cast<i32>(std::floor(y0f));
+    i32 x1 = static_cast<i32>(std::ceil(cx + radius));
+    i32 y1 = static_cast<i32>(std::ceil(cy + radius));
+    if (x0 < 0) {
+        x0 = 0;
+    }
+    if (y0 < 0) {
+        y0 = 0;
+    }
+    if (x1 > static_cast<i32>(width)) {
+        x1 = static_cast<i32>(width);
+    }
+    if (y1 > static_cast<i32>(height)) {
+        y1 = static_cast<i32>(height);
+    }
+    if (clip.x > x0) {
+        x0 = clip.x;
+    }
+    if (clip.y > y0) {
+        y0 = clip.y;
+    }
+    if (clip.x + clip.w < x1) {
+        x1 = clip.x + clip.w;
+    }
+    if (clip.y + clip.h < y1) {
+        y1 = clip.y + clip.h;
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const u32 color = rgb & 0x00FFFFFFu;
+    for (i32 py = y0; py < y1; ++py) {
+        u32 *row = target + static_cast<usize>(py) * width;
+        const f32 dy = (static_cast<f32>(py) + 0.5f) - cy;
+        for (i32 px = x0; px < x1; ++px) {
+            const f32 dx = (static_cast<f32>(px) + 0.5f) - cx;
+            const f32 dist = std::sqrt(dx * dx + dy * dy);
+            const f32 cov = clampf(0.5f + (radius - dist), 0.0f, 1.0f);
+            if (cov <= 0.0f) {
+                continue;
+            }
+            const u32 a = static_cast<u32>(cov * static_cast<f32>(alpha) + 0.5f);
+            if (a >= 255u) {
+                row[px] = color;
+            } else if (a > 0u) {
+                row[px] = blendRgb(row[px], color, a);
+            }
+        }
+    }
+}
+
+void fillSegment(u32 *target, u32 width, u32 height, const Clip &clip, f32 x0, f32 y0,
+                 f32 x1, f32 y1, f32 thickness, u32 rgb, u32 alpha) noexcept
+{
+    if (target == nullptr || thickness <= 0.0f || alpha == 0u) {
+        return;
+    }
+    const f32 half = thickness * 0.5f;
+    i32 px0 = static_cast<i32>(std::floor((x0 < x1 ? x0 : x1) - half));
+    i32 py0 = static_cast<i32>(std::floor((y0 < y1 ? y0 : y1) - half));
+    i32 px1 = static_cast<i32>(std::ceil((x0 > x1 ? x0 : x1) + half));
+    i32 py1 = static_cast<i32>(std::ceil((y0 > y1 ? y0 : y1) + half));
+    if (px0 < 0) {
+        px0 = 0;
+    }
+    if (py0 < 0) {
+        py0 = 0;
+    }
+    if (px1 > static_cast<i32>(width)) {
+        px1 = static_cast<i32>(width);
+    }
+    if (py1 > static_cast<i32>(height)) {
+        py1 = static_cast<i32>(height);
+    }
+    if (clip.x > px0) {
+        px0 = clip.x;
+    }
+    if (clip.y > py0) {
+        py0 = clip.y;
+    }
+    if (clip.x + clip.w < px1) {
+        px1 = clip.x + clip.w;
+    }
+    if (clip.y + clip.h < py1) {
+        py1 = clip.y + clip.h;
+    }
+    if (px0 >= px1 || py0 >= py1) {
+        return;
+    }
+    const f32 dx = x1 - x0;
+    const f32 dy = y1 - y0;
+    const f32 lenSq = dx * dx + dy * dy;
+    const u32 color = rgb & 0x00FFFFFFu;
+    for (i32 py = py0; py < py1; ++py) {
+        u32 *row = target + static_cast<usize>(py) * width;
+        for (i32 px = px0; px < px1; ++px) {
+            const f32 fx = (static_cast<f32>(px) + 0.5f) - x0;
+            const f32 fy = (static_cast<f32>(py) + 0.5f) - y0;
+            f32 t = lenSq > 1e-6f ? (fx * dx + fy * dy) / lenSq : 0.0f;
+            t = clampf(t, 0.0f, 1.0f);
+            const f32 qx = fx - dx * t;
+            const f32 qy = fy - dy * t;
+            const f32 dist = std::sqrt(qx * qx + qy * qy);
+            const f32 cov = clampf(0.5f + (half - dist), 0.0f, 1.0f);
+            if (cov <= 0.0f) {
+                continue;
+            }
+            const u32 a = static_cast<u32>(cov * static_cast<f32>(alpha) + 0.5f);
+            if (a >= 255u) {
+                row[px] = color;
+            } else if (a > 0u) {
+                row[px] = blendRgb(row[px], color, a);
+            }
+        }
+    }
+}
+
+void drawSdfGlyph(u32 *target, u32 width, u32 height, const Clip &clip, f32 x0, f32 y0,
+                  f32 x1, f32 y1, const u8 *atlas, u32 atlasWidth, u32 atlasHeight,
+                  u32 cellX, u32 cellY, u32 cellW, u32 cellH, f32 spread, f32 scale,
+                  u32 rgb, u32 alpha, bool bold) noexcept
+{
+    if (target == nullptr || atlas == nullptr || atlasWidth == 0u || atlasHeight == 0u ||
+        cellW == 0u || cellH == 0u || alpha == 0u || x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    if (cellX + cellW > atlasWidth || cellY + cellH > atlasHeight) {
+        return;
+    }
+    i32 px0 = static_cast<i32>(std::floor(x0));
+    i32 py0 = static_cast<i32>(std::floor(y0));
+    i32 px1 = static_cast<i32>(std::ceil(x1));
+    i32 py1 = static_cast<i32>(std::ceil(y1));
+    if (px0 < 0) {
+        px0 = 0;
+    }
+    if (py0 < 0) {
+        py0 = 0;
+    }
+    if (px1 > static_cast<i32>(width)) {
+        px1 = static_cast<i32>(width);
+    }
+    if (py1 > static_cast<i32>(height)) {
+        py1 = static_cast<i32>(height);
+    }
+    if (clip.x > px0) {
+        px0 = clip.x;
+    }
+    if (clip.y > py0) {
+        py0 = clip.y;
+    }
+    if (clip.x + clip.w < px1) {
+        px1 = clip.x + clip.w;
+    }
+    if (clip.y + clip.h < py1) {
+        py1 = clip.y + clip.h;
+    }
+    if (px0 >= px1 || py0 >= py1) {
+        return;
+    }
+    const f32 invW = static_cast<f32>(cellW) / (x1 - x0);
+    const f32 invH = static_cast<f32>(cellH) / (y1 - y0);
+    const u32 color = rgb & 0x00FFFFFFu;
+    const f32 bias = bold ? 0.55f : 0.0f;
+    for (i32 py = py0; py < py1; ++py) {
+        u32 *row = target + static_cast<usize>(py) * width;
+        const f32 v = ((static_cast<f32>(py) + 0.5f) - y0) * invH - 0.5f;
+        i32 iy = static_cast<i32>(std::floor(v));
+        f32 fy = v - static_cast<f32>(iy);
+        if (iy < 0) {
+            iy = 0;
+            fy = 0.0f;
+        }
+        i32 iy1 = iy + 1;
+        if (iy1 >= static_cast<i32>(cellH)) {
+            iy1 = static_cast<i32>(cellH) - 1;
+        }
+        const u8 *atlasRow0 = atlas + static_cast<usize>(cellY + static_cast<u32>(iy)) * atlasWidth + cellX;
+        const u8 *atlasRow1 = atlas + static_cast<usize>(cellY + static_cast<u32>(iy1)) * atlasWidth + cellX;
+        for (i32 px = px0; px < px1; ++px) {
+            const f32 u = ((static_cast<f32>(px) + 0.5f) - x0) * invW - 0.5f;
+            i32 ix = static_cast<i32>(std::floor(u));
+            f32 fx = u - static_cast<f32>(ix);
+            if (ix < 0) {
+                ix = 0;
+                fx = 0.0f;
+            }
+            i32 ix1 = ix + 1;
+            if (ix1 >= static_cast<i32>(cellW)) {
+                ix1 = static_cast<i32>(cellW) - 1;
+            }
+            const f32 v00 = static_cast<f32>(atlasRow0[ix]);
+            const f32 v10 = static_cast<f32>(atlasRow0[ix1]);
+            const f32 v01 = static_cast<f32>(atlasRow1[ix]);
+            const f32 v11 = static_cast<f32>(atlasRow1[ix1]);
+            const f32 sample = (v00 + (v10 - v00) * fx) * (1.0f - fy) +
+                               (v01 + (v11 - v01) * fx) * fy;
+            if (sample <= 1.0f) {
+                continue;
+            }
+            const f32 normalized = sample * (1.0f / 255.0f);
+            const f32 distAtlas = (normalized - 0.5f) * 2.0f * spread;
+            const f32 distPx = distAtlas * scale;
+            const f32 cov = clampf(0.5f + distPx + bias, 0.0f, 1.0f);
+            if (cov <= 0.0f) {
+                continue;
+            }
+            const u32 a = static_cast<u32>(cov * static_cast<f32>(alpha) + 0.5f);
+            if (a >= 255u) {
+                row[px] = color;
+            } else if (a > 0u) {
+                row[px] = blendRgb(row[px], color, a);
+            }
+        }
+    }
+}
+
+} // namespace overlay
+
 } // namespace apex::backend
