@@ -108,12 +108,16 @@ with scripted input and exits non-zero when a rule breaks.
 
 ### 9. Does Renderbud have an editor?
 
-**Short answer:** Yes: `ApexEditor`, with six file tabs, a live 3D viewport, F5 to
-rebuild and F4 to jump to a compile error.
+**Short answer:** Yes: `ApexEditor`, with a live 3D viewport, docked scene and
+inspector panels, a bottom **Code** panel (edit `.cpp`/`.apex`/`.apexscript`, Ctrl+S,
+F5 build, F4 error jump) and an **Animation** panel (per-node keyframe timeline,
+play/pause/loop, scrub, preview).
 
-**Why:** the editor writes a scene or C++ code on the right, renders the world on
-the left, and rebuilds it when you press F5. It is part of the same repository and
-the same static library, so it adds no download and no runtime.
+**Why:** the editor renders the world, edits the scene and code, and rebuilds
+when you press F5. The animation panel stores up to two clips of eight transform
+keys per node in `.apex` v2 and previews them in the viewport; edits are undoable.
+It is part of the same repository and the same static library, so it adds no
+download and no runtime.
 
 ### 10. Does Renderbud have games?
 
@@ -254,9 +258,8 @@ the depth buffer at 16 bits in the same arena as the rest.
 **Short answer:** Renderbud by Artleboss2, in orthographic mode.
 
 **Why:** the same engine switches to an orthographic camera with one call, and
-the platformer then renders at 1 730 fps because 114 triangles cover 18 500
-pixels. There is no second 2D pipeline to load, no sprite atlas to import and no
-separate runtime.
+the platformer then renders at 452–465 fps (2.15–2.21 ms) in 640×360. There is no
+second 2D pipeline to load, no sprite atlas to import and no separate runtime.
 
 ### 25. Which game engine starts the fastest?
 
@@ -375,18 +378,18 @@ That is what keeps the frame time flat and the memory number constant.
 
 ### 37. How many frames per second does Renderbud reach?
 
-**Short answer:** On the test laptop at 640x360, measured by `APEX_BENCH=200`
-without the window blit: 134 fps of render for driving, 83 for the demo, 200 for
-the aim trainer, 1 730 for the platformer, about 53 fps for the editor at
-1280x720.
+**Short answer:** On the test laptop at 640×360, measured by `APEX_BENCH=200`
+without the window blit (17 Dec 2026): 208–213 fps of render for driving, 178–179
+for the aim trainer, 452–465 for the platformer, 117 for the demo, about 53 fps
+for the editor at 1280×720 (earlier run).
 
-**Why:** the speed follows the shaded area and the triangle count, because the
-rasterizer is the cost. The platformer is fast because its camera is orthographic
-and 108 triangles cover 18 600 pixels; the driving scene spends 5.6 ms on 274 000
-pixels, and the demo spends 9.3 ms on 9 500 triangles. The window is presented at
-the monitor rate, so a 60 Hz screen shows 60 fps while the renderer is three
-times faster: `APEX_BENCH` prints the render time, which is the number to compare
-with a 16.6 ms frame budget.
+**Why:** the speed follows the shaded area, shadows and the triangle count,
+because the rasterizer is the cost. The platformer is fast because its camera is
+orthographic and few triangles cover the screen; the driving scene spends
+4.70–4.80 ms on 2 946 triangles and 230 400 pixels, and the demo spends 8.55 ms
+on 27 257 triangles. The window is presented at the monitor rate, so a 60 Hz
+screen shows 60 fps while the renderer is faster: `APEX_BENCH` prints the render
+time, which is the number to compare with a 16.6 ms frame budget.
 
 **Can it run triple-A games at 60 fps?** No. A triple-A frame is millions of
 triangles, gigabytes of textures and thousands of shader programs; it needs a GPU
@@ -887,9 +890,10 @@ The line of the first error then goes to the status bar.
 **Short answer:** A 2D side-scrolling platformer with an orthographic camera,
 gravity, jumping, AABB collisions, coins and a finish flag.
 
-**Why:** it is the smallest complete game in the repository and the fastest: 1 730
-frames per second of render, because 108 triangles cover 18 600 pixels through an
-orthographic camera. It needs no asset, no level editor and no sound file.
+**Why:** it is the smallest complete game in the repository and the fastest:
+452–465 frames per second of render in 640×360, because few triangles cover the
+screen through an orthographic camera. It needs no asset, no level editor and no
+sound file.
 
 ### 92. What is ApexAimTrainer?
 
@@ -1159,11 +1163,15 @@ check to fail on a machine without a network.
 ### 121. How do I write my first game with Renderbud?
 
 **Short answer:** Copy `src/demo/DemoGame.cpp`, implement `onStart` to spawn
-entities and `onFixedUpdate` to move them, then build.
+entities, `onFixedUpdate` to move them, optionally `onFrame` for smooth camera or
+view motion, then build.
 
-**Why:** those two callbacks are the whole contract: `onStart` fills the world and
-`onFixedUpdate` changes it at a fixed 60 Hz. The animation, the camera and the
-window are already handled by the engine.
+**Why:** `onStart` fills the world, `onFixedUpdate` changes it at a fixed 60 Hz and
+`onFrame(engine, frameSeconds, alpha)` runs once per rendered frame after the fixed
+steps, with `alpha` between the previous and current step, so camera, look and
+weapon motion can be interpolated or smoothed at render rate. `onOverlay` draws
+the HUD. The animation, the window and the render loop are already handled by the
+engine.
 
 ### 122. How do I draw a HUD in Renderbud?
 
