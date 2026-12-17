@@ -6,6 +6,8 @@
 #include <cstring>
 #include <utility>
 
+#include "animation/clip.h"
+
 namespace apex::editor {
 
 void EditorScene::clear() noexcept
@@ -244,6 +246,78 @@ bool EditorScene::sameRender(const scene::RenderComponent &a,
            std::fabs(a.emissive.z - b.emissive.z) <= eps;
 }
 
+bool EditorScene::sameAnimation(const scene::AnimationComponent &a,
+                                const scene::AnimationComponent &b) noexcept
+{
+    if (a.clipCount != b.clipCount) {
+        return false;
+    }
+    for (u32 c = 0; c < a.clipCount && c < scene::kMaxAnimationClips; ++c) {
+        const scene::AnimationClip &ca = a.clips[c];
+        const scene::AnimationClip &cb = b.clips[c];
+        if (std::strcmp(ca.name, cb.name) != 0 ||
+            std::fabs(ca.duration - cb.duration) > 1e-5f || ca.loop != cb.loop ||
+            ca.keyCount != cb.keyCount) {
+            return false;
+        }
+        for (u32 k = 0; k < ca.keyCount && k < scene::kMaxAnimationKeys; ++k) {
+            if (std::fabs(ca.keys[k].time - cb.keys[k].time) > 1e-5f ||
+                !sameTransform(ca.keys[k].transform, cb.keys[k].transform)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool sampleAnimationClip(const scene::AnimationClip &clip, f32 time,
+                         scene::TransformComponent &out)
+{
+    if (clip.keyCount == 0u) {
+        return false;
+    }
+    const f32 duration = clip.duration > 0.0f ? clip.duration : 0.0f;
+    f32 local = time;
+    if (duration > 0.0f) {
+        if (clip.loop) {
+            local = std::fmod(local, duration);
+            if (local < 0.0f) {
+                local += duration;
+            }
+        } else {
+            local = clampf(local, 0.0f, duration);
+        }
+    } else {
+        local = 0.0f;
+    }
+    const scene::AnimationKey &first = clip.keys[0];
+    animation::Track positionTrack;
+    animation::Track rotationTrack;
+    animation::Track scaleTrack;
+    positionTrack.path = animation::TrackPath::Translation;
+    rotationTrack.path = animation::TrackPath::Rotation;
+    scaleTrack.path = animation::TrackPath::Scale;
+    for (u32 k = 0; k < clip.keyCount && k < scene::kMaxAnimationKeys; ++k) {
+        const scene::AnimationKey &key = clip.keys[k];
+        positionTrack.times.push_back(key.time);
+        positionTrack.values.push_back(key.transform.position.x);
+        positionTrack.values.push_back(key.transform.position.y);
+        positionTrack.values.push_back(key.transform.position.z);
+        rotationTrack.times.push_back(key.time);
+        rotationTrack.values.push_back(key.transform.rotation.x);
+        rotationTrack.values.push_back(key.transform.rotation.y);
+        rotationTrack.values.push_back(key.transform.rotation.z);
+        scaleTrack.times.push_back(key.time);
+        scaleTrack.values.push_back(key.transform.scale.x);
+        scaleTrack.values.push_back(key.transform.scale.y);
+        scaleTrack.values.push_back(key.transform.scale.z);
+    }
+    out.position = animation::sampleVec3Track(positionTrack, local, first.transform.position);
+    out.rotation = animation::sampleVec3Track(rotationTrack, local, first.transform.rotation);
+    out.scale = animation::sampleVec3Track(scaleTrack, local, first.transform.scale);
+    return true;
+}
+
 void EditorScene::syncToWorld(World &world) const
 {
     world.clear();
@@ -267,6 +341,9 @@ void EditorScene::syncToWorld(World &world) const
         }
         if (!node.script.empty()) {
             world.setScript(entity, node.script.c_str());
+        }
+        if (node.hasAnimation && node.animation.clipCount > 0u) {
+            world.setAnimationRaw(entity, node.animation);
         }
         map.push_back(std::pair<NodeId, Entity>{node.id, entity});
     }
@@ -317,6 +394,10 @@ void EditorScene::loadFromWorld(const World &world)
         }
         if (world.hasComponent<scene::ScriptComponent>(entity)) {
             node.script = world.scriptAt(entity);
+        }
+        if (const scene::AnimationComponent *anim = world.animationAt(entity)) {
+            node.hasAnimation = true;
+            node.animation = *anim;
         }
         nodes_.push_back(node);
         slotToNode[slot] = node.id;
