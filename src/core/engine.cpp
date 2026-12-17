@@ -77,6 +77,15 @@ bool saveBmp(const char *path, const u32 *pixels, u32 width, u32 height) noexcep
     return ok;
 }
 
+void assetHotReloadCallback(void *user, const char *source, const char *product) noexcept
+{
+    (void)source;
+    auto *assets = static_cast<assets::RuntimeAssets *>(user);
+    if (assets != nullptr && product != nullptr) {
+        (void)assets->reloadProduct(product, nullptr);
+    }
+}
+
 } // namespace
 
 // Engine internals, kept out of the public header.
@@ -164,6 +173,14 @@ struct Engine::Impl {
     Camera camera;
     ::apex::ui::Context uiSystem;
     ::apex::audio::Audio audioSystem;
+    physics::PhysicsWorld physicsWorld;
+    physics::SceneBridge sceneBridge;
+    bool physicsEnabled = false;
+    script::ScriptBindings scriptBindings;
+    script::ScriptHost scriptHost;
+    bool scriptsEnabled = false;
+    assets::HotReloader assetHotReloader;
+    bool assetHotReloadEnabled = false;
     FixedTimestep timestep{kFixedTimestep};
     FrameStats stats;
 
@@ -536,6 +553,10 @@ void Engine::shutdown() noexcept
         impl_->gpu->destroy();
     }
     impl_->gpuActive = false;
+    impl_->assetHotReloader.shutdown();
+    impl_->scriptHost.shutdown();
+    impl_->sceneBridge.shutdown();
+    impl_->physicsWorld.clear();
     impl_->runtimeAnimations.shutdown();
     impl_->runtimeAssets.shutdown();
     impl_->audioSystem.shutdown();
@@ -577,9 +598,49 @@ bool Engine::run(Game &game) noexcept
         engine.timestep.beginFrame();
 
         while (engine.timestep.nextStep()) {
+            const f32 dt = engine.timestep.stepSeconds();
+            // 1. Inputs and gameplay: platform input is pumped before the
+            // loop; the game callback consumes it here.
             engine.world.beginStep();
-            game.onFixedUpdate(*this, engine.timestep.stepSeconds());
-            engine.runtimeAnimations.fixedUpdate(engine.timestep.stepSeconds(), engine.world);
+            game.onFixedUpdate(*this, dt);
+            // 2. Physics: sync Collider entities into bodies, then step.
+            if (engine.physicsEnabled) {
+                engine.sceneBridge.syncBodies(engine.world, engine.physicsWorld);
+                engine.physicsWorld.step(dt);
+            }
+            // 3. Scene transforms: dynamic poses back to entities, refresh.
+            if (engine.physicsEnabled) {
+                engine.sceneBridge.syncDynamicTransforms(engine.world, engine.physicsWorld);
+                engine.world.updateTransforms();
+            }
+            // 4. Scripts: triggers from the physics step, then on_update(dt).
+            if (engine.scriptsEnabled) {
+                if (engine.physicsEnabled) {
+                    engine.sceneBridge.dispatchTriggers(
+                        engine.world, engine.physicsWorld,
+                        [](void *user, const physics::SceneTriggerEvent &event) {
+                            static_cast<script::ScriptHost *>(user)->dispatchTrigger(
+                                event.trigger, event.other, static_cast<u32>(event.type));
+                        },
+                        &engine.scriptHost);
+                }
+                engine.scriptHost.fixedUpdate(dt);
+            }
+            // 5. Animation: advance bound skeletons by dt.
+            engine.runtimeAnimations.fixedUpdate(dt, engine.world);
+            // 6. Audio: camera listener last, after gameplay and animation.
+            const ViewInfo view = engine.camera.viewInfo();
+            engine.audioSystem.setListener(view.position, view.forward, view.up);
+        }
+
+        // Hot reload polling is per rendered frame, never inside the fixed step:
+        // the script poll hashes the source with a stack buffer, the asset poll
+        // runs only when its interval is due and recooks changed files.
+        if (engine.scriptsEnabled) {
+            (void)engine.scriptHost.pollHotReload(nullptr);
+        }
+        if (engine.assetHotReloadEnabled && engine.assetHotReloader.due()) {
+            (void)engine.assetHotReloader.poll();
         }
 
         const f32 alpha = engine.timestep.alpha();
@@ -965,6 +1026,82 @@ assets::RuntimeAssets &Engine::assets() noexcept
 animation::RuntimeAnimator &Engine::animations() noexcept
 {
     return impl_->runtimeAnimations;
+}
+
+bool Engine::enablePhysics(const physics::PhysicsConfig &config) noexcept
+{
+    if (impl_ == nullptr) {
+        return false;
+    }
+    if (impl_->physicsEnabled) {
+        return true;
+    }
+    if (!impl_->physicsWorld.init(config)) {
+        return false;
+    }
+    if (!impl_->sceneBridge.init(impl_->physicsWorld, impl_->config.entityCapacity)) {
+        impl_->physicsWorld.clear();
+        return false;
+    }
+    impl_->physicsEnabled = true;
+    return true;
+}
+
+physics::PhysicsWorld *Engine::physics() noexcept
+{
+    return impl_ != nullptr && impl_->physicsEnabled ? &impl_->physicsWorld : nullptr;
+}
+
+const physics::PhysicsWorld *Engine::physics() const noexcept
+{
+    return impl_ != nullptr && impl_->physicsEnabled ? &impl_->physicsWorld : nullptr;
+}
+
+bool Engine::loadScript(const char *path, script::ScriptError *error) noexcept
+{
+    if (impl_ == nullptr || path == nullptr) {
+        return false;
+    }
+    if (!impl_->scriptsEnabled) {
+        impl_->scriptBindings.attachEngine(*this);
+        impl_->scriptHost.init(&impl_->scriptBindings);
+    }
+    if (!impl_->scriptHost.load(path, error)) {
+        if (!impl_->scriptsEnabled) {
+            impl_->scriptHost.shutdown();
+        }
+        return false;
+    }
+    impl_->scriptsEnabled = true;
+    return true;
+}
+
+script::ScriptHost *Engine::scripts() noexcept
+{
+    return impl_ != nullptr && impl_->scriptsEnabled ? &impl_->scriptHost : nullptr;
+}
+
+const script::ScriptHost *Engine::scripts() const noexcept
+{
+    return impl_ != nullptr && impl_->scriptsEnabled ? &impl_->scriptHost : nullptr;
+}
+
+bool Engine::enableAssetHotReload(const char *sourceDir,
+                                  const assets::CookOptions &options) noexcept
+{
+    if (impl_ == nullptr) {
+        return false;
+    }
+    if (impl_->assetHotReloadEnabled) {
+        return true;
+    }
+    impl_->assetHotReloader.setCallback(&assetHotReloadCallback, &impl_->runtimeAssets);
+    if (!impl_->assetHotReloader.init(sourceDir, options)) {
+        impl_->assetHotReloader.setCallback(nullptr, nullptr);
+        return false;
+    }
+    impl_->assetHotReloadEnabled = true;
+    return true;
 }
 
 Entity Engine::spawnModel(const char *path, Vec3 position, Vec3 scale,
