@@ -139,7 +139,7 @@ struct PhysicsConfig {
     bool enableTriggers = true;
 };
 
-class CharacterController;
+struct CharacterController;
 
 class PhysicsWorld {
 public:
