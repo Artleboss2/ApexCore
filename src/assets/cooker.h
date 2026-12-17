@@ -54,7 +54,7 @@ public:
     CookReport cookDirectory(const char *sourceDir = nullptr) noexcept;
     bool saveManifest() noexcept;
 
-    static constexpr u32 kCookerVersion = 1;
+    static constexpr u32 kCookerVersion = 2;
     static constexpr u32 kManifestVersion = 1;
 
 private:
