@@ -654,6 +654,7 @@ bool parseGltfJson(const JsonValue &root, const u8 *glbBin, usize glbBinSize,
                         return false;
                     }
                     material.baseColor = Vec3(values[0], values[1], values[2]);
+                    material.opacity = values[3] >= 0.0f && values[3] <= 1.0f ? values[3] : 1.0f;
                 }
                 f64 metallic = 1.0;
                 f64 roughness = 1.0;
@@ -686,6 +687,20 @@ bool parseGltfJson(const JsonValue &root, const u8 *glbBin, usize glbBinSize,
             }
             if (const JsonValue *doubleSided = item.find("doubleSided")) {
                 material.doubleSided = doubleSided->boolOr(false);
+            }
+            if (const JsonValue *alphaMode = item.find("alphaMode")) {
+                if (alphaMode->isString()) {
+                    if (alphaMode->string == "MASK") {
+                        material.alphaMode = 1u;
+                    } else if (alphaMode->string == "BLEND") {
+                        material.alphaMode = 2u;
+                    }
+                }
+            }
+            if (const JsonValue *cutoff = item.find("alphaCutoff")) {
+                if (cutoff->isNumber()) {
+                    material.alphaCutoff = static_cast<f32>(cutoff->number);
+                }
             }
             out.materials.push_back(material);
         }
