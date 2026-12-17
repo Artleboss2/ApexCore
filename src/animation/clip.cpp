@@ -162,15 +162,24 @@ Quat sampleQuatTrack(const Track &track, f32 time, Quat fallback) noexcept
     return slerpQuat(q0, q1, t);
 }
 
-void sampleClip(const AnimationClip &clip, const Skeleton &skeleton, f32 time,
+void sampleClip(const AnimationClip &clip, const Skeleton &skeleton, f32 time, bool loop,
                 Pose &out) noexcept
 {
-    out = skeleton.bindPose();
+    // Fill the caller's pose in place: once the runtime reserved jointCount
+    // entries, sampling never allocates.
+    out.joints.resize(skeleton.joints.size());
+    for (usize i = 0; i < skeleton.joints.size(); ++i) {
+        const Joint &joint = skeleton.joints[i];
+        JointTransform &dst = out.joints[i];
+        dst.translation = joint.bindTranslation;
+        dst.rotation = joint.bindRotation;
+        dst.scale = joint.bindScale;
+    }
     if (clip.duration <= 0.0f) {
         return;
     }
     f32 sampleTime = time;
-    if (clip.loop) {
+    if (loop) {
         sampleTime = std::fmod(sampleTime, clip.duration);
         if (sampleTime < 0.0f) {
             sampleTime += clip.duration;
@@ -191,6 +200,12 @@ void sampleClip(const AnimationClip &clip, const Skeleton &skeleton, f32 time,
             joint.scale = sampleVec3Track(track, sampleTime, joint.scale);
         }
     }
+}
+
+void sampleClip(const AnimationClip &clip, const Skeleton &skeleton, f32 time,
+                Pose &out) noexcept
+{
+    sampleClip(clip, skeleton, time, clip.loop, out);
 }
 
 void collectClipEvents(const AnimationClip &clip, f32 prevTime, f32 newTime, bool loop,
