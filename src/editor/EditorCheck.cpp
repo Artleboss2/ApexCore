@@ -152,18 +152,23 @@ void testLayout()
 
     // Move a tab to another zone and insert at a specific index.
     check(layout.dock(PanelId::Inspector, DockZone::Bottom, 0u), "dock inspector bottom first");
-    check(layout.zone(DockZone::Bottom).tabs.size() == 2u &&
+    check(layout.zone(DockZone::Bottom).tabs.size() == 4u &&
               layout.zone(DockZone::Bottom).tabs[0] == PanelId::Inspector &&
-              layout.zone(DockZone::Bottom).tabs[1] == PanelId::Console,
+              layout.zone(DockZone::Bottom).tabs[1] == PanelId::Console &&
+              layout.zone(DockZone::Bottom).tabs[2] == PanelId::Code &&
+              layout.zone(DockZone::Bottom).tabs[3] == PanelId::Animation,
           "tab inserted at index");
     check(layout.zone(DockZone::Bottom).active == 0u, "inserted tab active");
     check(layout.moveTab(DockZone::Bottom, 1u, DockZone::Right, 0u), "move console right");
     check(layout.zone(DockZone::Right).tabs.size() == 1u &&
               layout.zone(DockZone::Right).tabs[0] == PanelId::Console,
           "console moved right");
-    check(layout.zone(DockZone::Bottom).tabs.size() == 1u &&
+    check(layout.zone(DockZone::Bottom).tabs.size() == 3u &&
               layout.zone(DockZone::Bottom).tabs[0] == PanelId::Inspector,
           "inspector stays bottom");
+    check(std::strcmp(panelName(PanelId::Code), "Code") == 0 &&
+              std::strcmp(panelName(PanelId::Animation), "Animation") == 0,
+          "code and animation panel names");
     check(!layout.moveTab(DockZone::Bottom, 4u, DockZone::Left), "move invalid tab rejected");
 
     // Splitter clamping.
@@ -1215,6 +1220,269 @@ void testSceneHotReload()
     removeTempDir(dir, {"live.apex"});
 }
 
+// ------------------------------------------------------- code panel + animation
+
+void testCodePanel()
+{
+    std::string dir;
+    if (!makeTempDir(".apex_editor_check", dir)) {
+        check(false, "code temp dir");
+        return;
+    }
+    const std::string cppPath = join(dir, "main.cpp");
+    const char *source = "int main() {\n    return 0;\n}\n";
+    check(writeFile(cppPath, source), "code write file");
+
+    CodeBuffer buffer;
+    check(buffer.loadFile(cppPath.c_str()), "code load file");
+    check(buffer.text() == source, "code text loaded");
+    check(buffer.language() == CodeBuffer::Language::Cpp, "code language cpp");
+    check(!buffer.dirty() && !buffer.hasSelection(), "code clean after load");
+    check(CodeBuffer::languageForPath("scene.apex") == CodeBuffer::Language::ApexScene &&
+              CodeBuffer::languageForPath("game.apexscript") == CodeBuffer::Language::ApexScript,
+          "code language detection");
+    std::vector<u8> kinds;
+    CodeBuffer::classifyLine(CodeBuffer::Language::Cpp, "int main() { // hi", kinds);
+    check(kinds.size() == 18u && kinds[0] == 1u && kinds[17] == 3u,
+          "code colors keyword and comment");
+    CodeBuffer::classifyLine(CodeBuffer::Language::Cpp, "#include <cmath>", kinds);
+    check(kinds.size() == 16u && kinds[0] == 5u, "code colors preprocessor");
+    CodeBuffer::classifyLine(CodeBuffer::Language::Cpp, "float x = 1.5f;", kinds);
+    check(kinds.size() == 15u && kinds[0] == 1u && kinds[10] == 4u, "code colors number");
+    CodeBuffer::classifyLine(CodeBuffer::Language::ApexScene, "entity 1 \"a\" parent 0", kinds);
+    check(kinds.size() == 21u && kinds[0] == 1u && kinds[9] == 2u, "code colors scene string");
+    CodeBuffer::classifyLine(CodeBuffer::Language::ApexScript, "let x = 1;", kinds);
+    check(kinds.size() == 10u && kinds[0] == 1u && kinds[8] == 4u, "code colors script keyword and number");
+
+    // Editing, selection, undo and redo.
+    const std::string original = buffer.text();
+    buffer.setCursor(buffer.text().size());
+    check(buffer.insert('x') && buffer.dirty(), "code insert marks dirty");
+    buffer.selectAll();
+    check(buffer.hasSelection() && buffer.selectionStart() == 0u, "code select all");
+    check(buffer.insertText("let x = 1;"), "code replaces selection");
+    check(buffer.text() == "let x = 1;", "code replaced text");
+    buffer.setCursor(buffer.text().size());
+    check(buffer.insert('\n') && buffer.insertText("// end"), "code multi line edit");
+    check(buffer.text() == "let x = 1;\n// end", "code line edit text");
+    check(buffer.undo() && buffer.text() == "let x = 1;\n", "code undo last edit");
+    check(buffer.undo() && buffer.text() == "let x = 1;", "code undo newline");
+    check(buffer.undo() && buffer.text() == original + "x",
+          "code undo selection replace");
+    check(buffer.undo() && buffer.text() == original, "code undo back to loaded text");
+    check(!buffer.canUndo(), "code history exhausted");
+    check(buffer.redo() && buffer.text() == original + "x", "code redo insert");
+    buffer.selectAll();
+    check(buffer.backspace() && buffer.text().empty(), "code backspace deletes selection");
+    check(buffer.undo() && buffer.text() == original + "x", "code undo delete selection");
+
+    // Line and column navigation.
+    buffer.setDocument("notes.txt", "ab\ncde\n");
+    check(buffer.language() == CodeBuffer::Language::Plain, "code plain language");
+    check(buffer.lineCount() == 3u, "code line count");
+    check(buffer.lineStart(1u) == 3u && buffer.lineLength(1u) == 3u &&
+              buffer.positionAt(1u, 2u) == 5u,
+          "code line geometry");
+    u32 line = 0;
+    u32 col = 0;
+    buffer.lineCol(5u, line, col);
+    check(line == 1u && col == 2u, "code line col");
+    buffer.setCursor(1u);
+    check(buffer.moveVertical(1, false) && buffer.cursor() == 4u, "code move down keeps column");
+    check(buffer.moveLineEnd(false) && buffer.cursor() == 6u, "code move line end");
+    check(buffer.moveLineHome(false) && buffer.cursor() == 3u, "code move line home");
+    check(buffer.moveHorizontal(-1, true) && buffer.hasSelection() &&
+              buffer.selectionStart() == 2u && buffer.selectionEnd() == 3u,
+          "code shift selection");
+
+    // Save and dirty flag.
+    buffer.setDocument(cppPath.c_str(), "int value = 2;\n");
+    check(buffer.insert('!'), "code insert at start");
+    check(buffer.dirty(), "code modified flag");
+    check(buffer.saveFile() && !buffer.dirty(), "code save clears modified");
+    std::string saved;
+    check(readFile(cppPath, saved) && saved == buffer.text(), "code saved file content");
+
+    // EditorCore: file tabs, rescan, F5 build and error output.
+    EditorCore core;
+    check(core.openCodeFile(cppPath.c_str()), "core open code file");
+    check(core.codeFileCount() == 1u && core.activeCodeFile() != nullptr, "core code tab");
+    CodeBuffer *active = core.activeCodeFile();
+    active->insertText("// build test\n");
+    check(active->dirty(), "core code dirty");
+    core.setBuildCommand("echo build ok");
+    check(core.buildActiveCode(), "core build success");
+    check(core.lastBuildOk() && core.lastBuildExit() == 0 &&
+              contains(core.lastBuildOutput(), "build ok"),
+          "core build output");
+    check(readFile(cppPath, saved) && contains(saved, "// build test"),
+          "core build saves dirty code file");
+    check(!active->dirty(), "core build clears code dirty");
+    core.scanCodeFiles(dir.c_str(), 4u);
+    check(core.codeFileCount() == 1u, "core scan does not duplicate open file");
+    core.setBuildCommand("");
+    check(!core.buildActiveCode() && !core.lastBuildOk(), "core build without command fails");
+
+    removeTempDir(dir, {"main.cpp"});
+}
+
+void testAnimationPanel()
+{
+    std::string dir;
+    if (!makeTempDir(".apex_editor_check", dir)) {
+        check(false, "anim temp dir");
+        return;
+    }
+    EditorCore core;
+    const NodeId node = core.createNode("hero", kNoNode, renderer::MeshId::Box,
+                                        Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f));
+    core.select(node);
+    check(core.addAnimationClip(node, "Walk", 2.0f, true), "anim add clip");
+    check(core.addAnimationClip(node, "Idle", 1.0f, false), "anim add second clip");
+    check(!core.addAnimationClip(node, "Third", 1.0f, true), "anim clip limit enforced");
+    check(core.node(node)->hasAnimation && core.node(node)->animation.clipCount == 2u &&
+              contains(core.node(node)->animation.clips[0].name, "Walk"),
+          "anim clips stored");
+    check(!core.addAnimationClip(99999u, "bad", 1.0f, true), "anim clip missing node rejected");
+
+    scene::TransformComponent a = core.node(node)->transform;
+    scene::TransformComponent b = a;
+    b.position = Vec3(2.0f, 0.0f, 0.0f);
+    b.rotation = Vec3(0.0f, 1.0f, 0.0f);
+    b.scale = Vec3(2.0f, 2.0f, 2.0f);
+    check(core.addAnimationKey(node, 0, 1.0f, b), "anim add key late");
+    check(core.addAnimationKey(node, 0, 0.0f, a), "anim add key early");
+    check(!core.addAnimationKey(node, 0, -1.0f, a), "anim negative key time rejected");
+    {
+        const scene::AnimationClip &clip = core.node(node)->animation.clips[0];
+        check(clip.keyCount == 2u && near(clip.keys[0].time, 0.0f) &&
+                  near(clip.keys[1].time, 1.0f),
+              "anim keys sorted by time");
+        scene::TransformComponent mid;
+        check(sampleAnimationClip(clip, 0.5f, mid) && near(mid.position.x, 1.0f, 1e-3f) &&
+                  near(mid.scale.x, 1.5f, 1e-3f),
+              "anim sample interpolates position and scale");
+        scene::TransformComponent wrapped;
+        check(sampleAnimationClip(clip, 2.5f, wrapped) &&
+                  near(wrapped.position.x, 1.0f, 1e-3f),
+              "anim loop wraps time");
+    }
+    check(core.addAnimationKey(node, 0, 2.0f, b), "anim add third key");
+    for (u32 k = 3u; k < scene::kMaxAnimationKeys + 1u; ++k) {
+        (void)core.addAnimationKey(node, 0, 2.0f + static_cast<f32>(k) * 0.05f, b);
+    }
+    check(core.node(node)->animation.clips[0].keyCount == scene::kMaxAnimationKeys,
+          "anim key limit enforced");
+    while (core.node(node)->animation.clips[0].keyCount > 2u) {
+        check(core.removeAnimationKey(node, 0, core.node(node)->animation.clips[0].keyCount - 1u),
+              "anim trim key");
+    }
+
+    // Move key, undo and redo through the command stack.
+    check(core.moveAnimationKey(node, 0, 1, 1.5f), "anim move key");
+    check(near(core.node(node)->animation.clips[0].keys[1].time, 1.5f, 1e-4f),
+          "anim moved key time");
+    check(core.undo() && near(core.node(node)->animation.clips[0].keys[1].time, 1.0f, 1e-4f),
+          "anim move undo");
+    check(core.redo() && near(core.node(node)->animation.clips[0].keys[1].time, 1.5f, 1e-4f),
+          "anim move redo");
+    check(core.removeAnimationKey(node, 0, 0), "anim remove key");
+    check(core.node(node)->animation.clips[0].keyCount == 1u, "anim key removed");
+    check(core.undo() && core.node(node)->animation.clips[0].keyCount == 2u, "anim remove key undo");
+    check(core.setAnimationClipLoop(node, 0, false), "anim loop off");
+    check(!core.node(node)->animation.clips[0].loop &&
+              !core.setAnimationClipLoop(node, 0, false),
+          "anim loop state stored");
+    check(core.setAnimationClipLoop(node, 0, true), "anim loop on");
+    check(core.setAnimationClipLoop(node, 0, false), "anim loop off for preview");
+    check(core.setAnimationClipLoop(node, 0, true), "anim loop on again");
+
+    // Preview samples the node transform, ticks without dirtying, and stop
+    // restores the edit transform.
+    const scene::TransformComponent editPose = core.node(node)->transform;
+    const bool dirtyBeforePreview = core.dirty();
+    check(core.startAnimationPreview(node, 0), "anim preview start");
+    check(core.animationPreviewActive() && core.animationPreviewPlaying(),
+          "anim preview active");
+    check(core.tickAnimationPreview(0.75f), "anim preview tick");
+    check(near(core.node(node)->transform.position.x, 1.0f, 1e-3f),
+          "anim preview samples transform");
+    check(core.dirty() == dirtyBeforePreview, "anim preview does not change dirty flag");
+    check(core.setAnimationPreviewPlaying(false) && !core.tickAnimationPreview(0.1f),
+          "anim preview pause stops ticks");
+    check(core.setAnimationPreviewTime(1.5f), "anim preview scrub");
+    check(near(core.node(node)->transform.position.x, 2.0f, 1e-3f),
+          "anim preview scrub transform");
+    check(core.stopAnimationPreview() && !core.animationPreviewActive(),
+          "anim preview stop");
+    check(nearVec(core.node(node)->transform.position, editPose.position) &&
+              nearVec(core.node(node)->transform.scale, editPose.scale),
+          "anim preview restores edit transform");
+
+    // Preview with a World: the synced entity follows the sampled pose.
+    memory::ArenaAllocator arena(16u * 1024u * 1024u);
+    World world;
+    check(world.init(arena, 64), "anim world init");
+    core.syncWorld(world);
+    Entity heroEntity = Entity::invalid();
+    for (u32 i = 0; i < world.count(); ++i) {
+        if (world.isAlive(i) && std::strcmp(world.nameAt(i), "hero") == 0) {
+            heroEntity = world.entityAt(i);
+        }
+    }
+    check(heroEntity.valid(), "anim world hero");
+    if (heroEntity.valid()) {
+        check(core.startAnimationPreview(node, 0), "anim world preview start");
+        check(core.setAnimationPreviewTime(1.5f, &world), "anim world preview scrub");
+        check(near(world.localPosition(heroEntity).x, 2.0f, 1e-3f),
+              "anim preview updates synced world entity");
+        check(core.stopAnimationPreview(), "anim world preview stop");
+        core.syncWorld(world);
+        check(near(world.localPosition(heroEntity).x, 0.0f, 1e-4f),
+              "anim preview stop restores world entity");
+    }
+
+    // Scene file round trip keeps clips and keys; binary path strips the bit.
+    const std::string scenePath = join(dir, "animated.apex");
+    scene::SceneError error;
+    check(core.saveSceneFile(scenePath.c_str(), "animated", &error), "anim save scene");
+    std::string text;
+    check(readFile(scenePath, text), "anim scene readable");
+    check(contains(text, "animation clip \"Walk\" duration 2 loop 1"),
+          "anim scene clip line");
+    check(contains(text, "key 1.5 position 2 0 0"), "anim scene key line");
+    EditorCore loaded;
+    check(loaded.loadSceneFile(scenePath.c_str(), &error), "anim load scene");
+    bool foundHero = false;
+    for (const SceneNode &n : loaded.scene().nodes()) {
+        if (n.name != "hero") {
+            continue;
+        }
+        foundHero = true;
+        check(n.hasAnimation && n.animation.clipCount == 2u &&
+                  n.animation.clips[0].keyCount == 2u &&
+                  std::strcmp(n.animation.clips[0].name, "Walk") == 0 &&
+                  near(n.animation.clips[0].keys[1].time, 1.5f, 1e-3f) &&
+                  near(n.animation.clips[0].keys[1].transform.position.x, 2.0f, 1e-3f),
+              "anim scene round-trip clips and keys");
+    }
+    check(foundHero, "anim scene round-trip hero");
+    check(!loaded.undo(), "anim loaded undo empty no-op");
+    check(core.removeAnimationClip(node, 0), "anim remove clip");
+    check(core.node(node)->animation.clipCount == 1u &&
+              contains(core.node(node)->animation.clips[0].name, "Idle"),
+          "anim clip removed");
+    check(core.undo() && core.node(node)->animation.clipCount == 2u &&
+              std::strcmp(core.node(node)->animation.clips[0].name, "Walk") == 0,
+          "anim remove clip undo");
+    check(core.node(node)->hasAnimation, "anim component present");
+    check(core.removeAnimationClip(node, 0) && core.removeAnimationClip(node, 0) &&
+              !core.node(node)->hasAnimation,
+          "anim component cleared when last clip removed");
+
+    removeTempDir(dir, {"animated.apex"});
+}
+
 } // namespace
 
 int main()
@@ -1226,6 +1494,8 @@ int main()
     testSaveLoad();
     testPlayHotReload();
     testSceneHotReload();
+    testCodePanel();
+    testAnimationPanel();
     if (gFailures != 0) {
         std::fprintf(stderr, "[editor check] %d failure(s)\n", gFailures);
         return 1;
