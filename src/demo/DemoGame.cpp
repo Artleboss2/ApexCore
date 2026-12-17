@@ -51,6 +51,44 @@ void DemoGame::onStart(Engine &engine) noexcept
                      assetError.message);
     }
 
+    // Cooked skinned glTF character (assets/runtime_character.gltf): two clips
+    // driven by a state machine, drawn with the runtime CPU skinning path.
+    assets::AssetError characterError;
+    characterEntity_ = engine.spawnAnimatedModel(
+        "assets/runtime_character.apxb", Vec3(-2.6f, 0.0f, 3.6f), Vec3(1.5f),
+        &characterError);
+    if (characterEntity_.valid()) {
+        world.setRotationY(characterEntity_, 0.25f);
+        animation::RuntimeAnimator &animator = engine.animations();
+        const scene::SkinnedAnimationComponent *component =
+            world.skinnedAnimationAt(characterEntity_);
+        if (component != nullptr) {
+            characterAnim_ = animation::RuntimeAnimHandle::fromToken(component->animatorToken);
+            std::vector<animation::StateDef> states(2);
+            std::snprintf(states[0].name, sizeof(states[0].name), "%s", "idle");
+            states[0].clip = 0u;
+            states[0].loop = true;
+            std::snprintf(states[1].name, sizeof(states[1].name), "%s", "walk");
+            states[1].clip = 1u;
+            states[1].loop = true;
+            std::vector<animation::TransitionDef> transitions(2);
+            transitions[0].from = 0u;
+            transitions[0].to = 1u;
+            transitions[0].duration = 0.25f;
+            std::snprintf(transitions[0].trigger, sizeof(transitions[0].trigger), "%s", "walk");
+            transitions[1].from = 1u;
+            transitions[1].to = 0u;
+            transitions[1].duration = 0.2f;
+            std::snprintf(transitions[1].trigger, sizeof(transitions[1].trigger), "%s", "stop");
+            if (animator.configureStateMachine(characterAnim_, states, transitions, 0u)) {
+                (void)animator.setTrigger(characterAnim_, "walk");
+            }
+        }
+    } else {
+        std::fprintf(stderr, "[Demo] cooked skinned character unavailable: %s\n",
+                     characterError.message);
+    }
+
     std::snprintf(status_, sizeof(status_), "Objets: %u | assets: %u | %s", world.count(),
                   static_cast<unsigned>(engine.assets().modelCount()),
                   engine.renderMode());
