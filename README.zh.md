@@ -49,9 +49,9 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 
 | 可执行文件 | 类型 | 操作 |
 | --- | --- | --- |
-| `ApexPlatformer` | 2D 平台游戏，正交相机，AABB 碰撞，重力，跳跃，金币，终点旗 | A/D 或方向键，空格跳跃，R 重开 |
-| `ApexAimTrainer` | 第一人称瞄准训练：手持枪械，靶场上的靶子，60 秒一局 | 鼠标瞄准，左键射击，R 重开，Esc 释放指针 |
-| `ApexDrive` | 3D 驾驶模拟：自行车模型（轴距、转向、发动机力、阻力），椭圆赛道，路肩，刹车灯，圈速计时 | W/S 加速和刹车，A/D 转向，R 重开 |
+| `Renderbud Platformer` | 2D 平台游戏，正交相机，AABB 碰撞，重力，跳跃，金币，终点旗 | A/D 或方向键，空格跳跃，R 重开 |
+| `Renderbud Aim Trainer` | 第一人称瞄准训练：手持枪械，靶场上的靶子，60 秒一局 | 鼠标瞄准，左键射击，R 重开，Esc 释放指针 |
+| `Renderbud Drive` | 3D 驾驶模拟：自行车模型（轴距、转向、发动机力、阻力），椭圆赛道，路肩，刹车灯，圈速计时 | W/S 加速和刹车，A/D 转向，R 重开 |
 
 平台游戏的角色由七个带纹理的盒子拼成（身体、头、帽子、手臂、腿），靠旋转做动
 画。瞄准训练的枪由八个零件拼成，挂在相机上（套筒、枪身、枪管、木质握把、扳机
@@ -67,7 +67,7 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 
 ## 编辑器
 
-`ApexEditor` 是你写代码、写场景或写整个游戏的窗口。右侧面板用标签页装六个文件：
+`Renderbud Editor` 是你写代码、写场景或写整个游戏的窗口。右侧面板用标签页装六个文件：
 一个 `.apex` 摆放实体，一个 `.cpp` 写游戏逻辑。不用手动打开文件：你输入文本，
 按 **F5**，场景被重新读取或项目被重新编译，左侧的渲染随之更新。
 
@@ -139,7 +139,7 @@ Intel HD Graphics 5500：写代码够用，跑现代引擎不够。它的驱动�
 - **剔除**：十六个点的包围盒先通过可见体的六个平面测试，之后才开始计算。
 
 `APEX_PROFILE=1` 会打印缓存的健康状况：`patches 0 tesselles, 2 en cache`，这证明
-静止画面不付出任何代价。在 `ApexDrive` 里，椭圆赛道的两个山丘就是两个曲面片。
+静止画面不付出任何代价。在 `Renderbud Drive` 里，椭圆赛道的两个山丘就是两个曲面片。
 
 一个场景是每个实体一行：
 
@@ -169,8 +169,8 @@ sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95
 场景可以在启动时打开：
 
 ```sh
-./build/ApexEditor.exe scenes/courtyard.apex
-APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
+./build/Renderbud Editor.exe scenes/courtyard.apex
+APEX_SCENE=scenes/courtyard.apex ./build/Renderbud Editor.exe
 ```
 
 ![编辑器中的第二个场景](docs/editor-courtyard.png)
@@ -202,7 +202,7 @@ CAD 工具把描述出来的零件变成真实的几何、可编辑的参数化�
 
 木箱是一份参数化源文件（`models/crate.scad`），同一个零件还有一份 STL，以及由烘
 焙工具写出的一个 C++ 头文件。烘焙后的网格在 C++ 里叫 `Mesh::Prop`，在场景里叫
-`crate`；`ApexDrive` 在起点线旁边放了三个，`scenes/courtyard.apex` 在院子里放了
+`crate`；`Renderbud Drive` 在起点线旁边放了三个，`scenes/courtyard.apex` 在院子里放了
 三个。没有这个头文件引擎仍然能编译，只是这个道具什么也不画。细节见
 [models/README.md](models/README.md)。
 
@@ -247,13 +247,13 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/Renderbud.exe        # demo
-./build/ApexEditor.exe      # editor: code on the right, render on the left
-./build/ApexEditor.exe scenes/courtyard.apex
+./build/Renderbud Editor.exe      # editor: code on the right, render on the left
+./build/Renderbud Editor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
 ./build/ApexGameCheck.exe   # 游戏规则，脚本输入，无窗口
-./build/ApexPlatformer.exe
-./build/ApexAimTrainer.exe
-./build/ApexDrive.exe
+./build/Renderbud Platformer.exe
+./build/Renderbud Aim Trainer.exe
+./build/Renderbud Drive.exe
 ```
 
 这五个可执行文件也可以双击启动。它们被编译成窗口程序（`WIN32_EXECUTABLE`，GUI 子
@@ -279,9 +279,9 @@ cmake --build build
 要得到可复现的截图（文档、测试）：
 
 ```sh
-APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
-APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
-APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
+APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/Renderbud Drive.exe
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/Renderbud Drive.exe   # time per phase
+APEX_THREADS=1 ./build/Renderbud Drive.exe                                            # one thread only
 ```
 
 引擎渲染 60 帧，写出 `frame.bmp`（24 位）然后退出：不需要点击，也不需要按键。
@@ -356,7 +356,7 @@ CPU 和 GPU 后端读**同一个结构**：同样的 `Vertex`（位置、法线�
 口，所以再快的引擎在屏幕上也还是 60 fps；bench 才是用来对比 16.6 ms 一帧预算的数字。
 
 ```text
-APEX_BENCH=200 ./build/ApexDrive.exe
+APEX_BENCH=200 ./build/Renderbud Drive.exe
 [bench] 200 frames | build 0.02 ms | raster 7.45 ms | total 7.48 ms |
         134 fps render | 2159 triangles, 273409 pixels |
         render 640x360, 4 threads
@@ -366,9 +366,9 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 
 | 场景 | 三角形 | 像素 | 每帧 | 渲染 fps |
 | --- | --- | --- | --- | --- |
-| `ApexDrive` | 2 159 | 273 409 | 7.45 ms | 134 |
-| `ApexAimTrainer` | 2 597 | 173 364 | 4.98 ms | 200 |
-| `ApexPlatformer` | 114 | 18 531 | 0.56 ms | 1 730 |
+| `Renderbud Drive` | 2 159 | 273 409 | 7.45 ms | 134 |
+| `Renderbud Aim Trainer` | 2 597 | 173 364 | 4.98 ms | 200 |
+| `Renderbud Platformer` | 114 | 18 531 | 0.56 ms | 1 730 |
 | `Renderbud` 演示（96 个物体） | 9 517 | 228 575 | 12.05 ms | 83 |
 
 60 fps 的一帧有 16.6 ms。驾驶场景只用 5.6 ms：还有 3 倍余量去加物体、加效果或提高
@@ -518,7 +518,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   arena 只分配一次然后切分，循环里没有 `malloc`。
 - 编辑器用消息验证，不碰指针：在代码面板第 6 行第 8 列点击，然后按 `下方向键`，状态
   栏显示 `Ligne 7, Col 8`（窗口截图）。
-- 代码编辑器用消息验证：`ApexEditor.exe src/games/Drive.cpp` 在标签页里打开
+- 代码编辑器用消息验证：`Renderbud Editor.exe src/games/Drive.cpp` 在标签页里打开
   `Drive.cpp`，viewport 里保留默认场景（7 个实体），`Ctrl+S` 重写文件，`F5` 启动编
   译（状态栏显示 `build ok`，`build.log` = `ninja: no work to do`）。
 - 撤销用消息验证，从不用鼠标：输入三个字母后按 `Ctrl+Z`，`Drive.cpp` 回到原来的
@@ -527,7 +527,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   把光标放到文件开头。
 - 曲面片验证：`APEX_PROFILE=1` 在静止画面上打印 `0 tesselles, 2 en cache`，驾驶截图
   显示两个平滑的山丘。
-- 图标验证：对 `ApexDrive.exe` 调用 `ExtractAssociatedIcon` 返回青色三角形，每个尺
+- 图标验证：对 `Renderbud Drive.exe` 调用 `ExtractAssociatedIcon` 返回青色三角形，每个尺
   寸的角都是透明的，六个可执行文件都是 GUI 子系统，只有 `ApexSceneCheck` 例外（控制
   台工具）。
 - 静默编译验证：编辑器里按 F5 把 `ninja: no work to do.` 写进 `build.log`，不打开
