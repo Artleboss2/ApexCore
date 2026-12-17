@@ -41,7 +41,19 @@ void DemoGame::onStart(Engine &engine) noexcept
                                         0.60f + 0.40f * hash01(i, 8u)));
     }
 
-    std::snprintf(status_, sizeof(status_), "Objets: %u | CPU", world.count());
+    // Cooked glTF crate (assets/runtime_crate.gltf -> .apxb): a real imported
+    // mesh with submesh material and its embedded mip-mapped texture.
+    assets::AssetError assetError;
+    assetEntity_ = engine.spawnModel("assets/runtime_crate.apxb",
+                                     Vec3(0.0f, 1.4f, 0.0f), Vec3(2.2f), &assetError);
+    if (!assetEntity_.valid()) {
+        std::fprintf(stderr, "[Demo] cooked asset unavailable: %s\n",
+                     assetError.message);
+    }
+
+    std::snprintf(status_, sizeof(status_), "Objets: %u | assets: %u | %s", world.count(),
+                  static_cast<unsigned>(engine.assets().modelCount()),
+                  engine.renderMode());
 }
 
 void DemoGame::onFixedUpdate(Engine &engine, f32 fixedDelta) noexcept
@@ -61,6 +73,12 @@ void DemoGame::onFixedUpdate(Engine &engine, f32 fixedDelta) noexcept
         if (kMeshes[i % 3] == Mesh::Cylinder) {
             world.setRotationZ(index, kPi * 0.5f);
         }
+    }
+
+        if (assetEntity_.valid()) {
+        world.setRotationY(assetEntity_, time_ * 0.45f);
+        world.setPosition(assetEntity_,
+                          Vec3(0.0f, 1.4f + 0.12f * std::sin(time_ * 1.7f), 0.0f));
     }
 
     engine.setStatus(status_);
