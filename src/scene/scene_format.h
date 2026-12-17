@@ -55,4 +55,58 @@ struct SceneInfo {
                              SceneInfo *info = nullptr,
                              SceneError *error = nullptr) noexcept;
 
+// ---- Streaming cells ----------------------------------------------------
+// A cell is a bounded square of the world stored either as text (.apexcell)
+// or as binary (.apexb, magic APXC). Both wrap a scene v2 body (the same
+// entity records as .apex / .apxs) and add a cell header and a dependency
+// list:
+//   text   : cell "name" grid gx gz bounds minX minZ maxX maxZ
+//            depends "path/to/asset"
+//            scene "name" version 2
+//            entity ...
+//   binary : "APXC" u32 version=1, name[64], i32 gridX/Z, f32 bounds[4],
+//            u32 dependencyCount, (u32 length + bytes) dependencies,
+//            u32 sceneBytes, APXS scene v2 bytes.
+// Limits: cell name fits in 64 bytes, at most kMaxCellDependencies paths of
+// less than kMaxAssetPath bytes each; entity count is limited by the World
+// capacity used to load the cell (the streaming loader uses maxCellEntities).
+
+inline constexpr u32 kMaxCellDependencies = 16u;
+
+struct CellHeader {
+    char name[64]{};
+    i32 gridX = 0;
+    i32 gridZ = 0;
+    f32 minX = 0.0f;
+    f32 minZ = 0.0f;
+    f32 maxX = 0.0f;
+    f32 maxZ = 0.0f;
+    u32 dependencyCount = 0u;
+};
+
+struct CellDependency {
+    char path[kMaxAssetPath]{};
+};
+
+[[nodiscard]] bool saveCellText(const World &world, const char *path,
+                                const CellHeader &header, const CellDependency *dependencies,
+                                u32 dependencyCount, SceneError *error = nullptr) noexcept;
+[[nodiscard]] bool saveCellBinary(const World &world, const char *path,
+                                  const CellHeader &header,
+                                  const CellDependency *dependencies, u32 dependencyCount,
+                                  SceneError *error = nullptr) noexcept;
+[[nodiscard]] bool loadCellText(World &world, const char *path, CellHeader *header,
+                                CellDependency *dependencies, u32 maxDependencies,
+                                u32 &dependencyCount, SceneInfo *info = nullptr,
+                                SceneError *error = nullptr) noexcept;
+[[nodiscard]] bool loadCellBinary(World &world, const char *path, CellHeader *header,
+                                  CellDependency *dependencies, u32 maxDependencies,
+                                  u32 &dependencyCount, SceneInfo *info = nullptr,
+                                  SceneError *error = nullptr) noexcept;
+// Detects APXC magic and loads either the binary or text cell form.
+[[nodiscard]] bool loadCell(World &world, const char *path, CellHeader *header,
+                            CellDependency *dependencies, u32 maxDependencies,
+                            u32 &dependencyCount, SceneInfo *info = nullptr,
+                            SceneError *error = nullptr) noexcept;
+
 } // namespace apex::scene
