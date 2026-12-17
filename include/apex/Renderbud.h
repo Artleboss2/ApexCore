@@ -15,12 +15,29 @@
 //   * entities are boxes, spheres, cylinders or quads. Scale them to build
 //     platforms, targets, cars and props.
 
+#include "assets/asset_error.h"
+#include "assets/cooked.h"
+#include "assets/cooker.h"
+#include "assets/gltf.h"
+#include "assets/hot_reload.h"
+#include "assets/image.h"
+#include "assets/wav.h"
+#include "animation/animation.h"
+#include "audio/audio.h"
 #include "core/camera.h"
 #include "core/math.h"
 #include "core/types.h"
 #include "core/world.h"
+#include "physics/character.h"
+#include "physics/physics_world.h"
 #include "renderer/mesh.h"
 #include "renderer/patch.h"
+#include "scene/command_buffer.h"
+#include "scene/components.h"
+#include "scene/prefab.h"
+#include "scene/scene_format.h"
+#include "script/script.h"
+#include "ui/ui.h"
 
 namespace apex {
 
@@ -55,6 +72,7 @@ enum class Key : int {
     W = 0x57,
     Y = 0x59,
     Z = 0x5A,
+    F1 = 0x70,
     F4 = 0x73,
     F5 = 0x74,
     F6 = 0x75,
@@ -153,6 +171,12 @@ public:
 
     [[nodiscard]] World &world() noexcept;
     [[nodiscard]] Camera &camera() noexcept;
+    // Native audio mixer and device backend (null backend when no device).
+    [[nodiscard]] ::apex::audio::Audio &audio() noexcept;
+    // Immediate UI context. The engine opens and closes the frame around
+    // onOverlay() with the current back buffer and input state; call its
+    // widgets inside onOverlay().
+    [[nodiscard]] ::apex::ui::Context &ui() noexcept;
     // Smooth surfaces: Bezier patches are tessellated once, cached, and drawn
     // with the same triangle path as the meshes. Add patches in onStart().
     [[nodiscard]] renderer::PatchScene &patches() noexcept;
@@ -169,7 +193,8 @@ public:
     // whole frame.
     void setViewport(i32 x, i32 y, i32 width, i32 height) noexcept;
 
-    // 2D overlay in back-buffer pixels (same space as the rasterizer).
+    // 2D overlay in back-buffer pixels (same space as the rasterizer). Drawn
+    // in software through the portable CPU overlay and the SDF font: no GDI.
     void fillRect(i32 x, i32 y, i32 width, i32 height, Vec3 color) noexcept;
     void drawText(i32 x, i32 y, Vec3 color, const char *text, i32 pixelSize,
                   bool bold = false) noexcept;
