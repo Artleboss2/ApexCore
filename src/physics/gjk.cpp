@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <vector>
 
 #include "physics/physics_math.h"
 
@@ -287,7 +286,7 @@ struct EpaEdge {
     bool used = false;
 };
 
-bool makeFace(const std::vector<SupportPoint> &vertices, int a, int b, int c, EpaFace &face) noexcept
+bool makeFace(const SupportPoint *vertices, int a, int b, int c, EpaFace &face) noexcept
 {
     Vec3 normal = cross(vertices[b].p - vertices[a].p, vertices[c].p - vertices[a].p);
     const f32 len = length(normal);
@@ -331,31 +330,39 @@ void barycentric(Vec3 p, Vec3 a, Vec3 b, Vec3 c, f32 &u, f32 &v, f32 &w) noexcep
     u = 1.0f - v - w;
 }
 
+// EPA with fixed storage: no allocation on the physics step. A convex
+// polytope built from the 64-iteration budget stays far below these limits.
 bool epa(const SupportShape &a, const SupportShape &b, const Simplex &simplex,
          ContactManifold &out) noexcept
 {
-    std::vector<SupportPoint> vertices;
-    vertices.reserve(64);
+    constexpr int kMaxVertices = 80;
+    constexpr int kMaxFaces = 256;
+    constexpr int kMaxEdges = 512;
+    SupportPoint vertices[kMaxVertices];
+    EpaFace faces[kMaxFaces];
+    EpaFace kept[kMaxFaces];
+    EpaEdge edges[kMaxEdges];
+    EpaEdge horizon[kMaxEdges];
+    int vertexCount = 0;
     for (int i = 0; i < 4; ++i) {
-        vertices.push_back(simplex.p[i]);
+        vertices[vertexCount++] = simplex.p[i];
     }
-    std::vector<EpaFace> faces;
-    faces.reserve(64);
+    int faceCount = 0;
     const int indices[4][3] = {{0, 1, 2}, {0, 3, 1}, {0, 2, 3}, {1, 3, 2}};
     for (const auto &tri : indices) {
         EpaFace face;
         if (makeFace(vertices, tri[0], tri[1], tri[2], face)) {
-            faces.push_back(face);
+            faces[faceCount++] = face;
         }
     }
-    if (faces.empty()) {
+    if (faceCount == 0) {
         return false;
     }
 
     for (int iteration = 0; iteration < 64; ++iteration) {
         int best = -1;
         f32 bestDistance = 1e30f;
-        for (int i = 0; i < static_cast<int>(faces.size()); ++i) {
+        for (int i = 0; i < faceCount; ++i) {
             if (faces[i].distance < bestDistance) {
                 bestDistance = faces[i].distance;
                 best = i;
@@ -364,13 +371,13 @@ bool epa(const SupportShape &a, const SupportShape &b, const Simplex &simplex,
         if (best < 0) {
             return false;
         }
-        const EpaFace closest = faces[static_cast<usize>(best)];
+        const EpaFace closest = faces[best];
         const SupportPoint support = minkowskiSupport(a, b, closest.normal);
         const f32 supportDistance = dot(support.p, closest.normal);
         bool converged = supportDistance - closest.distance < 1e-4f;
         if (!converged) {
-            for (const SupportPoint &v : vertices) {
-                if (dot(support.p - v.p, support.p - v.p) < 1e-10f) {
+            for (int i = 0; i < vertexCount; ++i) {
+                if (dot(support.p - vertices[i].p, support.p - vertices[i].p) < 1e-10f) {
                     converged = true;
                     break;
                 }
@@ -396,27 +403,32 @@ bool epa(const SupportShape &a, const SupportShape &b, const Simplex &simplex,
             return true;
         }
 
-        std::vector<EpaEdge> edges;
-        std::vector<EpaFace> kept;
-        kept.reserve(faces.size() + 8u);
-        for (const EpaFace &face : faces) {
+        int edgeCount = 0;
+        int keptCount = 0;
+        for (int i = 0; i < faceCount; ++i) {
+            const EpaFace &face = faces[i];
             const f32 side = dot(face.normal, support.p - vertices[face.a].p);
             if (side > 1e-6f) {
-                edges.push_back(EpaEdge{face.a, face.b, false});
-                edges.push_back(EpaEdge{face.b, face.c, false});
-                edges.push_back(EpaEdge{face.c, face.a, false});
+                if (edgeCount + 3 > kMaxEdges) {
+                    return false;
+                }
+                edges[edgeCount++] = EpaEdge{face.a, face.b, false};
+                edges[edgeCount++] = EpaEdge{face.b, face.c, false};
+                edges[edgeCount++] = EpaEdge{face.c, face.a, false};
             } else {
-                kept.push_back(face);
+                if (keptCount >= kMaxFaces) {
+                    return false;
+                }
+                kept[keptCount++] = face;
             }
         }
-        std::vector<EpaEdge> horizon;
-        horizon.reserve(edges.size());
-        for (usize i = 0; i < edges.size(); ++i) {
+        int horizonCount = 0;
+        for (int i = 0; i < edgeCount; ++i) {
             if (edges[i].used) {
                 continue;
             }
             bool cancelled = false;
-            for (usize j = i + 1u; j < edges.size(); ++j) {
+            for (int j = i + 1; j < edgeCount; ++j) {
                 if (!edges[j].used && edges[i].a == edges[j].b && edges[i].b == edges[j].a) {
                     edges[i].used = true;
                     edges[j].used = true;
@@ -425,10 +437,13 @@ bool epa(const SupportShape &a, const SupportShape &b, const Simplex &simplex,
                 }
             }
             if (!cancelled) {
-                horizon.push_back(edges[i]);
+                if (horizonCount >= kMaxEdges) {
+                    return false;
+                }
+                horizon[horizonCount++] = edges[i];
             }
         }
-        if (horizon.empty()) {
+        if (horizonCount == 0) {
             out.hit = true;
             out.normal = closest.normal;
             out.penetration = std::fmax(0.0f, closest.distance);
@@ -437,18 +452,28 @@ bool epa(const SupportShape &a, const SupportShape &b, const Simplex &simplex,
             out.pointB = support.b;
             return true;
         }
-        const int newIndex = static_cast<int>(vertices.size());
-        vertices.push_back(support);
-        for (const EpaEdge &edge : horizon) {
-            EpaFace face;
-            if (makeFace(vertices, edge.a, edge.b, newIndex, face)) {
-                kept.push_back(face);
-            }
-        }
-        faces = std::move(kept);
-        if (faces.empty()) {
+        if (vertexCount >= kMaxVertices) {
             return false;
         }
+        const int newIndex = vertexCount;
+        vertices[vertexCount++] = support;
+        for (int i = 0; i < horizonCount; ++i) {
+            const EpaEdge &edge = horizon[i];
+            EpaFace face;
+            if (makeFace(vertices, edge.a, edge.b, newIndex, face)) {
+                if (keptCount >= kMaxFaces) {
+                    return false;
+                }
+                kept[keptCount++] = face;
+            }
+        }
+        if (keptCount == 0) {
+            return false;
+        }
+        for (int i = 0; i < keptCount; ++i) {
+            faces[i] = kept[i];
+        }
+        faceCount = keptCount;
     }
     return false;
 }
