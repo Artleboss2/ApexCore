@@ -91,6 +91,7 @@ class Drive final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override;
+    void onFrame(apex::Engine &engine, apex::f32 frameSeconds, apex::f32 alpha) noexcept override;
 
 private:
     void restart() noexcept;
@@ -99,6 +100,9 @@ private:
 
     apex::f32 x_ = kRadiusX;
     apex::f32 z_ = 0.0f;
+    apex::f32 prevX_ = kRadiusX;
+    apex::f32 prevZ_ = 0.0f;
+    apex::f32 prevHeading_ = 0.0f;
     apex::f32 heading_ = 0.0f;
     apex::f32 speed_ = 0.0f;
     apex::f32 distance_ = 0.0f;
@@ -131,6 +135,9 @@ void Drive::restart() noexcept
     x_ = kRadiusX;
     z_ = 0.0f;
     heading_ = 0.0f;
+    prevX_ = x_;
+    prevZ_ = z_;
+    prevHeading_ = heading_;
     speed_ = 0.0f;
     distance_ = 0.0f;
     wheelSpin_ = 0.0f;
@@ -234,16 +241,26 @@ void Drive::onStart(apex::Engine &engine) noexcept
     apex::physics::PhysicsConfig physicsConfig;
     physicsConfig.gravity = apex::Vec3(0.0f, 0.0f, 0.0f);
     (void)physics_.init(physicsConfig);
-    auto addStaticBox = [&](apex::Vec3 halfExtents, apex::Vec3 position, apex::f32 yaw) {
+    // Static obstacles (kerbs, crates, boundary walls) sit on layer 2: the car
+    // box queries that layer with PhysicsWorld::overlapBox. The ground and the
+    // track mesh stay on layer 1 for the ground raycast.
+    auto addStaticBox = [&](apex::Vec3 halfExtents, apex::Vec3 position, apex::f32 yaw,
+                            apex::u32 layer = 1u) {
         apex::physics::BodyDesc desc;
         desc.type = apex::physics::BodyType::Static;
         desc.shape = apex::physics::Shape::box(halfExtents);
         desc.position = position;
         desc.rotation = apex::quatFromAxisAngle(apex::Vec3(0.0f, 1.0f, 0.0f), yaw);
         desc.friction = 0.9f;
+        desc.layer = layer;
         (void)physics_.addBody(desc);
     };
     addStaticBox(apex::Vec3(200.0f, 0.5f, 200.0f), apex::Vec3(0.0f, -0.5f, 0.0f), 0.0f);
+    // Boundary walls replace the old +/-60 position clamp.
+    addStaticBox(apex::Vec3(0.5f, 2.0f, 70.0f), apex::Vec3(61.0f, 2.0f, 0.0f), 0.0f, 2u);
+    addStaticBox(apex::Vec3(0.5f, 2.0f, 70.0f), apex::Vec3(-61.0f, 2.0f, 0.0f), 0.0f, 2u);
+    addStaticBox(apex::Vec3(70.0f, 2.0f, 0.5f), apex::Vec3(0.0f, 2.0f, 61.0f), 0.0f, 2u);
+    addStaticBox(apex::Vec3(70.0f, 2.0f, 0.5f), apex::Vec3(0.0f, 2.0f, -61.0f), 0.0f, 2u);
     {
         std::vector<apex::physics::Triangle> trackTriangles;
         buildTrackTriangles(trackTriangles);
@@ -302,7 +319,7 @@ void Drive::onStart(apex::Engine &engine) noexcept
                 apex::Texture::White);
             world.setRotationY(kerb, yaw);
             addStaticBox(apex::Vec3(kerbLength * 0.5f, 0.09f, 0.225f),
-                         apex::Vec3(kx, 0.10f, kz), yaw);
+                         apex::Vec3(kx, 0.10f, kz), yaw, 2u);
         }
     }
     (void)ground;
@@ -322,7 +339,7 @@ void Drive::onStart(apex::Engine &engine) noexcept
                                        kRoadWidth * 0.5f + 3.2f + step * 1.1f);
         part(apex::Mesh::Prop, cratePosition, apex::Vec3(1.2f),
              apex::Vec3(0.66f, 0.45f, 0.26f), apex::Texture::Wood);
-        addStaticBox(apex::Vec3(0.6f, 0.6f, 0.6f), cratePosition, 0.0f);
+        addStaticBox(apex::Vec3(0.6f, 0.6f, 0.6f), cratePosition, 0.0f, 2u);
     }
 
     // Car: one prefab root with body, glasshouse, lights, wheels and rims as
@@ -404,11 +421,32 @@ void Drive::updateStatus(apex::Engine &engine) noexcept
     engine.setStatus(status_);
 }
 
+void Drive::onFrame(apex::Engine &engine, apex::f32 frameSeconds, apex::f32 alpha) noexcept
+{
+    // Interpolate the car between fixed states and smooth the chase camera at
+    // the render rate, so the view is fluid at any frame rate.
+    const apex::f32 rx = prevX_ + (x_ - prevX_) * alpha;
+    const apex::f32 rz = prevZ_ + (z_ - prevZ_) * alpha;
+    const apex::f32 rh = prevHeading_ + (heading_ - prevHeading_) * alpha;
+    const apex::f32 fx = std::sin(rh);
+    const apex::f32 fz = std::cos(rh);
+    const apex::f32 dt = frameSeconds > 0.0f ? frameSeconds : (1.0f / 60.0f);
+    const apex::f32 follow = 1.0f - std::exp(-9.0f * dt);
+    cameraX_ += ((rx - fx * 8.5f) - cameraX_) * follow;
+    cameraZ_ += ((rz - fz * 8.5f) - cameraZ_) * follow;
+    cameraY_ += (3.8f - cameraY_) * follow;
+    engine.camera().lookFrom(apex::Vec3(cameraX_, cameraY_, cameraZ_),
+                             apex::Vec3(rx + fx * 4.0f, 1.2f, rz + fz * 4.0f));
+}
+
 void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 {
     if (engine.isKeyDown(apex::Key::R)) {
         restart();
     }
+    prevX_ = x_;
+    prevZ_ = z_;
+    prevHeading_ = heading_;
 
     apex::f32 steerInput = 0.0f;
     if (engine.isKeyDown(apex::Key::A) || engine.isKeyDown(apex::Key::Left)) {
@@ -447,15 +485,17 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         heading_ += (speed_ / kWheelbase) * std::tan(steerAngle) * dt;
     }
 
-    const apex::f32 fx = std::sin(heading_);
-    const apex::f32 fz = std::cos(heading_);
-    x_ += fx * speed_ * dt;
-    z_ += fz * speed_ * dt;
-    distance_ += std::fabs(speed_) * dt;
+    // Car box against kerbs, crates and boundary walls: slide on the free axis,
+    // lose speed on contact, no tunnelling and no position clamp.
+    const gamelogic::CarMoveResult moved = gamelogic::moveCarWithCollisions(
+        physics_, x_, surfaceY_ + 0.5f, z_, heading_, speed_, dt, 0x2u);
+    const apex::f32 movedX = moved.x - x_;
+    const apex::f32 movedZ = moved.z - z_;
+    x_ = moved.x;
+    z_ = moved.z;
+    speed_ = moved.speed;
+    distance_ += std::sqrt(movedX * movedX + movedZ * movedZ);
     wheelSpin_ += speed_ * dt * 2.0f;
-
-    x_ = apex::clampf(x_, -60.0f, 60.0f);
-    z_ = apex::clampf(z_, -60.0f, 60.0f);
 
     // Ground raycast: the car rides on the track mesh or on the grass.
     apex::physics::RaycastHit groundHit;
@@ -474,15 +514,6 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     (void)laps_.update(x_, z_, distance_, dt);
 
     updateCarVisuals(engine, steerAngle);
-
-    // Third-person chase camera.
-    const apex::f32 follow = 1.0f - std::exp(-9.0f * dt);
-    cameraX_ += ((x_ - fx * 8.5f) - cameraX_) * follow;
-    cameraZ_ += ((z_ - fz * 8.5f) - cameraZ_) * follow;
-    cameraY_ += (3.8f - cameraY_) * follow;
-
-    engine.camera().lookFrom(apex::Vec3(cameraX_, cameraY_, cameraZ_),
-                             apex::Vec3(x_ + fx * 4.0f, 1.2f, z_ + fz * 4.0f));
 
     updateStatus(engine);
 }
