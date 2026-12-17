@@ -1,1522 +1,1715 @@
-// Renderbud Editor: scenes are text, and so is the game code.
+// Renderbud Editor: portable docked scene editor.
 //
-// The window is split into an entity list, a 3D viewport rendered by the
-// engine, and a code panel. The panel holds several files at once: a scene
-// (.apex, parsed into the viewport) and real C++ sources from the project.
+// Layout: left/right/bottom dock zones with tabs, the central 3D viewport and
+// a top toolbar. Panels can be moved with the Layout menu or dragged by their
+// tab onto a screen zone. Layouts are saved in a text file (named presets plus
+// the current "Current" layout), so the editor behaves the same on Windows,
+// Linux and macOS. All scene edits go through EditorCore commands, so every
+// transform, rename, material, create, delete, duplicate and parent change is
+// undoable. F5 enters/exits play-in-editor; while playing, script edits are
+// hot-reloaded and the edit scene/selection are restored exactly on stop.
 //
-//   F5    scene tab: re-read the text.  C++ tab: build the project.
-//   F4    jump to the line of the first compiler error.
-//   Ctrl+S save the active file.  Ctrl+O open any file.
-//   Ctrl+Z undo, Ctrl+Y redo: a history of snapshots per tab.
-//   F6/F7 next and previous tab.
-//   Home/End, Ctrl+Word, Ctrl+Home/End, PageUp/PageDown: caret movement.
-//   Brackets and quotes close themselves; Enter keeps the indentation.
-//
-// C++ files get a real highlighter (comments, strings, preprocessor, keywords,
-// types, numbers) and horizontal scrolling, so long lines stay editable. The
-// build runs on a worker thread, so the window keeps drawing while it compiles.
-//
-// The scene grammar and the parser live in SceneParser.cpp, shared with the
-// headless checker (ApexSceneCheck), so the language is tested without typing.
-
-#ifdef _WIN32
-#include <windows.h>
-#include <commdlg.h>
-#endif
+// Shortcuts: F5 play/stop, Ctrl+S save, Ctrl+Z/Y undo/redo, Ctrl+D duplicate,
+// Delete deletes selection, W/E/R translate/rotate/scale, X toggles snap,
+// Escape cancels a gizmo drag or closes the layout menu.
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <thread>
+#include <string>
+#include <vector>
 
 #include "apex/Renderbud.h"
+#include "editor/EditorCore.h"
+#include "editor/EditorLayout.h"
 #include "editor/SceneParser.h"
 
 namespace {
 
-constexpr apex::u32 kBufferBytes = 4096;
-constexpr apex::u32 kMaxSceneLines = 256;
-constexpr apex::i32 kLineHeight = 19;
-constexpr apex::i32 kTextSize = 14;
+using namespace apex;
+using namespace apex::editor;
 
-// Layout, in back-buffer pixels.
-constexpr apex::i32 kTopBarHeight = 30;
-constexpr apex::i32 kStatusHeight = 30;
-constexpr apex::i32 kLeftWidth = 230;
-constexpr apex::i32 kCodeX = 900;
-constexpr apex::i32 kCodeWidth = 380;
-constexpr apex::i32 kCodeTop = 64;
-constexpr apex::i32 kGutterWidth = 34;
-constexpr apex::i32 kCodeTextX = kCodeX + kGutterWidth + 8;
+constexpr f32 kGizmoAxisLength = 1.75f;
+constexpr f32 kGizmoRingRadius = 1.85f;
+constexpr i32 kTopBarHeight = 36;
+constexpr i32 kStatusHeight = 26;
+constexpr i32 kPanelHeaderHeight = 24;
+constexpr i32 kHierarchyFooterHeight = 30;
+constexpr i32 kRowHeight = 18;
+constexpr u32 kMaxConsole = 64;
+constexpr u32 kUiTextSlots = 160;
 
-// Documents. Six tabs of 40 KiB: a source file from this project fits whole,
-// and the storage is static, so no allocation happens while you type.
-constexpr apex::u32 kMaxDocs = 6;
-constexpr apex::u32 kDocBytes = 40000;
-constexpr apex::u32 kMaxCodeLines = 2048;
-constexpr apex::i32 kTabHeaderY = 6;
-
-// Colours, 0x00RRGGBB.
-constexpr apex::u32 kBarColor = 0x1b1b24;
-constexpr apex::u32 kPanelColor = 0x22222c;
-constexpr apex::u32 kCodeColor = 0x1e1e27;
-constexpr apex::u32 kGutterColor = 0x181820;
-constexpr apex::u32 kAccent = 0x4fa3ff;
-constexpr apex::u32 kTextColor = 0xd2d2dc;
-constexpr apex::u32 kDimColor = 0x7a7a88;
-constexpr apex::u32 kNumberColor = 0xb5cea8;
-constexpr apex::u32 kCommentColor = 0x6a9955;
-constexpr apex::u32 kKeywordColor = 0x569cd6;
-constexpr apex::u32 kTypeColor = 0x4ec9b0;
-constexpr apex::u32 kStringColor = 0xce9178;
-constexpr apex::u32 kPreprocColor = 0xc586c0;
-constexpr apex::u32 kCareColor = 0xf0f0f4;
-constexpr apex::u32 kLineColor = 0x2a2a38;
-constexpr apex::u32 kErrorColor = 0x5a1f22;
-constexpr apex::u32 kOkColor = 0x8ee08e;
-constexpr apex::u32 kFailColor = 0xff8a8a;
-
-const char kDefaultScene[] =
-    "# scene.apex\n"
-    "# F5 relance la scene\n"
-    "\n"
-    "quad 0 0 0 300 1 300 grass\n"
-    "box 0 .5 0 9 1 9 brick .92 .58 .48\n"
-    "box 0 1.5 -6 9 1 9 brick .88 .55 .45\n"
-    "box 0 3 -12 9 4 9 metal .55 .58 .62\n"
-    "sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95\n"
-    "cylinder -5.5 1.5 3 1.5 3 1.5 wood .65 .42 .26\n"
-    "box 0 2.6 0 2 1.2 2 checker .8 .8 .85\n";
-
-// Highlight kinds.
-enum Kind : apex::u32 {
-    kPlain = 0,
-    kComment = 1,
-    kNumber = 2,
-    kKeyword = 3,
-    kType = 4,
-    kString = 5,
-    kPreproc = 6,
-};
-
-// One point of the undo history: the whole text plus the caret, so undo and
-// redo are a plain copy. The snapshots live on the heap and each tab keeps its
-// own list, capped in count: 48 states of a 40 KiB file at most.
-struct UndoState {
-    char *text = nullptr;
-    apex::u32 length = 0;
-    apex::u32 caret = 0;
-};
-
-constexpr apex::u32 kUndoDepth = 48;
-
-struct Doc {
-    char text[kDocBytes]{};
-    char path[260]{};
-    apex::u32 length = 0;
-    apex::u32 caret = 0;
-    apex::u32 scroll = 0;
-    apex::u32 hScroll = 0;
-    bool dirty = false;
-    bool scene = false;
-    UndoState history[kUndoDepth]{};
-    apex::u32 historyCount = 0;
-    apex::u32 historyIndex = 0;
-    apex::u32 runKind = 0; // typing run that one undo step covers
-};
-
-Doc gDocs[kMaxDocs];
-apex::u32 gDocCount = 0;
-apex::u32 gActive = 0;
-apex::u32 gSceneDoc = 0;
-
-// Build worker: the flag is the only thing the UI thread polls. When it turns
-// non-zero the thread is joined, and the join publishes the buffers below.
-std::thread gBuildThread;
-std::atomic<int> gBuildResult{0}; // 0 idle or running, 1 ok, 2 failed
-char gBuildMessage[200]{};
-char gErrorFile[260]{};
-apex::u32 gErrorLine = 0;
-
-apex::Vec3 toColor(apex::u32 rgb) noexcept
+Vec3 toColor(u32 rgb) noexcept
 {
-    return apex::Vec3(static_cast<apex::f32>((rgb >> 16) & 0xFFu) / 255.0f,
-                      static_cast<apex::f32>((rgb >> 8) & 0xFFu) / 255.0f,
-                      static_cast<apex::f32>(rgb & 0xFFu) / 255.0f);
+    return Vec3(static_cast<f32>((rgb >> 16) & 0xFFu) / 255.0f,
+                static_cast<f32>((rgb >> 8) & 0xFFu) / 255.0f,
+                static_cast<f32>(rgb & 0xFFu) / 255.0f);
 }
 
 const char *baseName(const char *path) noexcept
 {
+    if (path == nullptr) {
+        return "";
+    }
     const char *slash = std::strrchr(path, '/');
-    if (slash == nullptr) {
-        slash = std::strrchr(path, '\\');
+    const char *backslash = std::strrchr(path, '\\');
+    if (slash == nullptr || (backslash != nullptr && backslash > slash)) {
+        slash = backslash;
     }
     return slash != nullptr ? slash + 1 : path;
 }
 
 bool endsWith(const char *text, const char *suffix) noexcept
 {
-    const size_t textLength = std::strlen(text);
+    if (text == nullptr || suffix == nullptr) {
+        return false;
+    }
+    const size_t length = std::strlen(text);
     const size_t suffixLength = std::strlen(suffix);
-    if (suffixLength > textLength) {
+    if (suffixLength > length) {
         return false;
     }
-    return std::strcmp(text + textLength - suffixLength, suffix) == 0;
+    return std::strcmp(text + length - suffixLength, suffix) == 0;
 }
 
-// ---------------------------------------------------------------- text model
-
-apex::u32 lineCount(const Doc &doc) noexcept
+bool fileExists(const std::string &path) noexcept
 {
-    apex::u32 lines = 1;
-    for (apex::u32 i = 0; i < doc.length; ++i) {
-        if (doc.text[i] == '\n') {
-            ++lines;
-        }
-    }
-    return lines;
-}
-
-apex::u32 lineStart(const Doc &doc, apex::u32 line) noexcept
-{
-    if (line <= 1) {
-        return 0;
-    }
-    apex::u32 current = 1;
-    for (apex::u32 i = 0; i < doc.length; ++i) {
-        if (doc.text[i] == '\n' && ++current == line) {
-            return i + 1u;
-        }
-    }
-    return doc.length;
-}
-
-apex::u32 lineEnd(const Doc &doc, apex::u32 start) noexcept
-{
-    apex::u32 end = start;
-    while (end < doc.length && doc.text[end] != '\n') {
-        ++end;
-    }
-    return end;
-}
-
-void caretLineColumn(const Doc &doc, apex::u32 &line, apex::u32 &column) noexcept
-{
-    line = 1;
-    column = 1;
-    for (apex::u32 i = 0; i < doc.caret && i < doc.length; ++i) {
-        if (doc.text[i] == '\n') {
-            ++line;
-            column = 1;
-        } else {
-            ++column;
-        }
-    }
-}
-
-void gotoLineColumn(Doc &doc, apex::u32 line, apex::u32 column) noexcept
-{
-    const apex::u32 total = lineCount(doc);
-    if (line > total) {
-        line = total;
-    }
-    const apex::u32 start = lineStart(doc, line);
-    const apex::u32 end = lineEnd(doc, start);
-    const apex::u32 lineLength = end - start;
-    if (column < 1) {
-        column = 1;
-    }
-    if (column - 1u > lineLength) {
-        column = lineLength + 1u;
-    }
-    doc.caret = start + column - 1u;
-}
-
-void insertChar(Doc &doc, char c) noexcept
-{
-    if (doc.length + 1u >= kDocBytes) {
-        return;
-    }
-    if (doc.caret > doc.length) {
-        doc.caret = doc.length;
-    }
-    for (apex::u32 i = doc.length; i > doc.caret; --i) {
-        doc.text[i] = doc.text[i - 1u];
-    }
-    doc.text[doc.caret] = c;
-    ++doc.caret;
-    ++doc.length;
-    doc.text[doc.length] = '\0';
-    doc.dirty = true;
-}
-
-void eraseBack(Doc &doc) noexcept
-{
-    if (doc.caret == 0 || doc.length == 0) {
-        return;
-    }
-    for (apex::u32 i = doc.caret - 1u; i < doc.length; ++i) {
-        doc.text[i] = doc.text[i + 1u];
-    }
-    --doc.caret;
-    --doc.length;
-    doc.dirty = true;
-}
-
-void eraseForward(Doc &doc) noexcept
-{
-    if (doc.caret >= doc.length) {
-        return;
-    }
-    for (apex::u32 i = doc.caret; i < doc.length; ++i) {
-        doc.text[i] = doc.text[i + 1u];
-    }
-    --doc.length;
-    doc.dirty = true;
-}
-
-// --------------------------------------------------------------- undo / redo
-
-void freeHistory(Doc &doc) noexcept
-{
-    for (apex::u32 i = 0; i < doc.historyCount; ++i) {
-        std::free(doc.history[i].text);
-        doc.history[i].text = nullptr;
-    }
-    doc.historyCount = 0;
-    doc.historyIndex = 0;
-    doc.runKind = 0;
-}
-
-void applyState(Doc &doc, const UndoState &state) noexcept
-{
-    const apex::u32 length = std::min(state.length, kDocBytes - 1u);
-    if (state.text != nullptr) {
-        std::memcpy(doc.text, state.text, length);
-    }
-    doc.length = length;
-    doc.text[doc.length] = '\0';
-    doc.caret = std::min(state.caret, doc.length);
-    doc.dirty = true;
-}
-
-// Stores the current text at the top of the history. Coalesced calls replace
-// the top state, so a run of typed letters is one undo step.
-bool pushState(Doc &doc, bool coalesce) noexcept
-{
-    // A new edit after an undo drops the redo tail.
-    while (doc.historyCount > doc.historyIndex + 1u) {
-        --doc.historyCount;
-        std::free(doc.history[doc.historyCount].text);
-        doc.history[doc.historyCount].text = nullptr;
-    }
-
-    const bool replaceTop = coalesce && doc.runKind != 0 &&
-                            doc.historyCount == doc.historyIndex + 1u && doc.historyCount > 1u;
-    if (replaceTop) {
-        std::free(doc.history[doc.historyCount - 1u].text);
-        doc.history[doc.historyCount - 1u].text = nullptr;
-        --doc.historyCount;
-    } else if (doc.historyCount >= kUndoDepth) {
-        std::free(doc.history[0].text);
-        for (apex::u32 i = 1; i < doc.historyCount; ++i) {
-            doc.history[i - 1u] = doc.history[i];
-        }
-        --doc.historyCount;
-        if (doc.historyIndex > 0) {
-            --doc.historyIndex;
-        }
-    }
-
-    char *copy = static_cast<char *>(std::malloc(doc.length + 1u));
-    if (copy == nullptr) {
+    std::FILE *file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
         return false;
     }
-    std::memcpy(copy, doc.text, doc.length);
-    copy[doc.length] = '\0';
-
-    UndoState &state = doc.history[doc.historyCount];
-    state.text = copy;
-    state.length = doc.length;
-    state.caret = doc.caret;
-    ++doc.historyCount;
-    doc.historyIndex = doc.historyCount - 1u;
+    std::fclose(file);
     return true;
 }
 
-// Starts a fresh history: called when a file is opened.
-void resetHistory(Doc &doc) noexcept
+f32 distance(Vec2 a, Vec2 b) noexcept
 {
-    freeHistory(doc);
-    (void)pushState(doc, false);
+    const f32 dx = a.x - b.x;
+    const f32 dy = a.y - b.y;
+    return std::sqrt(dx * dx + dy * dy);
 }
 
-void commitEdit(Doc &doc, apex::u32 kind) noexcept
+f32 pointSegmentDistance(Vec2 p, Vec2 a, Vec2 b) noexcept
 {
-    const bool coalesce = kind != 0 && kind == doc.runKind;
-    (void)pushState(doc, coalesce);
-    doc.runKind = kind;
-    doc.dirty = true;
-}
-
-bool undoEdit(Doc &doc) noexcept
-{
-    if (doc.historyCount == 0 || doc.historyIndex == 0) {
-        return false;
+    const f32 abx = b.x - a.x;
+    const f32 aby = b.y - a.y;
+    const f32 lengthSq = abx * abx + aby * aby;
+    if (lengthSq <= 1e-8f) {
+        return distance(p, a);
     }
-    --doc.historyIndex;
-    applyState(doc, doc.history[doc.historyIndex]);
-    doc.runKind = 0;
-    return true;
+    f32 t = ((p.x - a.x) * abx + (p.y - a.y) * aby) / lengthSq;
+    t = clampf(t, 0.0f, 1.0f);
+    const Vec2 closest{a.x + abx * t, a.y + aby * t};
+    return distance(p, closest);
 }
 
-bool redoEdit(Doc &doc) noexcept
+void drawLine(Engine &engine, Vec2 a, Vec2 b, u32 color) noexcept
 {
-    if (doc.historyCount == 0 || doc.historyIndex + 1u >= doc.historyCount) {
-        return false;
-    }
-    ++doc.historyIndex;
-    applyState(doc, doc.history[doc.historyIndex]);
-    doc.runKind = 0;
-    return true;
-}
-
-// ------------------------------------------------- brackets, indentation
-
-bool pairClose(char c, char &close) noexcept
-{
-    switch (c) {
-    case '(':
-        close = ')';
-        return true;
-    case '[':
-        close = ']';
-        return true;
-    case '{':
-        close = '}';
-        return true;
-    case '"':
-        close = '"';
-        return true;
-    case '\'':
-        close = '\'';
-        return true;
-    default:
-        return false;
-    }
-}
-
-// Typed text with the VS Code behaviour for the pairs: an opening bracket adds
-// its closing partner and the caret lands between them, and typing the closing
-// one right before it only moves the caret forward.
-void typeChar(Doc &doc, char c) noexcept
-{
-    if (doc.caret < doc.length && doc.text[doc.caret] == c &&
-        (c == ')' || c == ']' || c == '}' || c == '"' || c == '\'')) {
-        ++doc.caret;
+    const f32 dx = b.x - a.x;
+    const f32 dy = b.y - a.y;
+    const f32 steps = std::fmax(std::fabs(dx), std::fabs(dy));
+    const i32 count = static_cast<i32>(steps);
+    const i32 limit = count > 240 ? 240 : count;
+    if (limit <= 0) {
+        engine.fillRect(static_cast<i32>(a.x), static_cast<i32>(a.y), 2, 2, toColor(color));
         return;
     }
-    char close = 0;
-    if (pairClose(c, close)) {
-        insertChar(doc, c);
-        insertChar(doc, close);
-        --doc.caret;
-        commitEdit(doc, 0);
-        return;
-    }
-    insertChar(doc, c);
-    commitEdit(doc, 1);
-}
-
-// Backspace removes both halves when the caret sits between an empty pair.
-void erasePairBack(Doc &doc) noexcept
-{
-    char close = 0;
-    if (doc.caret > 0 && doc.caret < doc.length && pairClose(doc.text[doc.caret - 1u], close) &&
-        doc.text[doc.caret] == close) {
-        eraseForward(doc);
-        eraseBack(doc);
-        commitEdit(doc, 2);
-        return;
-    }
-    eraseBack(doc);
-    commitEdit(doc, 2);
-}
-
-void outdentAtCaret(Doc &doc) noexcept
-{
-    apex::u32 removed = 0;
-    while (removed < 2u && doc.caret > 0 && doc.text[doc.caret - 1u] == ' ') {
-        eraseBack(doc);
-        ++removed;
-    }
-    if (removed > 0) {
-        commitEdit(doc, 0);
+    for (i32 i = 0; i <= limit; ++i) {
+        const f32 t = static_cast<f32>(i) / static_cast<f32>(limit);
+        engine.fillRect(static_cast<i32>(a.x + dx * t), static_cast<i32>(a.y + dy * t), 2, 2,
+                        toColor(color));
     }
 }
 
-void insertNewlineIndented(Doc &doc) noexcept
-{
-    apex::u32 start = doc.caret;
-    while (start > 0 && doc.text[start - 1u] != '\n') {
-        --start;
-    }
-    apex::u32 indent = 0;
-    while (start + indent < doc.length && doc.text[start + indent] == ' ') {
-        ++indent;
-    }
-    apex::u32 before = doc.caret;
-    while (before > start && doc.text[before - 1u] == ' ') {
-        --before;
-    }
-    const bool opensBlock = before > start && doc.text[before - 1u] == '{';
+struct TabHit {
+    ui::Rect rect{};
+    DockZone zone = DockZone::Left;
+    PanelId panel = PanelId::Hierarchy;
+};
 
-    insertChar(doc, '\n');
-    for (apex::u32 i = 0; i < indent; ++i) {
-        insertChar(doc, ' ');
-    }
-    if (opensBlock) {
-        insertChar(doc, ' ');
-        insertChar(doc, ' ');
-    }
-    commitEdit(doc, 0);
+struct RowHit {
+    ui::Rect rect{};
+    NodeId id = kNoNode;
+};
+
+class Editor final : public Game {
+public:
+    void onStart(Engine &engine) noexcept override;
+    void onFixedUpdate(Engine &engine, f32 fixedDelta) noexcept override;
+    void onOverlay(Engine &engine) noexcept override;
+    void onShutdown(Engine &engine) noexcept override;
+
+    void setStartupScene(const char *path) noexcept;
+    void setStartupScript(const char *path) noexcept;
+
+private:
+    // ---- geometry / input helpers ----------------------------------------
+    void computeLayout(f32 screenWidth, f32 screenHeight) noexcept;
+    void buildTabHits(Engine &engine) noexcept;
+    void rebuildHierarchyRows() noexcept;
+    ui::Rect zoneRect(DockZone zone) const noexcept;
+    ui::Rect zoneContentRect(DockZone zone) const noexcept;
+    bool activePanelRect(PanelId panel, ui::Rect &outContent) const noexcept;
+    ui::Rect layoutMenuRect(f32 screenWidth) const noexcept;
+    bool pressed(Engine &engine, int virtualKey) noexcept;
+    const char *uiText(const char *format, ...) noexcept;
+
+    // ---- actions ----------------------------------------------------------
+    void appendLog(const char *format, ...) noexcept;
+    void syncCoreMessages() noexcept;
+    void saveScene(Engine &engine) noexcept;
+    void togglePlay(Engine &engine) noexcept;
+    void applyLayoutPreset(const char *name) noexcept;
+    void saveLayoutFile() noexcept;
+    void undoAction() noexcept;
+    void redoAction() noexcept;
+    void nudgeActive(int kind, int axis, f32 sign) noexcept;
+    void cycleRender(int property) noexcept;
+    void handleShortcuts(Engine &engine) noexcept;
+    void handleRawInput(Engine &engine) noexcept;
+
+    // ---- gizmo ------------------------------------------------------------
+    bool projectPoint(Engine &engine, Vec3 world, Vec2 &screen) const noexcept;
+    bool hitGizmoAxis(Engine &engine, Vec2 click, GizmoAxis &axis) const noexcept;
+    void beginScreenGizmo(Engine &engine, GizmoAxis axis, Vec2 click) noexcept;
+    f32 screenGizmoDelta(Engine &engine) const noexcept;
+    void drawGizmo(Engine &engine) noexcept;
+
+    // ---- drawing ----------------------------------------------------------
+    void drawRawPanels(Engine &engine) noexcept;
+    void drawZone(Engine &engine, DockZone zone, const ui::Rect &rect) noexcept;
+    void drawHierarchyContent(Engine &engine, const ui::Rect &content) noexcept;
+    void drawConsoleContent(Engine &engine, const ui::Rect &content) noexcept;
+    void drawStatusBar(Engine &engine) noexcept;
+    void drawToolbarUi(Engine &engine) noexcept;
+    void drawHierarchyFooterUi(Engine &engine) noexcept;
+    void drawInspectorUi(Engine &engine, const ui::Rect &content) noexcept;
+    void drawLayoutMenuUi(Engine &engine) noexcept;
+
+    void createSampleScene(Engine &engine) noexcept;
+
+    EditorCore core_;
+    LayoutStore layoutStore_;
+    std::string layoutPath_ = "editor_layout.cfg";
+    std::string startupScene_;
+    std::string startupScript_;
+    std::string scenePath_;
+    std::string scriptPath_;
+
+    std::vector<std::string> console_;
+    std::string lastCoreMessage_;
+    u32 lastReloadCount_ = 0;
+    std::string lastSceneReloadError_;
+    std::string lastRuntimeError_;
+    bool keys_[256]{};
+    bool sceneNeedsSync_ = false;
+    bool layoutMenuOpen_ = false;
+
+    ui::Rect leftRect_{};
+    ui::Rect rightRect_{};
+    ui::Rect bottomRect_{};
+    ui::Rect viewportRect_{};
+    ui::Rect splitterLeft_{};
+    ui::Rect splitterRight_{};
+    ui::Rect splitterBottom_{};
+    TabHit tabHits_[12]{};
+    u32 tabHitCount_ = 0;
+    std::vector<HierarchyRow> hierarchyRows_;
+    std::vector<RowHit> rowHits_;
+    i32 viewportWidth_ = 0;
+    i32 viewportHeight_ = 0;
+
+    enum class DragKind : u8 { None, Panel, ResizeLeft, ResizeRight, ResizeBottom };
+    DragKind dragKind_ = DragKind::None;
+    PanelId draggedPanel_ = PanelId::Hierarchy;
+    Vec2 dragStart_{};
+    bool dragMoved_ = false;
+
+    NodeId inspectorNode_ = kNoNode;
+    char renameBuf_[64]{};
+    std::string uiTextPool_[kUiTextSlots];
+    u32 uiTextCursor_ = 0;
+
+    // Gizmo screen drag state captured when the mouse press hits a handle.
+    Vec2 gizmoStartMouse_{};
+    Vec2 gizmoAxisDir_{1.0f, 0.0f};
+    Vec2 gizmoTangentDir_{0.0f, 1.0f};
+    f32 gizmoPixelsPerUnit_ = 1.0f;
+};
+
+void Editor::setStartupScene(const char *path) noexcept
+{
+    startupScene_ = path != nullptr ? path : "";
 }
 
-// ------------------------------------------------------- caret movement
-
-bool isWordChar(char c) noexcept
+void Editor::setStartupScript(const char *path) noexcept
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           c == '_';
+    startupScript_ = path != nullptr ? path : "";
 }
 
-void moveCaretWord(Doc &doc, apex::i32 direction) noexcept
+void Editor::appendLog(const char *format, ...) noexcept
 {
-    apex::u32 at = doc.caret > doc.length ? doc.length : doc.caret;
-    if (direction < 0) {
-        while (at > 0 && !isWordChar(doc.text[at - 1u])) {
-            --at;
+    char buffer[320];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    console_.push_back(std::string(buffer));
+    if (console_.size() > kMaxConsole) {
+        console_.erase(console_.begin());
+    }
+}
+
+void Editor::syncCoreMessages() noexcept
+{
+    const std::string &message = core_.lastMessage();
+    if (!message.empty() && message != lastCoreMessage_) {
+        appendLog("%s", message.c_str());
+        lastCoreMessage_ = message;
+    }
+    if (core_.scriptReloadCount() != lastReloadCount_) {
+        lastReloadCount_ = core_.scriptReloadCount();
+        appendLog("hot reload script #%u", static_cast<unsigned>(lastReloadCount_));
+    }
+}
+
+const char *Editor::uiText(const char *format, ...) noexcept
+{
+    if (uiTextCursor_ >= kUiTextSlots) {
+        return "";
+    }
+    char buffer[200];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    uiTextPool_[uiTextCursor_] = buffer;
+    return uiTextPool_[uiTextCursor_++].c_str();
+}
+
+bool Editor::pressed(Engine &engine, int virtualKey) noexcept
+{
+    if (virtualKey < 0 || virtualKey >= 256) {
+        return false;
+    }
+    const bool down = engine.isKeyDown(static_cast<Key>(virtualKey));
+    const bool edge = down && !keys_[virtualKey];
+    keys_[virtualKey] = down;
+    return edge;
+}
+
+void Editor::createSampleScene(Engine &engine) noexcept
+{
+    core_.newScene();
+    (void)core_.createNode("ground", kNoNode, renderer::MeshId::Quad, Vec3(0.0f, 0.0f, 0.0f),
+                           Vec3(26.0f, 1.0f, 26.0f));
+    (void)core_.createNode("wall", kNoNode, renderer::MeshId::Box, Vec3(0.0f, 1.5f, -8.0f),
+                           Vec3(10.0f, 3.0f, 1.0f));
+    (void)core_.createNode("pillar", kNoNode, renderer::MeshId::Cylinder, Vec3(5.0f, 2.0f, 1.0f),
+                           Vec3(1.2f, 4.0f, 1.2f));
+    const NodeId pedestal = core_.createNode("pedestal", kNoNode, renderer::MeshId::Box,
+                                             Vec3(-3.0f, 0.75f, 1.0f),
+                                             Vec3(2.0f, 1.5f, 2.0f));
+    (void)core_.createNode("orb", pedestal, renderer::MeshId::Sphere, Vec3(0.0f, 1.6f, 0.0f),
+                           Vec3(1.0f, 1.0f, 1.0f));
+    core_.commands().clear();
+    core_.clearSelection();
+    core_.setScenePath("scene.apex");
+    core_.setDirty(false);
+    core_.syncWorld(engine.world());
+    sceneNeedsSync_ = false;
+}
+
+void Editor::onStart(Engine &engine) noexcept
+{
+    engine.setClearColor(Vec3(0.11f, 0.12f, 0.16f));
+    engine.camera().setPerspective(45.0f);
+    engine.camera().lookFrom(Vec3(0.0f, 9.0f, 18.0f), Vec3(0.0f, 1.5f, -2.0f));
+
+    if (const char *env = std::getenv("APEX_EDITOR_LAYOUT")) {
+        if (env[0] != '\0') {
+            layoutPath_ = env;
         }
-        while (at > 0 && isWordChar(doc.text[at - 1u])) {
-            --at;
+    }
+    (void)layoutStore_.loadFile(layoutPath_.c_str());
+    if (const EditorLayout *current = layoutStore_.find("Current")) {
+        core_.layout() = *current;
+    } else if (const EditorLayout *fallback = layoutStore_.find("Default")) {
+        core_.layout() = *fallback;
+    }
+
+    if (startupScene_.empty()) {
+        if (const char *env = std::getenv("APEX_SCENE")) {
+            startupScene_ = env;
         }
+    }
+    if (startupScript_.empty()) {
+        if (const char *env = std::getenv("APEX_SCRIPT")) {
+            startupScript_ = env;
+        }
+    }
+    scenePath_ = startupScene_;
+    bool loaded = false;
+    if (!scenePath_.empty()) {
+        scene::SceneError error;
+        loaded = core_.loadSceneFile(scenePath_.c_str(), &error);
+        if (!loaded) {
+            appendLog("ouverture impossible: %s", error.message);
+        }
+    }
+    if (!loaded) {
+        createSampleScene(engine);
+        scenePath_ = core_.scenePath();
     } else {
-        while (at < doc.length && isWordChar(doc.text[at])) {
-            ++at;
+        core_.syncWorld(engine.world());
+        sceneNeedsSync_ = false;
+        appendLog("scene chargee: %s", baseName(scenePath_.c_str()));
+    }
+
+    if (!startupScript_.empty()) {
+        scriptPath_ = startupScript_;
+    } else if (!scenePath_.empty()) {
+        std::string candidate = scenePath_;
+        const usize dot = candidate.find_last_of('.');
+        if (dot != std::string::npos) {
+            candidate.resize(dot);
         }
-        while (at < doc.length && !isWordChar(doc.text[at])) {
-            ++at;
-        }
-    }
-    doc.caret = at;
-}
-
-// Smart Home: first to the first character of the line, then to column 1.
-void moveCaretHome(Doc &doc) noexcept
-{
-    apex::u32 start = doc.caret;
-    while (start > 0 && doc.text[start - 1u] != '\n') {
-        --start;
-    }
-    apex::u32 first = start;
-    while (first < doc.length && doc.text[first] == ' ') {
-        ++first;
-    }
-    doc.caret = doc.caret == first ? start : first;
-}
-
-void moveCaretEnd(Doc &doc) noexcept
-{
-    apex::u32 end = doc.caret;
-    while (end < doc.length && doc.text[end] != '\n') {
-        ++end;
-    }
-    doc.caret = end;
-}
-
-bool saveDoc(Doc &doc) noexcept
-{
-    if (doc.path[0] == '\0') {
-        return false;
-    }
-    std::FILE *file = std::fopen(doc.path, "wb");
-    if (file == nullptr) {
-        return false;
-    }
-    const size_t written = std::fwrite(doc.text, 1, doc.length, file);
-    std::fclose(file);
-    if (written != doc.length) {
-        return false;
-    }
-    doc.dirty = false;
-    return true;
-}
-
-int openDoc(const char *path) noexcept
-{
-    if (path == nullptr || path[0] == '\0') {
-        return -1;
-    }
-    for (apex::u32 i = 0; i < gDocCount; ++i) {
-        if (std::strcmp(gDocs[i].path, path) == 0) {
-            gActive = i;
-            return static_cast<int>(i);
+        candidate += ".apexscript";
+        if (fileExists(candidate)) {
+            scriptPath_ = candidate;
         }
     }
-    if (gDocCount >= kMaxDocs) {
-        return -1;
+    core_.setScriptPath(scriptPath_.c_str());
+    lastCoreMessage_ = core_.lastMessage();
+    appendLog("editeur pret: %s%s", core_.sceneName().c_str(),
+              core_.dirty() ? " *" : "");
+    if (!scriptPath_.empty()) {
+        appendLog("script PIE: %s", baseName(scriptPath_.c_str()));
     }
-
-    std::FILE *file = std::fopen(path, "rb");
-    if (file == nullptr) {
-        return -2;
-    }
-    Doc &doc = gDocs[gDocCount];
-    doc.length = static_cast<apex::u32>(std::fread(doc.text, 1, kDocBytes - 1u, file));
-    std::fclose(file);
-    doc.text[doc.length] = '\0';
-
-    std::snprintf(doc.path, sizeof(doc.path), "%.259s", path);
-    doc.scene = endsWith(path, ".apex");
-    doc.caret = 0;
-    doc.scroll = 0;
-    doc.hScroll = 0;
-    doc.dirty = false;
-    resetHistory(doc);
-    gActive = gDocCount;
-    ++gDocCount;
-    return static_cast<int>(gActive);
 }
 
-int addSceneDoc(const char *path) noexcept
+void Editor::onFixedUpdate(Engine &engine, f32 fixedDelta) noexcept
 {
-    if (gDocCount >= kMaxDocs) {
-        return -1;
+    if (!core_.playing()) {
+        return;
     }
-    Doc &doc = gDocs[gDocCount];
-    std::snprintf(doc.path, sizeof(doc.path), "%.259s",
-                  path != nullptr ? path : "scene.apex");
-    const size_t length = std::min<size_t>(std::strlen(kDefaultScene), kDocBytes - 1u);
-    std::memcpy(doc.text, kDefaultScene, length);
-    doc.length = static_cast<apex::u32>(length);
-    doc.text[doc.length] = '\0';
-    doc.scene = true;
-    doc.caret = 0;
-    doc.scroll = 0;
-    doc.hScroll = 0;
-    resetHistory(doc);
-    gActive = gDocCount;
-    ++gDocCount;
-    return static_cast<int>(gActive);
+    script::ScriptError error;
+    if (!core_.tickPlay(engine.world(), fixedDelta, &error) && error.set) {
+        const std::string formatted = error.format();
+        if (formatted != lastRuntimeError_) {
+            lastRuntimeError_ = formatted;
+        }
+    }
 }
 
-// ------------------------------------------------------------- highlighting
+// -------------------------------------------------------------- geometry
 
-const char *const kKeywords[] = {
-    "if",     "else",     "for",      "while",   "do",      "return",    "break",
-    "continue", "switch", "case",     "default", "const",   "constexpr", "static",
-    "inline", "noexcept", "struct",   "class",   "enum",    "namespace", "using",
-    "template", "typename", "auto",   "true",    "false",   "nullptr",   "new",
-    "delete", "public",   "private",  "protected", "virtual", "override",
-    "void",   "sizeof",   "operator", "this",
-};
-constexpr apex::u32 kKeywordCount = sizeof(kKeywords) / sizeof(kKeywords[0]);
-
-const char *const kTypes[] = {
-    "bool",  "char",   "int",     "float",   "double", "unsigned", "signed", "long",
-    "short", "size_t", "u8",      "u16",     "u32",    "u64",      "i32",    "f32",
-    "usize", "Vec2",   "Vec3",    "Vec4",    "Mat4",   "Engine",   "World",  "Camera",
-    "Mesh",  "Texture", "Config", "Game",    "SceneStats",
-};
-constexpr apex::u32 kTypeCount = sizeof(kTypes) / sizeof(kTypes[0]);
-
-bool inList(const char *start, apex::u32 length, const char *const *list,
-            apex::u32 count) noexcept
+void Editor::computeLayout(f32 screenWidth, f32 screenHeight) noexcept
 {
-    for (apex::u32 i = 0; i < count; ++i) {
-        const char *item = list[i];
-        if (std::strlen(item) == length && std::strncmp(item, start, length) == 0) {
+    EditorLayout &layout = core_.layout();
+    layout.clampToScreen(screenWidth, screenHeight);
+    const f32 workspaceTop = static_cast<f32>(kTopBarHeight);
+    const f32 workspaceBottom = screenHeight - static_cast<f32>(kStatusHeight);
+    const f32 workspaceHeight = workspaceBottom - workspaceTop;
+    const bool hasLeft = !layout.zone(DockZone::Left).tabs.empty();
+    const bool hasRight = !layout.zone(DockZone::Right).tabs.empty();
+    const bool hasBottom = !layout.zone(DockZone::Bottom).tabs.empty();
+    const f32 leftWidth = hasLeft ? layout.leftWidth : 0.0f;
+    const f32 rightWidth = hasRight ? layout.rightWidth : 0.0f;
+    const f32 bottomHeight = hasBottom ? layout.bottomHeight : 0.0f;
+    leftRect_ = ui::Rect{0.0f, workspaceTop, leftWidth, workspaceHeight};
+    rightRect_ = ui::Rect{screenWidth - rightWidth, workspaceTop, rightWidth, workspaceHeight};
+    bottomRect_ = ui::Rect{leftWidth, workspaceBottom - bottomHeight,
+                           screenWidth - leftWidth - rightWidth, bottomHeight};
+    viewportRect_ = ui::Rect{leftWidth, workspaceTop, screenWidth - leftWidth - rightWidth,
+                             workspaceHeight - bottomHeight};
+    if (viewportRect_.w < 1.0f) {
+        viewportRect_.w = 1.0f;
+    }
+    if (viewportRect_.h < 1.0f) {
+        viewportRect_.h = 1.0f;
+    }
+    splitterLeft_ = hasLeft ? ui::Rect{leftWidth - 2.0f, workspaceTop, 4.0f, workspaceHeight}
+                            : ui::Rect{};
+    splitterRight_ = hasRight ? ui::Rect{screenWidth - rightWidth - 2.0f, workspaceTop, 4.0f,
+                                         workspaceHeight}
+                              : ui::Rect{};
+    splitterBottom_ = hasBottom ? ui::Rect{leftWidth, workspaceBottom - bottomHeight - 2.0f,
+                                           screenWidth - leftWidth - rightWidth, 4.0f}
+                                : ui::Rect{};
+}
+
+ui::Rect Editor::zoneRect(DockZone zone) const noexcept
+{
+    switch (zone) {
+    case DockZone::Left:
+        return leftRect_;
+    case DockZone::Right:
+        return rightRect_;
+    case DockZone::Bottom:
+        return bottomRect_;
+    default:
+        return ui::Rect{};
+    }
+}
+
+ui::Rect Editor::zoneContentRect(DockZone zone) const noexcept
+{
+    const ui::Rect rect = zoneRect(zone);
+    ui::Rect out{rect.x, rect.y + static_cast<f32>(kPanelHeaderHeight), rect.w,
+                 rect.h - static_cast<f32>(kPanelHeaderHeight)};
+    if (out.h < 0.0f) {
+        out.h = 0.0f;
+    }
+    return out;
+}
+
+bool Editor::activePanelRect(PanelId panel, ui::Rect &outContent) const noexcept
+{
+    const EditorLayout &layout = core_.layout();
+    for (u32 z = 0; z < kDockZoneCount; ++z) {
+        PanelId active = PanelId::Count;
+        if (layout.activePanel(static_cast<DockZone>(z), active) && active == panel) {
+            outContent = zoneContentRect(static_cast<DockZone>(z));
             return true;
         }
     }
     return false;
 }
 
-bool isAlpha(char c) noexcept
+ui::Rect Editor::layoutMenuRect(f32 screenWidth) const noexcept
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    return ui::Rect{screenWidth - 258.0f, static_cast<f32>(kTopBarHeight) + 4.0f, 250.0f, 292.0f};
 }
 
-bool isDigit(char c) noexcept
+void Editor::buildTabHits(Engine &engine) noexcept
 {
-    return c >= '0' && c <= '9';
-}
-
-// Kind of the token that starts at `at`, and its length. Handles the parts of
-// C++ that change colour: line comments, block comments, strings, characters,
-// preprocessor lines, identifiers and numbers.
-apex::u32 tokenAt(const char *text, apex::u32 at, apex::u32 end, bool &inComment,
-                  apex::u32 &length) noexcept
-{
-    const char ch = text[at];
-    // Block comment: carry the state across lines, close on "*/" when it is
-    // there, or colour the rest of the line.
-    if (inComment || (ch == '/' && at + 1u < end && text[at + 1u] == '*')) {
-        apex::u32 i = at;
-        if (!inComment) {
-            i = at + 2u;
+    tabHitCount_ = 0;
+    const EditorLayout &layout = core_.layout();
+    for (u32 z = 0; z < kDockZoneCount; ++z) {
+        const DockZone zone = static_cast<DockZone>(z);
+        const ui::Rect rect = zoneRect(zone);
+        if (rect.w <= 1.0f || rect.h <= 1.0f || layout.zone(zone).tabs.empty()) {
+            continue;
         }
-        while (i + 1u < end) {
-            if (text[i] == '*' && text[i + 1u] == '/') {
-                length = i + 2u - at;
-                inComment = false;
-                return kComment;
-            }
-            ++i;
-        }
-        length = end - at;
-        inComment = true;
-        return kComment;
-    }
-    if (ch == '/' && at + 1u < end && text[at + 1u] == '/') {
-        length = end - at;
-        return kComment;
-    }
-    if (ch == '"' || ch == '\'') {
-        apex::u32 i = at + 1u;
-        while (i < end) {
-            if (text[i] == '\\' && i + 1u < end) {
-                i += 2u;
-                continue;
-            }
-            if (text[i] == ch) {
-                ++i;
+        f32 x = rect.x + 4.0f;
+        for (PanelId panel : layout.zone(zone).tabs) {
+            if (tabHitCount_ >= 12u) {
                 break;
             }
-            ++i;
+            const char *name = panelName(panel);
+            f32 width = static_cast<f32>(engine.textWidth(name, 12)) + 22.0f;
+            if (width < 68.0f) {
+                width = 68.0f;
+            }
+            if (x + width > rect.right() - 3.0f) {
+                width = rect.right() - 3.0f - x;
+            }
+            if (width < 24.0f) {
+                break;
+            }
+            TabHit &hit = tabHits_[tabHitCount_++];
+            hit.rect = ui::Rect{x, rect.y + 2.0f, width, 20.0f};
+            hit.zone = zone;
+            hit.panel = panel;
+            x += width + 2.0f;
         }
-        length = i - at;
-        return kString;
-    }
-    if (ch == '#' && at == 0) {
-        length = end - at;
-        return kPreproc;
-    }
-    if (isAlpha(ch)) {
-        apex::u32 i = at;
-        while (i < end && (isAlpha(text[i]) || isDigit(text[i]))) {
-            ++i;
-        }
-        length = i - at;
-        if (inList(text + at, length, kKeywords, kKeywordCount)) {
-            return kKeyword;
-        }
-        if (inList(text + at, length, kTypes, kTypeCount)) {
-            return kType;
-        }
-        return kPlain;
-    }
-    if (isDigit(ch)) {
-        apex::u32 i = at;
-        while (i < end && (isDigit(text[i]) || text[i] == '.' || text[i] == 'x' ||
-                           (text[i] >= 'a' && text[i] <= 'f'))) {
-            ++i;
-        }
-        length = i - at;
-        return kNumber;
-    }
-    length = 1;
-    return kPlain;
-}
-
-apex::u32 kindColor(apex::u32 kind) noexcept
-{
-    switch (kind) {
-    case kComment:
-        return kCommentColor;
-    case kNumber:
-        return kNumberColor;
-    case kKeyword:
-        return kKeywordColor;
-    case kType:
-        return kTypeColor;
-    case kString:
-        return kStringColor;
-    case kPreproc:
-        return kPreprocColor;
-    default:
-        return kTextColor;
     }
 }
 
-// ------------------------------------------------------------------- build
-
-// Reads build.log and keeps the first error, so F4 can jump to it.
-void readBuildLog(int exitCode) noexcept
+void Editor::rebuildHierarchyRows() noexcept
 {
-    gErrorFile[0] = '\0';
-    gErrorLine = 0;
-    std::FILE *log = std::fopen("build.log", "rb");
-    if (log == nullptr) {
-        std::snprintf(gBuildMessage, sizeof(gBuildMessage), "build %d (pas de build.log)",
-                      exitCode);
+    hierarchyRows_.clear();
+    rowHits_.clear();
+    core_.scene().flatHierarchy(hierarchyRows_);
+    ui::Rect content;
+    if (!activePanelRect(PanelId::Hierarchy, content)) {
         return;
     }
-    static char text[16384];
-    const size_t read = std::fread(text, 1, sizeof(text) - 1u, log);
-    std::fclose(log);
-    text[read] = '\0';
+    const f32 startY = content.y + 3.0f;
+    const f32 available = content.h - static_cast<f32>(kHierarchyFooterHeight) - 6.0f;
+    const i32 maxRows = static_cast<i32>(available) / kRowHeight;
+    if (maxRows <= 0) {
+        return;
+    }
+    const u32 count = std::min<u32>(static_cast<u32>(maxRows),
+                                    static_cast<u32>(hierarchyRows_.size()));
+    for (u32 i = 0; i < count; ++i) {
+        RowHit hit;
+        hit.rect = ui::Rect{content.x + 4.0f, startY + static_cast<f32>(i) * kRowHeight,
+                            content.w - 8.0f, static_cast<f32>(kRowHeight)};
+        hit.id = hierarchyRows_[i].id;
+        rowHits_.push_back(hit);
+    }
+}
 
-    apex::u32 errors = 0;
-    char *line = text;
-    while (line != nullptr && *line != '\0') {
-        char *next = std::strchr(line, '\n');
-        if (next != nullptr) {
-            *next = '\0';
+// --------------------------------------------------------------- actions
+
+void Editor::saveScene(Engine &engine) noexcept
+{
+    (void)engine;
+    if (core_.playing()) {
+        return;
+    }
+    if (scenePath_.empty()) {
+        scenePath_ = "scene.apex";
+    }
+    scene::SceneError error;
+    if (core_.saveSceneFile(scenePath_.c_str(), nullptr, &error)) {
+        scenePath_ = core_.scenePath();
+        appendLog("scene sauvee: %s", scenePath_.c_str());
+        syncCoreMessages();
+    } else {
+        appendLog("sauvegarde impossible: %s", error.message);
+    }
+}
+
+void Editor::togglePlay(Engine &engine) noexcept
+{
+    if (core_.playing()) {
+        (void)core_.stop(engine.world());
+        lastRuntimeError_.clear();
+        sceneNeedsSync_ = false;
+        syncCoreMessages();
+        return;
+    }
+    sceneNeedsSync_ = false;
+    script::ScriptError error;
+    if (!core_.play(engine.world(), nullptr, &engine.audio(), &engine.ui(), &error)) {
+        appendLog("play impossible: %s", error.set ? error.format().c_str()
+                                                   : "script invalide");
+        syncCoreMessages();
+    } else {
+        syncCoreMessages();
+    }
+}
+
+void Editor::applyLayoutPreset(const char *name) noexcept
+{
+    const EditorLayout *preset = layoutStore_.find(name);
+    if (preset != nullptr) {
+        core_.layout() = *preset;
+        appendLog("layout: %s", name);
+    }
+    layoutMenuOpen_ = false;
+}
+
+void Editor::saveLayoutFile() noexcept
+{
+    (void)layoutStore_.set("Current", core_.layout());
+    if (layoutStore_.saveFile(layoutPath_.c_str())) {
+        appendLog("layout sauve: %s", layoutPath_.c_str());
+    } else {
+        appendLog("layout non sauve");
+    }
+}
+
+void Editor::undoAction() noexcept
+{
+    if (core_.undo()) {
+        sceneNeedsSync_ = true;
+        syncCoreMessages();
+    }
+}
+
+void Editor::redoAction() noexcept
+{
+    if (core_.redo()) {
+        sceneNeedsSync_ = true;
+        syncCoreMessages();
+    }
+}
+
+void Editor::nudgeActive(int kind, int axis, f32 sign) noexcept
+{
+    const NodeId active = core_.activeNode();
+    const SceneNode *node = core_.node(active);
+    if (node == nullptr || core_.playing()) {
+        return;
+    }
+    scene::TransformComponent transform = node->transform;
+    f32 step = 0.25f;
+    if (kind == 1) {
+        step = (core_.snapEnabled() ? core_.gizmoSettings().rotateStepDegrees : 15.0f) *
+               (kPi / 180.0f);
+    } else if (kind == 0) {
+        step = core_.snapEnabled() ? core_.gizmoSettings().translateStep : 0.25f;
+    } else {
+        step = core_.snapEnabled() ? core_.gizmoSettings().scaleStep : 0.25f;
+    }
+    f32 *value = nullptr;
+    if (kind == 0) {
+        value = axis == 0 ? &transform.position.x : (axis == 1 ? &transform.position.y
+                                                               : &transform.position.z);
+        *value += sign * step;
+    } else if (kind == 1) {
+        value = axis == 0 ? &transform.rotation.x : (axis == 1 ? &transform.rotation.y
+                                                               : &transform.rotation.z);
+        *value += sign * step;
+    } else {
+        value = axis == 0 ? &transform.scale.x : (axis == 1 ? &transform.scale.y
+                                                            : &transform.scale.z);
+        *value += sign * step;
+        if (*value < 0.01f) {
+            *value = 0.01f;
         }
-        const char *mark = std::strstr(line, ": error:");
-        if (mark != nullptr && errors == 0) {
-            // path:line:column: error: message
-            const char *second = nullptr;
-            const char *first = nullptr;
-            for (const char *p = mark; p > line; --p) {
-                if (*p == ':') {
-                    if (second == nullptr) {
-                        second = p;
-                    } else {
-                        first = p;
-                        break;
-                    }
+    }
+    if (core_.setNodeTransform(active, transform)) {
+        sceneNeedsSync_ = true;
+        syncCoreMessages();
+    }
+}
+
+void Editor::cycleRender(int property) noexcept
+{
+    const NodeId active = core_.activeNode();
+    const SceneNode *node = core_.node(active);
+    if (node == nullptr || core_.playing()) {
+        return;
+    }
+    scene::RenderComponent render = node->render;
+    if (property == 0) {
+        static const renderer::MeshId kMeshes[] = {
+            renderer::MeshId::Box, renderer::MeshId::Sphere, renderer::MeshId::Cylinder,
+            renderer::MeshId::Quad};
+        usize index = 0;
+        for (usize i = 0; i < 4u; ++i) {
+            if (kMeshes[i] == render.mesh) {
+                index = (i + 1u) % 4u;
+                break;
+            }
+        }
+        render.mesh = kMeshes[index];
+    } else if (property == 1) {
+        static const renderer::TextureId kTextures[] = {
+            renderer::TextureId::White,  renderer::TextureId::Checker,
+            renderer::TextureId::Brick,  renderer::TextureId::Grass,
+            renderer::TextureId::Asphalt, renderer::TextureId::Metal,
+            renderer::TextureId::Target, renderer::TextureId::Wood};
+        usize index = 0;
+        for (usize i = 0; i < 8u; ++i) {
+            if (kTextures[i] == render.texture) {
+                index = (i + 1u) % 8u;
+                break;
+            }
+        }
+        render.texture = kTextures[index];
+    } else {
+        static const u32 kColors[] = {0xCCCCCCu, 0xE05A5Au, 0x65D06Au, 0x5A8CFFu,
+                                      0xFFD24Au, 0xAA7733u, 0x9B6BFFu};
+        usize index = 0;
+        for (usize i = 0; i < 7u; ++i) {
+            if (kColors[i] == render.color) {
+                index = (i + 1u) % 7u;
+                break;
+            }
+        }
+        render.color = kColors[index];
+    }
+    if (core_.setNodeRender(active, render)) {
+        sceneNeedsSync_ = true;
+        syncCoreMessages();
+    }
+}
+
+void Editor::handleShortcuts(Engine &engine) noexcept
+{
+    const bool control = engine.isKeyDown(Key::Control);
+    const bool textFocused = engine.ui().focusedId() == ui::hashId("editor.inspector.name");
+
+    if (pressed(engine, static_cast<int>(Key::F5))) {
+        togglePlay(engine);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Escape))) {
+        if (core_.gizmoDragging()) {
+            (void)core_.cancelGizmoDrag();
+            sceneNeedsSync_ = true;
+        }
+        if (layoutMenuOpen_) {
+            layoutMenuOpen_ = false;
+        }
+    }
+    if (textFocused) {
+        return;
+    }
+    if (control && pressed(engine, static_cast<int>(Key::S))) {
+        saveScene(engine);
+    }
+    if (control && pressed(engine, static_cast<int>(Key::Z))) {
+        undoAction();
+    }
+    if (control && pressed(engine, static_cast<int>(Key::Y))) {
+        redoAction();
+    }
+    if (control && pressed(engine, 'D')) {
+        const std::vector<NodeId> copies = core_.duplicateSelected();
+        if (!copies.empty()) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
+    }
+    if (pressed(engine, static_cast<int>(Key::Delete))) {
+        if (core_.deleteSelected()) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
+    }
+    if (!core_.playing() && !core_.gizmoDragging()) {
+        if (pressed(engine, 'W')) {
+            core_.setGizmoMode(GizmoMode::Translate);
+            appendLog("gizmo: deplacement");
+        }
+        if (pressed(engine, 'E')) {
+            core_.setGizmoMode(GizmoMode::Rotate);
+            appendLog("gizmo: rotation");
+        }
+        if (pressed(engine, 'R')) {
+            core_.setGizmoMode(GizmoMode::Scale);
+            appendLog("gizmo: echelle");
+        }
+    }
+    if (pressed(engine, 'X')) {
+        core_.setSnap(!core_.snapEnabled());
+        appendLog("snap: %s", core_.snapEnabled() ? "actif" : "inactif");
+    }
+}
+
+void Editor::handleRawInput(Engine &engine) noexcept
+{
+    const f32 screenWidth = static_cast<f32>(engine.config().renderWidth);
+    const f32 screenHeight = static_cast<f32>(engine.config().renderHeight);
+    const Vec2 mouse = engine.mousePosition();
+    const Vec2 click = engine.mouseClickPosition();
+    const bool leftDown = engine.isMouseDown(MouseButton::Left);
+    const bool leftClicked = engine.mouseClicked(MouseButton::Left);
+    const bool insideMenu = layoutMenuOpen_ &&
+                            layoutMenuRect(screenWidth).contains(click) && leftClicked;
+
+    // Active panel-tab drag: release decides the destination dock zone.
+    if (dragKind_ == DragKind::Panel) {
+        if (leftDown) {
+            if (distance(mouse, dragStart_) > 4.0f) {
+                dragMoved_ = true;
+            }
+        } else {
+            if (dragMoved_) {
+                DockZone target = DockZone::Left;
+                bool hasTarget = false;
+                if (mouse.x < screenWidth * 0.25f) {
+                    target = DockZone::Left;
+                    hasTarget = true;
+                } else if (mouse.x > screenWidth * 0.75f) {
+                    target = DockZone::Right;
+                    hasTarget = true;
+                } else if (mouse.y > screenHeight * 0.66f) {
+                    target = DockZone::Bottom;
+                    hasTarget = true;
+                }
+                if (hasTarget) {
+                    (void)core_.layout().dock(draggedPanel_, target);
+                    appendLog("panneau %s -> %s", panelName(draggedPanel_),
+                              zoneName(target));
+                    (void)layoutStore_.set("Current", core_.layout());
                 }
             }
-            if (first != nullptr && second != nullptr) {
-                const size_t fileLength =
-                    static_cast<size_t>(first - line) < sizeof(gErrorFile) - 1u
-                        ? static_cast<size_t>(first - line)
-                        : sizeof(gErrorFile) - 1u;
-                std::memcpy(gErrorFile, line, fileLength);
-                gErrorFile[fileLength] = '\0';
-                gErrorLine = static_cast<apex::u32>(std::atoi(first + 1));
-                std::snprintf(gBuildMessage, sizeof(gBuildMessage), "%s:%u  %s",
-                              baseName(gErrorFile), static_cast<unsigned>(gErrorLine),
-                              second + 9);
-            }
+            dragKind_ = DragKind::None;
+            dragMoved_ = false;
         }
-        if (mark != nullptr) {
-            ++errors;
-        }
-        line = next != nullptr ? next + 1 : nullptr;
+        return;
     }
 
-    if (exitCode == 0) {
-        std::snprintf(gBuildMessage, sizeof(gBuildMessage), "build ok");
-        gBuildResult.store(1, std::memory_order_release);
+    // Splitter resize drag.
+    if (dragKind_ == DragKind::ResizeLeft || dragKind_ == DragKind::ResizeRight ||
+        dragKind_ == DragKind::ResizeBottom) {
+        if (!leftDown) {
+            dragKind_ = DragKind::None;
+        } else {
+            if (dragKind_ == DragKind::ResizeLeft) {
+                core_.layout().setLeftWidth(mouse.x);
+            } else if (dragKind_ == DragKind::ResizeRight) {
+                core_.layout().setRightWidth(screenWidth - mouse.x);
+            } else {
+                core_.layout().setBottomHeight(screenHeight - static_cast<f32>(kStatusHeight) -
+                                               mouse.y);
+            }
+        }
+        return;
+    }
+
+    // Gizmo drag in progress.
+    if (core_.gizmoDragging()) {
+        if (leftDown) {
+            const f32 delta = screenGizmoDelta(engine);
+            if (core_.updateGizmoDrag(delta)) {
+                sceneNeedsSync_ = true;
+            }
+        } else {
+            const bool committed = core_.endGizmoDrag();
+            sceneNeedsSync_ = true;
+            if (committed) {
+                syncCoreMessages();
+            }
+        }
+        return;
+    }
+
+    if (leftClicked && !insideMenu) {
+        // Start splitter resize.
+        if (insideMenu == false && splitterLeft_.contains(click) && leftRect_.w > 1.0f) {
+            dragKind_ = DragKind::ResizeLeft;
+            return;
+        }
+        if (splitterRight_.contains(click) && rightRect_.w > 1.0f) {
+            dragKind_ = DragKind::ResizeRight;
+            return;
+        }
+        if (splitterBottom_.contains(click) && bottomRect_.h > 1.0f) {
+            dragKind_ = DragKind::ResizeBottom;
+            return;
+        }
+        // Tab click + potential drag start.
+        for (u32 i = 0; i < tabHitCount_; ++i) {
+            const TabHit &hit = tabHits_[i];
+            if (!hit.rect.contains(click)) {
+                continue;
+            }
+            (void)core_.layout().activate(hit.panel);
+            dragKind_ = DragKind::Panel;
+            draggedPanel_ = hit.panel;
+            dragStart_ = click;
+            dragMoved_ = false;
+            return;
+        }
+        // Hierarchy row selection (Ctrl/Shift toggles multi-selection).
+        for (const RowHit &row : rowHits_) {
+            if (!row.rect.contains(click)) {
+                continue;
+            }
+            const bool additive = engine.isKeyDown(Key::Control) || engine.isKeyDown(Key::Shift);
+            core_.select(row.id, additive);
+            return;
+        }
+        // Gizmo handle hit in the viewport.
+        if (!core_.playing() && viewportRect_.contains(click) && !core_.selection().empty()) {
+            GizmoAxis axis = GizmoAxis::X;
+            if (hitGizmoAxis(engine, click, axis)) {
+                if (core_.beginGizmoDrag(axis)) {
+                    beginScreenGizmo(engine, axis, click);
+                }
+            }
+        }
+    }
+
+    // Keep the key edge state fresh for keys used only by shortcuts.
+    (void)pressed(engine, 'G');
+}
+
+// ---------------------------------------------------------------- gizmo
+
+bool Editor::projectPoint(Engine &engine, Vec3 world, Vec2 &screen) const noexcept
+{
+    const Mat4 &viewProjection = engine.camera().viewProjection();
+    const Vec4 clip = transform(viewProjection, Vec4(world.x, world.y, world.z, 1.0f));
+    if (clip.w <= 1e-5f) {
+        return false;
+    }
+    const f32 ndcX = clip.x / clip.w;
+    const f32 ndcY = clip.y / clip.w;
+    screen.x = viewportRect_.x + (ndcX * 0.5f + 0.5f) * viewportRect_.w;
+    screen.y = viewportRect_.y + (0.5f - ndcY * 0.5f) * viewportRect_.h;
+    return true;
+}
+
+bool Editor::hitGizmoAxis(Engine &engine, Vec2 click, GizmoAxis &axis) const noexcept
+{
+    const Vec3 pivot = core_.selectionPivot();
+    Vec2 pivotScreen{};
+    if (!projectPoint(engine, pivot, pivotScreen)) {
+        return false;
+    }
+    const GizmoMode mode = core_.gizmoMode();
+    f32 best = 1e9f;
+    bool found = false;
+    for (u32 a = 0; a < 3u; ++a) {
+        const GizmoAxis candidate = static_cast<GizmoAxis>(a);
+        const Vec3 axisVector = gizmoAxisVector(candidate);
+        f32 bestForAxis = 1e9f;
+        if (mode == GizmoMode::Rotate) {
+            const Vec3 u = gizmoAxisVector(static_cast<GizmoAxis>((a + 1u) % 3u));
+            const Vec3 v = gizmoAxisVector(static_cast<GizmoAxis>((a + 2u) % 3u));
+            Vec2 previous{};
+            bool havePrevious = false;
+            for (u32 step = 0; step <= 20u; ++step) {
+                const f32 angle = (static_cast<f32>(step) / 20.0f) * 2.0f * kPi;
+                const Vec3 point =
+                    pivot + (u * std::cos(angle) + v * std::sin(angle)) * kGizmoRingRadius;
+                Vec2 screen{};
+                if (!projectPoint(engine, point, screen)) {
+                    havePrevious = false;
+                    continue;
+                }
+                if (havePrevious) {
+                    const f32 d = pointSegmentDistance(click, previous, screen);
+                    if (d < bestForAxis) {
+                        bestForAxis = d;
+                    }
+                }
+                previous = screen;
+                havePrevious = true;
+            }
+        } else {
+            Vec2 end{};
+            if (projectPoint(engine, pivot + axisVector * kGizmoAxisLength, end)) {
+                bestForAxis = pointSegmentDistance(click, pivotScreen, end);
+            }
+        }
+        if (bestForAxis < best) {
+            best = bestForAxis;
+            axis = candidate;
+            found = true;
+        }
+    }
+    const f32 threshold = mode == GizmoMode::Rotate ? 9.0f : 12.0f;
+    return found && best <= threshold;
+}
+
+void Editor::beginScreenGizmo(Engine &engine, GizmoAxis axis, Vec2 click) noexcept
+{
+    const Vec3 pivot = core_.selectionPivot();
+    const Vec3 axisVector = gizmoAxisVector(axis);
+    Vec2 p0{};
+    Vec2 p1{};
+    if (projectPoint(engine, pivot, p0) &&
+        projectPoint(engine, pivot + axisVector, p1)) {
+        const f32 dx = p1.x - p0.x;
+        const f32 dy = p1.y - p0.y;
+        const f32 len = std::sqrt(dx * dx + dy * dy);
+        if (len > 0.001f) {
+            gizmoAxisDir_ = Vec2{dx / len, dy / len};
+            gizmoPixelsPerUnit_ = len;
+        } else {
+            gizmoAxisDir_ = Vec2{1.0f, 0.0f};
+            gizmoPixelsPerUnit_ = 1.0f;
+        }
     } else {
-        if (errors == 0) {
-            std::snprintf(gBuildMessage, sizeof(gBuildMessage), "build echoue (%d)", exitCode);
-        }
-        gBuildResult.store(2, std::memory_order_release);
+        gizmoAxisDir_ = Vec2{1.0f, 0.0f};
+        gizmoPixelsPerUnit_ = 1.0f;
+    }
+    gizmoTangentDir_ = Vec2{-gizmoAxisDir_.y, gizmoAxisDir_.x};
+    gizmoStartMouse_ = click;
+}
+
+f32 Editor::screenGizmoDelta(Engine &engine) const noexcept
+{
+    const Vec2 mouse = engine.mousePosition();
+    const f32 dx = mouse.x - gizmoStartMouse_.x;
+    const f32 dy = mouse.y - gizmoStartMouse_.y;
+    const f32 alongPixels = dx * gizmoAxisDir_.x + dy * gizmoAxisDir_.y;
+    switch (core_.gizmoMode()) {
+    case GizmoMode::Translate:
+        return alongPixels / (gizmoPixelsPerUnit_ > 0.001f ? gizmoPixelsPerUnit_ : 1.0f);
+    case GizmoMode::Rotate: {
+        const f32 tangentPixels = dx * gizmoTangentDir_.x + dy * gizmoTangentDir_.y;
+        return tangentPixels * 0.01f;
+    }
+    case GizmoMode::Scale:
+        return alongPixels * 0.01f;
+    default:
+        return 0.0f;
     }
 }
 
-#ifdef _WIN32
-// The editor is a window program: on Windows a plain std::system() would open a
-// console for every build. CreateProcess with CREATE_NO_WINDOW keeps cmd off
-// the screen, and the child writes straight into build.log.
-int runBuildCommand() noexcept
+void Editor::drawGizmo(Engine &engine) noexcept
 {
-    SECURITY_ATTRIBUTES attributes{};
-    attributes.nLength = sizeof(attributes);
-    attributes.bInheritHandle = TRUE;
-    const HANDLE log = CreateFileA("build.log", GENERIC_WRITE, FILE_SHARE_READ, &attributes,
-                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE) {
-        return std::system("cmake --build build > build.log 2>&1");
-    }
-
-    STARTUPINFOA startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = log;
-    startup.hStdError = log;
-    startup.hStdInput = nullptr;
-
-    PROCESS_INFORMATION process{};
-    char command[] = "cmd.exe /c cmake --build build";
-    if (CreateProcessA(nullptr, command, nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                       nullptr, &startup, &process) == 0) {
-        CloseHandle(log);
-        return std::system("cmake --build build > build.log 2>&1");
-    }
-
-    WaitForSingleObject(process.hProcess, INFINITE);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(process.hProcess, &exitCode);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    CloseHandle(log);
-    return static_cast<int>(exitCode);
-}
-#else
-int runBuildCommand() noexcept
-{
-    return std::system("cmake --build build > build.log 2>&1");
-}
-#endif
-
-void startBuild() noexcept
-{
-    if (gBuildThread.joinable()) {
-        if (gBuildResult.load(std::memory_order_acquire) == 0) {
-            return; // already running
-        }
-        gBuildThread.join();
-    }
-    gBuildResult.store(0, std::memory_order_release);
-    gBuildMessage[0] = '\0';
-    gBuildThread = std::thread([] { readBuildLog(runBuildCommand()); });
-}
-
-#ifdef _WIN32
-int askFile(char *out, apex::u32 capacity) noexcept
-{
-    OPENFILENAMEA dialog{};
-    out[0] = '\0';
-    dialog.lStructSize = sizeof(dialog);
-    dialog.lpstrFilter =
-        "Scene et code\0*.apex;*.cpp;*.h;*.hpp\0Tous les fichiers\0*.*\0\0";
-    dialog.lpstrFile = out;
-    dialog.nMaxFile = capacity;
-    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    return GetOpenFileNameA(&dialog) ? 1 : 0;
-}
-#else
-int askFile(char *, apex::u32) noexcept
-{
-    return 0;
-}
-#endif
-
-// -------------------------------------------------------------------- editor
-
-class Editor final : public apex::Game {
-public:
-    void onStart(apex::Engine &engine) noexcept override;
-    void onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept override;
-    void onOverlay(apex::Engine &engine) noexcept override;
-    void onShutdown(apex::Engine &engine) noexcept override;
-
-    // Files to open at start-up (command line, APEX_SCENE, APEX_CODE).
-    void openAtStart(const char *path) noexcept;
-
-private:
-    void handleInput(apex::Engine &engine) noexcept;
-    void loadScene(apex::Engine &engine) noexcept;
-    void jumpToError() noexcept;
-
-    void moveCaretLines(Doc &doc, apex::i32 delta) noexcept;
-    void placeCaretAt(Doc &doc, apex::i32 x, apex::i32 y) noexcept;
-
-    void drawPanels(apex::Engine &engine) noexcept;
-    void drawTabs(apex::Engine &engine) noexcept;
-    void drawCode(apex::Engine &engine) noexcept;
-    void drawCharRun(apex::Engine &engine, const char *text, apex::u32 length, apex::i32 x,
-                     apex::i32 y, apex::u32 color) noexcept;
-
-    apex::i32 advance_ = 8;
-    apex::i32 visibleColumns_ = 40;
-    apex::u32 entityCount_ = 0;
-    apex::u32 malformed_ = 0;
-    char status_[160]{};
-};
-
-void Editor::openAtStart(const char *path) noexcept
-{
-    const int opened = openDoc(path);
-    if (opened == -2) {
-        std::snprintf(status_, sizeof(status_), "fichier introuvable : %.110s", path);
-    }
-}
-
-void Editor::onStart(apex::Engine &engine) noexcept
-{
-    engine.setClearColor(apex::Vec3(0.11f, 0.12f, 0.16f));
-    // Only the middle rectangle is 3D: the panels cover the rest, so those
-    // pixels are not shaded at all.
-    engine.setViewport(kLeftWidth, kTopBarHeight, kCodeX - kLeftWidth,
-                       static_cast<apex::i32>(engine.config().renderHeight) - kStatusHeight -
-                           kTopBarHeight);
-    engine.camera().setPerspective(45.0f);
-    engine.camera().lookFrom(apex::Vec3(0.0f, 11.0f, 24.0f), apex::Vec3(0.0f, 2.0f, -6.0f));
-
-    const apex::i32 tenChars = engine.textWidth("MMMMMMMMMM", kTextSize);
-    advance_ = tenChars > 10 ? tenChars / 10 : 8;
-    visibleColumns_ = (kCodeWidth - kGutterWidth - 16) / (advance_ > 0 ? advance_ : 8);
-
-    // Keep the tab the user asked for: opened code files stay active.
-    const apex::u32 wasActive = gActive;
-
-    // The first .apex tab is the live scene. No scene file at all (only C++
-    // code was given): add the built-in sample so the viewport shows something.
-    gSceneDoc = 0xffffffffu;
-    for (apex::u32 i = 0; i < gDocCount; ++i) {
-        if (gDocs[i].scene) {
-            gSceneDoc = i;
-            break;
-        }
-    }
-    if (gSceneDoc == 0xffffffffu) {
-        const int added = addSceneDoc("scene.apex");
-        gSceneDoc = added >= 0 ? static_cast<apex::u32>(added) : 0;
-    }
-    gActive = wasActive < gDocCount ? wasActive : gSceneDoc;
-
-    loadScene(engine);
-}
-
-void Editor::loadScene(apex::Engine &engine) noexcept
-{
-    if (gDocCount == 0) {
+    if (core_.playing() || core_.selection().empty()) {
         return;
     }
-    const Doc &doc = gDocs[gSceneDoc];
-    const apex::editor::SceneStats stats =
-        apex::editor::parseScene(doc.text, doc.length, engine.world());
-    entityCount_ = stats.entities;
-    malformed_ = stats.malformed;
-
-    // The world interpolates between two steps: copy the new state so nothing
-    // starts at the origin for one frame.
-    engine.world().beginStep();
-
-    std::snprintf(status_, sizeof(status_), "%u entites  |  %.100s",
-                  static_cast<unsigned>(entityCount_), baseName(doc.path));
-    engine.setStatus(status_);
-    gDocs[gSceneDoc].dirty = false;
-}
-
-void Editor::moveCaretLines(Doc &doc, apex::i32 delta) noexcept
-{
-    apex::u32 line = 0;
-    apex::u32 column = 0;
-    caretLineColumn(doc, line, column);
-    const apex::u32 target = delta < 0 ? (line > 1 ? line - 1u : 1u) : line + 1u;
-    gotoLineColumn(doc, target, column);
-}
-
-void Editor::placeCaretAt(Doc &doc, apex::i32 x, apex::i32 y) noexcept
-{
-    if (x < kCodeTextX || x >= kCodeX + kCodeWidth || y < kCodeTop) {
+    const Vec3 pivot = core_.selectionPivot();
+    Vec2 pivotScreen{};
+    if (!projectPoint(engine, pivot, pivotScreen)) {
         return;
     }
-    const apex::i32 row = (y - kCodeTop) / kLineHeight;
-    const apex::i32 column =
-        (x - kCodeTextX) / (advance_ > 0 ? advance_ : 8) + static_cast<apex::i32>(doc.hScroll);
-    const apex::u32 line = doc.scroll + (row > 0 ? static_cast<apex::u32>(row) : 0u) + 1u;
-    gotoLineColumn(doc, line, column > 0 ? static_cast<apex::u32>(column) + 1u : 1u);
-}
-
-void Editor::jumpToError() noexcept
-{
-    if (gErrorFile[0] == '\0' || gErrorLine == 0) {
-        return;
-    }
-    int slot = -1;
-    for (apex::u32 i = 0; i < gDocCount; ++i) {
-        if (std::strcmp(gDocs[i].path, gErrorFile) == 0) {
-            slot = static_cast<int>(i);
-            break;
-        }
-    }
-    if (slot < 0) {
-        slot = openDoc(gErrorFile);
-    }
-    if (slot < 0) {
-        std::snprintf(status_, sizeof(status_), "erreur dans %.100s (fichier ferme)",
-                      baseName(gErrorFile));
-        return;
-    }
-    gActive = static_cast<apex::u32>(slot);
-    gotoLineColumn(gDocs[slot], gErrorLine, 1);
-    // Scroll so the error is in the middle of the panel.
-    gDocs[slot].scroll = gErrorLine > 6 ? gErrorLine - 6 : 0;
-}
-
-void Editor::handleInput(apex::Engine &engine) noexcept
-{
-    static bool keys[256]{};
-    auto pressed = [&](apex::Key key) -> bool {
-        const int index = static_cast<int>(key) & 0xFF;
-        const bool down = engine.isKeyDown(key);
-        const bool edge = down && !keys[index];
-        keys[index] = down;
-        return edge;
-    };
-
-    if (gDocCount == 0) {
-        return;
-    }
-    Doc &doc = gDocs[gActive];
-    const bool control = engine.isKeyDown(apex::Key::Control);
-
-    const bool shift = engine.isKeyDown(apex::Key::Shift);
-
-    // Typed text. Tab is a key, not a character: the window sends both, and
-    // acting on the character as well would insert four spaces.
-    char c = engine.nextChar();
-    while (c != 0) {
-        if (!control) {
-            if (c == '\r') {
-                insertNewlineIndented(doc);
-            } else if (c == '\b') {
-                erasePairBack(doc);
-            } else if (c >= 32 && c <= 126) {
-                typeChar(doc, c);
+    static const u32 kAxisColors[3] = {0xE05A5Au, 0x65D06Au, 0x5A8CFFu};
+    const GizmoMode mode = core_.gizmoMode();
+    for (u32 a = 0; a < 3u; ++a) {
+        const Vec3 axisVector = gizmoAxisVector(static_cast<GizmoAxis>(a));
+        if (mode == GizmoMode::Rotate) {
+            const Vec3 u = gizmoAxisVector(static_cast<GizmoAxis>((a + 1u) % 3u));
+            const Vec3 v = gizmoAxisVector(static_cast<GizmoAxis>((a + 2u) % 3u));
+            Vec2 previous{};
+            bool havePrevious = false;
+            for (u32 step = 0; step <= 20u; ++step) {
+                const f32 angle = (static_cast<f32>(step) / 20.0f) * 2.0f * kPi;
+                const Vec3 point =
+                    pivot + (u * std::cos(angle) + v * std::sin(angle)) * kGizmoRingRadius;
+                Vec2 screen{};
+                if (!projectPoint(engine, point, screen)) {
+                    havePrevious = false;
+                    continue;
+                }
+                if (havePrevious) {
+                    drawLine(engine, previous, screen, kAxisColors[a]);
+                }
+                previous = screen;
+                havePrevious = true;
+            }
+        } else {
+            Vec2 end{};
+            if (projectPoint(engine, pivot + axisVector * kGizmoAxisLength, end)) {
+                drawLine(engine, pivotScreen, end, kAxisColors[a]);
+                const i32 size = mode == GizmoMode::Scale ? 10 : 8;
+                engine.fillRect(static_cast<i32>(end.x) - size / 2,
+                                static_cast<i32>(end.y) - size / 2, size, size,
+                                toColor(kAxisColors[a]));
             }
         }
-        c = engine.nextChar();
+    }
+    engine.fillRect(static_cast<i32>(pivotScreen.x) - 5, static_cast<i32>(pivotScreen.y) - 5,
+                    10, 10, toColor(0xFFD24Au));
+}
+
+// -------------------------------------------------------------- drawing
+
+void Editor::drawHierarchyContent(Engine &engine, const ui::Rect &content) noexcept
+{
+    if (hierarchyRows_.empty()) {
+        engine.drawText(static_cast<i32>(content.x) + 10, static_cast<i32>(content.y) + 8,
+                        toColor(0x7A7A88), "Scene vide", 12, false);
+        return;
+    }
+    for (usize i = 0; i < rowHits_.size(); ++i) {
+        const RowHit &hit = rowHits_[i];
+        const HierarchyRow &row = hierarchyRows_[i];
+        const SceneNode *node = core_.node(hit.id);
+        if (node == nullptr) {
+            continue;
+        }
+        const bool selected = core_.isSelected(hit.id);
+        if (selected) {
+            engine.fillRect(static_cast<i32>(hit.rect.x), static_cast<i32>(hit.rect.y),
+                            static_cast<i32>(hit.rect.w), static_cast<i32>(hit.rect.h),
+                            toColor(0x2F4668));
+        }
+        const f32 indent = static_cast<f32>(row.depth) * 12.0f;
+        const i32 x = static_cast<i32>(hit.rect.x + 6.0f + indent);
+        const i32 y = static_cast<i32>(hit.rect.y) + 2;
+        if (row.hasChildren) {
+            engine.fillRect(x, y + 4, 5, 5, toColor(0x9299AD));
+        }
+        char label[52];
+        std::snprintf(label, sizeof(label), "%.40s%s", node->name.c_str(),
+                      hit.id == core_.activeNode() ? "  *" : "");
+        const i32 maxChars = static_cast<i32>(hit.rect.w - indent - 18.0f) / 7;
+        if (maxChars > 0 && static_cast<i32>(std::strlen(label)) > maxChars) {
+            label[maxChars > 50 ? 50 : maxChars] = '\0';
+        }
+        engine.drawText(x + 10, y, toColor(selected ? 0xF0F4FF : 0xD2D2DC), label, 12, selected);
+    }
+}
+
+void Editor::drawConsoleContent(Engine &engine, const ui::Rect &content) noexcept
+{
+    const i32 lineHeight = 15;
+    i32 maxLines = static_cast<i32>(content.h - 8.0f) / lineHeight;
+    if (maxLines <= 0) {
+        return;
+    }
+    const i32 total = static_cast<i32>(console_.size());
+    const i32 first = total > maxLines ? total - maxLines : 0;
+    i32 y = static_cast<i32>(content.y) + 4;
+    const i32 maxChars = static_cast<i32>(content.w - 20.0f) / 7;
+    for (i32 i = first; i < total; ++i) {
+        const std::string &line = console_[static_cast<usize>(i)];
+        char clipped[140];
+        std::snprintf(clipped, sizeof(clipped), "%.130s", line.c_str());
+        if (maxChars > 0 && static_cast<i32>(std::strlen(clipped)) > maxChars) {
+            clipped[maxChars > 128 ? 128 : maxChars] = '\0';
+        }
+        engine.drawText(static_cast<i32>(content.x) + 8, y,
+                        toColor(i == total - 1 ? 0xD2D2DC : 0x8E96AA), clipped, 12, false);
+        y += lineHeight;
+    }
+    if (console_.empty()) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(content.y) + 4,
+                        toColor(0x7A7A88), "Aucun message", 12, false);
+    }
+}
+
+void Editor::drawZone(Engine &engine, DockZone zone, const ui::Rect &rect) noexcept
+{
+    if (rect.w <= 1.0f || rect.h <= 1.0f) {
+        return;
+    }
+    engine.fillRect(static_cast<i32>(rect.x), static_cast<i32>(rect.y),
+                    static_cast<i32>(rect.w), static_cast<i32>(rect.h), toColor(0x22222C));
+    engine.fillRect(static_cast<i32>(rect.x), static_cast<i32>(rect.y),
+                    static_cast<i32>(rect.w), kPanelHeaderHeight, toColor(0x1B1B24));
+    PanelId active = PanelId::Count;
+    const EditorLayout &layout = core_.layout();
+    (void)layout.activePanel(zone, active);
+    for (u32 i = 0; i < tabHitCount_; ++i) {
+        const TabHit &hit = tabHits_[i];
+        if (hit.zone != zone) {
+            continue;
+        }
+        const bool isActive = hit.panel == active;
+        engine.fillRect(static_cast<i32>(hit.rect.x), static_cast<i32>(hit.rect.y),
+                        static_cast<i32>(hit.rect.w), static_cast<i32>(hit.rect.h),
+                        toColor(isActive ? 0x2F2F3D : 0x24242F));
+        if (isActive) {
+            engine.fillRect(static_cast<i32>(hit.rect.x),
+                            static_cast<i32>(hit.rect.y + hit.rect.h) - 2,
+                            static_cast<i32>(hit.rect.w), 2, toColor(0x4FA3FF));
+        }
+        engine.drawText(static_cast<i32>(hit.rect.x) + 8, static_cast<i32>(hit.rect.y) + 3,
+                        toColor(isActive ? 0xE6E9F2 : 0x8E96AA), panelName(hit.panel), 12,
+                        isActive);
+    }
+    const ui::Rect content = zoneContentRect(zone);
+    if (active == PanelId::Hierarchy) {
+        drawHierarchyContent(engine, content);
+    } else if (active == PanelId::Console) {
+        drawConsoleContent(engine, content);
+    }
+}
+
+void Editor::drawStatusBar(Engine &engine) noexcept
+{
+    const i32 screenWidth = static_cast<i32>(engine.config().renderWidth);
+    const i32 screenHeight = static_cast<i32>(engine.config().renderHeight);
+    const i32 y = screenHeight - kStatusHeight;
+    engine.fillRect(0, y, screenWidth, kStatusHeight, toColor(0x1B1B24));
+    engine.fillRect(0, y, screenWidth, 2, toColor(0x2F2F3D));
+    const char *mode = core_.playing() ? "PLAY" : "EDIT";
+    const char *gizmo = core_.gizmoMode() == GizmoMode::Translate
+                            ? "Deplacer"
+                            : (core_.gizmoMode() == GizmoMode::Rotate ? "Tourner" : "Echelle");
+    char left[220];
+    std::snprintf(left, sizeof(left), "%s | %s%s | %u ent. | sel %u | undo %u/%u | %s | snap %s",
+                  mode, baseName(scenePath_.c_str()), core_.dirty() ? " *" : "",
+                  static_cast<unsigned>(core_.scene().size()),
+                  static_cast<unsigned>(core_.selection().size()),
+                  static_cast<unsigned>(core_.commands().undoCount()),
+                  static_cast<unsigned>(core_.commands().redoCount()), gizmo,
+                  core_.snapEnabled() ? "on" : "off");
+    engine.drawText(10, y + 7, toColor(0xD2D2DC), left, 12, false);
+    const char *hint = "F5 play/stop | Ctrl+S | Ctrl+Z/Y | Ctrl+D | W/E/R | X snap";
+    engine.drawText(screenWidth - 370, y + 7, toColor(0x7A7A88), hint, 12, false);
+}
+
+void Editor::drawRawPanels(Engine &engine) noexcept
+{
+    const f32 screenWidth = static_cast<f32>(engine.config().renderWidth);
+    const i32 width = static_cast<i32>(screenWidth);
+    engine.fillRect(0, 0, width, kTopBarHeight, toColor(0x1B1B24));
+    engine.fillRect(0, kTopBarHeight - 2, width, 2, toColor(0x2F2F3D));
+    engine.fillRect(14, 12, 12, 12, toColor(0x4FA3FF));
+    engine.drawText(34, 10, toColor(0xE6E9F2), "Renderbud Editor", 15, true);
+
+    drawZone(engine, DockZone::Left, leftRect_);
+    drawZone(engine, DockZone::Right, rightRect_);
+    drawZone(engine, DockZone::Bottom, bottomRect_);
+
+    // Splitters between the viewport and the panels.
+    if (leftRect_.w > 1.0f) {
+        engine.fillRect(static_cast<i32>(splitterLeft_.x), static_cast<i32>(splitterLeft_.y),
+                        4, static_cast<i32>(splitterLeft_.h), toColor(0x3A4158));
+    }
+    if (rightRect_.w > 1.0f) {
+        engine.fillRect(static_cast<i32>(splitterRight_.x), static_cast<i32>(splitterRight_.y),
+                        4, static_cast<i32>(splitterRight_.h), toColor(0x3A4158));
+    }
+    if (bottomRect_.h > 1.0f) {
+        engine.fillRect(static_cast<i32>(splitterBottom_.x), static_cast<i32>(splitterBottom_.y),
+                        static_cast<i32>(splitterBottom_.w), 4, toColor(0x3A4158));
     }
 
-    // Edges, not states: one move per press, not one per fixed step.
-    if (pressed(apex::Key::Left)) {
-        if (control) {
-            moveCaretWord(doc, -1);
-        } else if (doc.caret > 0) {
-            --doc.caret;
+    // Drag destination highlight.
+    if (dragKind_ == DragKind::Panel && dragMoved_) {
+        const Vec2 mouse = engine.mousePosition();
+        u32 color = 0;
+        if (mouse.x < screenWidth * 0.25f) {
+            color = 0x4FA3FF;
+        } else if (mouse.x > screenWidth * 0.75f) {
+            color = 0x4FA3FF;
+        } else if (mouse.y > static_cast<f32>(engine.config().renderHeight) * 0.66f) {
+            color = 0x4FA3FF;
         }
-    }
-    if (pressed(apex::Key::Right)) {
-        if (control) {
-            moveCaretWord(doc, 1);
-        } else if (doc.caret < doc.length) {
-            ++doc.caret;
-        }
-    }
-    if (pressed(apex::Key::Up)) {
-        moveCaretLines(doc, -1);
-    }
-    if (pressed(apex::Key::Down)) {
-        moveCaretLines(doc, 1);
-    }
-    if (pressed(apex::Key::Home)) {
-        if (control) {
-            doc.caret = 0;
-        } else {
-            moveCaretHome(doc);
-        }
-    }
-    if (pressed(apex::Key::End)) {
-        if (control) {
-            doc.caret = doc.length;
-        } else {
-            moveCaretEnd(doc);
-        }
-    }
-    const apex::i32 pageLines =
-        (static_cast<apex::i32>(engine.config().renderHeight) - kStatusHeight - kCodeTop) /
-        kLineHeight;
-    if (pressed(apex::Key::PageUp)) {
-        moveCaretLines(doc, -pageLines);
-    }
-    if (pressed(apex::Key::PageDown)) {
-        moveCaretLines(doc, pageLines);
-    }
-    if (pressed(apex::Key::Delete)) {
-        eraseForward(doc);
-        commitEdit(doc, 2);
-    }
-    if (pressed(apex::Key::Tab)) {
-        if (shift) {
-            outdentAtCaret(doc);
-        } else {
-            insertChar(doc, ' ');
-            insertChar(doc, ' ');
-            commitEdit(doc, 3);
-        }
-    }
-
-    // Undo and redo, per tab. The message stays in the status bar, so a press
-    // that does nothing says so instead of looking broken.
-    if (control && pressed(apex::Key::Z)) {
-        std::snprintf(status_, sizeof(status_), "%s",
-                      undoEdit(doc) ? "annule" : "rien a annuler");
-    }
-    if (control && pressed(apex::Key::Y)) {
-        std::snprintf(status_, sizeof(status_), "%s",
-                      redoEdit(doc) ? "retabli" : "rien a retablir");
-    }
-
-    if (pressed(apex::Key::F5)) {
-        if (doc.scene) {
-            gSceneDoc = gActive;
-            loadScene(engine);
-        } else {
-            startBuild();
-        }
-    }
-    if (pressed(apex::Key::F4)) {
-        jumpToError();
-    }
-
-    if (control && pressed(apex::Key::S)) {
-        if (saveDoc(doc)) {
-            std::snprintf(status_, sizeof(status_), "sauve : %.110s", doc.path);
-        } else {
-            std::snprintf(status_, sizeof(status_), "ecriture impossible : %.110s", doc.path);
-        }
-    }
-    if (control && pressed(apex::Key::O)) {
-        static char chosen[260];
-        if (askFile(chosen, sizeof(chosen)) == 1) {
-            const int slot = openDoc(chosen);
-            if (slot < 0) {
-                std::snprintf(status_, sizeof(status_), "ouverture impossible : %.110s", chosen);
-            } else if (gDocs[slot].scene) {
-                gSceneDoc = static_cast<apex::u32>(slot);
-                loadScene(engine);
+        if (color != 0u) {
+            if (mouse.x < screenWidth * 0.25f) {
+                engine.fillRect(0, kTopBarHeight, 4,
+                                static_cast<i32>(engine.config().renderHeight) - kTopBarHeight -
+                                    kStatusHeight,
+                                toColor(color));
+            } else if (mouse.x > screenWidth * 0.75f) {
+                engine.fillRect(static_cast<i32>(screenWidth) - 4, kTopBarHeight, 4,
+                                static_cast<i32>(engine.config().renderHeight) - kTopBarHeight -
+                                    kStatusHeight,
+                                toColor(color));
+            } else {
+                engine.fillRect(0,
+                                static_cast<i32>(engine.config().renderHeight) - kStatusHeight - 4,
+                                static_cast<i32>(screenWidth), 4, toColor(color));
             }
         }
     }
 
-    // Tabs last: everything above writes into the tab it started in.
-    if (pressed(apex::Key::F6) && gDocCount > 1) {
-        gActive = (gActive + 1u) % gDocCount;
+    if (core_.playing()) {
+        engine.drawText(34, 29, toColor(0x8EE08E), "PLAY", 11, true);
     }
-    if (pressed(apex::Key::F7) && gDocCount > 1) {
-        gActive = (gActive + gDocCount - 1u) % gDocCount;
-    }
+    drawGizmo(engine);
+    drawStatusBar(engine);
+}
 
-    // Build result, collected once the worker thread has finished.
-    if (gBuildThread.joinable() &&
-        gBuildResult.load(std::memory_order_acquire) != 0) {
-        gBuildThread.join();
+void Editor::drawToolbarUi(Engine &engine) noexcept
+{
+    ui::Context &ui = engine.ui();
+    const f32 width = static_cast<f32>(engine.config().renderWidth);
+    ui::PanelOptions bar;
+    bar.direction = ui::Dir::Row;
+    bar.align = ui::Align::Center;
+    bar.gap = 5.0f;
+    bar.padding = 0.0f;
+    bar.background = ui::Color::clear();
+    ui.beginRectId(ui::hashId("editor.toolbar"), ui::Rect{190.0f, 4.0f, width - 200.0f, 28.0f},
+                   bar);
+    ui::ButtonOptions button;
+    button.fontSize = 12;
+    button.item.height = 24.0f;
+    button.paddingX = 8.0f;
+    if (ui.buttonId(ui::hashId("editor.play"), core_.playing() ? "Stop" : "Play", button)) {
+        togglePlay(engine);
     }
+    if (ui.buttonId(ui::hashId("editor.save"), "Sauver", button)) {
+        saveScene(engine);
+    }
+    button.item.enabled = !core_.playing() && core_.commands().canUndo();
+    if (ui.buttonId(ui::hashId("editor.undo"), "Annuler", button)) {
+        undoAction();
+    }
+    button.item.enabled = !core_.playing() && core_.commands().canRedo();
+    if (ui.buttonId(ui::hashId("editor.redo"), "Retablir", button)) {
+        redoAction();
+    }
+    button.item.enabled = !core_.playing();
+    ui::ButtonOptions modeButton;
+    modeButton = button;
+    modeButton.primary = core_.gizmoMode() == GizmoMode::Translate;
+    if (ui.buttonId(ui::hashId("editor.mode.t"), "Deplacer", modeButton)) {
+        core_.setGizmoMode(GizmoMode::Translate);
+    }
+    modeButton.primary = core_.gizmoMode() == GizmoMode::Rotate;
+    if (ui.buttonId(ui::hashId("editor.mode.r"), "Tourner", modeButton)) {
+        core_.setGizmoMode(GizmoMode::Rotate);
+    }
+    modeButton.primary = core_.gizmoMode() == GizmoMode::Scale;
+    if (ui.buttonId(ui::hashId("editor.mode.s"), "Echelle", modeButton)) {
+        core_.setGizmoMode(GizmoMode::Scale);
+    }
+    modeButton.primary = false;
+    if (ui.buttonId(ui::hashId("editor.snap"), core_.snapEnabled() ? "Snap: ON" : "Snap: OFF",
+                    modeButton)) {
+        core_.setSnap(!core_.snapEnabled());
+    }
+    modeButton.primary = layoutMenuOpen_;
+    if (ui.buttonId(ui::hashId("editor.layout"), "Layout", modeButton)) {
+        layoutMenuOpen_ = !layoutMenuOpen_;
+    }
+    ui::ItemOptions spacer;
+    spacer.grow = 1.0f;
+    ui.spacer(spacer);
+    ui::LabelOptions status;
+    status.fontSize = 12;
+    status.bold = true;
+    status.color = core_.playing() ? ui.theme().accent : ui.theme().textDim;
+    ui.label(core_.playing() ? "PLAY" : "EDIT", status);
+    ui.end();
+}
 
-    // Click: a tab switches file, the text area moves the caret.
-    if (engine.mouseClicked(apex::MouseButton::Left)) {
-        const apex::Vec2 click = engine.mouseClickPosition();
-        const apex::i32 x = static_cast<apex::i32>(click.x);
-        const apex::i32 y = static_cast<apex::i32>(click.y);
-        if (y >= kTopBarHeight + kTabHeaderY && y < kTopBarHeight + 28 &&
-            x >= kCodeX && x < kCodeX + kCodeWidth) {
-            const apex::u32 shown = std::min<apex::u32>(gDocCount, 4u);
-            const apex::u32 width = static_cast<apex::u32>(kCodeWidth) / shown;
-            const apex::u32 index = static_cast<apex::u32>((x - kCodeX) / static_cast<apex::i32>(width));
-            if (index < shown) {
-                gActive = index;
-            }
+void Editor::drawHierarchyFooterUi(Engine &engine) noexcept
+{
+    ui::Context &ui = engine.ui();
+    ui::Rect content;
+    if (!activePanelRect(PanelId::Hierarchy, content)) {
+        return;
+    }
+    ui::PanelOptions row;
+    row.direction = ui::Dir::Row;
+    row.align = ui::Align::Center;
+    row.gap = 4.0f;
+    row.padding = 0.0f;
+    row.background = ui::Color::clear();
+    const f32 bottom = content.y + content.h - 4.0f;
+    ui.beginRectId(ui::hashId("editor.hier.actions"),
+                   ui::Rect{content.x + 6.0f, bottom - 24.0f, content.w - 12.0f, 24.0f}, row);
+    ui::ButtonOptions button;
+    button.fontSize = 11;
+    button.paddingX = 6.0f;
+    button.item.height = 22.0f;
+    button.item.grow = 1.0f;
+    button.item.enabled = !core_.playing();
+    if (ui.buttonId(ui::hashId("editor.hier.new"), "Nouveau", button)) {
+        if (core_.createNode(nullptr) != kNoNode) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
+    }
+    if (ui.buttonId(ui::hashId("editor.hier.del"), "Suppr.", button)) {
+        if (core_.deleteSelected()) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
+    }
+    if (ui.buttonId(ui::hashId("editor.hier.dup"), "Dupl.", button)) {
+        if (!core_.duplicateSelected().empty()) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
+    }
+    ui.end();
+}
+
+void Editor::drawInspectorUi(Engine &engine, const ui::Rect &content) noexcept
+{
+    ui::Context &ui = engine.ui();
+    const ui::Theme &th = ui.theme();
+    const NodeId active = core_.activeNode();
+    const SceneNode *node = core_.node(active);
+    const ui::Id nameId = ui::hashId("editor.inspector.name");
+    const bool nameFocused = ui.focusedId() == nameId;
+    if (active != inspectorNode_) {
+        inspectorNode_ = active;
+        if (node != nullptr) {
+            std::snprintf(renameBuf_, sizeof(renameBuf_), "%s", node->name.c_str());
         } else {
-            placeCaretAt(gDocs[gActive], x, y);
+            renameBuf_[0] = '\0';
         }
+    } else if (!nameFocused && node != nullptr &&
+               std::strcmp(renameBuf_, node->name.c_str()) != 0) {
+        std::snprintf(renameBuf_, sizeof(renameBuf_), "%s", node->name.c_str());
+        node = core_.node(active);
     }
-}
 
-void Editor::drawCharRun(apex::Engine &engine, const char *text, apex::u32 length, apex::i32 x,
-                         apex::i32 y, apex::u32 color) noexcept
-{
-    if (length == 0 || length >= 240) {
+    ui::PanelOptions panel;
+    panel.direction = ui::Dir::Column;
+    panel.align = ui::Align::Stretch;
+    panel.gap = 4.0f;
+    panel.padding = 8.0f;
+    panel.background = ui::Color::clear();
+    panel.clip = true;
+    panel.item.enabled = true;
+    ui.beginRectId(ui::hashId("editor.inspector.panel"), content, panel);
+
+    ui::LabelOptions title;
+    title.fontSize = 12;
+    title.bold = true;
+    ui.label(uiText("Inspecteur - %u selection%s",
+                    static_cast<unsigned>(core_.selection().size()),
+                    core_.selection().size() == 1u ? "" : "s"),
+             title);
+    if (node == nullptr) {
+        ui::LabelOptions dim;
+        dim.fontSize = 11;
+        dim.color = th.textDim;
+        ui.label("Cliquez une entite dans la hierarchie", dim);
+        ui.end();
         return;
     }
-    char run[240];
-    for (apex::u32 i = 0; i < length; ++i) {
-        run[i] = text[i];
+
+    ui::TextFieldOptions nameOptions;
+    nameOptions.placeholder = "Nom";
+    nameOptions.fontSize = 12;
+    nameOptions.item.height = 24.0f;
+    nameOptions.item.width = content.w - 16.0f;
+    nameOptions.item.enabled = !core_.playing();
+    if (ui.textFieldId(nameId, renameBuf_, sizeof(renameBuf_), nameOptions)) {
+        const std::string typed = renameBuf_;
+        if (core_.renameNode(active, typed.c_str())) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
     }
-    run[length] = '\0';
-    engine.drawText(x, y, toColor(color), run, kTextSize, false);
+
+    const scene::TransformComponent transform = node->transform;
+    const f32 values[3][3] = {
+        {transform.position.x, transform.position.y, transform.position.z},
+        {transform.rotation.x * (180.0f / kPi), transform.rotation.y * (180.0f / kPi),
+         transform.rotation.z * (180.0f / kPi)},
+        {transform.scale.x, transform.scale.y, transform.scale.z}};
+    static const char *const kGroupNames[3] = {"Position", "Rotation (deg)", "Echelle"};
+    static const char *const kAxisNames[3] = {"X", "Y", "Z"};
+
+    for (int kind = 0; kind < 3; ++kind) {
+        ui::LabelOptions group;
+        group.fontSize = 11;
+        group.bold = true;
+        group.color = th.textDim;
+        group.item.height = 14.0f;
+        ui.label(kGroupNames[kind], group);
+        for (int axis = 0; axis < 3; ++axis) {
+            char rowKey[40];
+            std::snprintf(rowKey, sizeof(rowKey), "insp.row.%d.%d", kind, axis);
+            ui::PanelOptions row;
+            row.direction = ui::Dir::Row;
+            row.align = ui::Align::Center;
+            row.gap = 4.0f;
+            row.item.height = 20.0f;
+            ui.beginId(ui::hashId(rowKey, active), row);
+            ui::LabelOptions axisLabel;
+            axisLabel.fontSize = 11;
+            axisLabel.color = th.textDim;
+            axisLabel.item.width = 12.0f;
+            ui.label(kAxisNames[axis], axisLabel);
+            ui::LabelOptions valueLabel;
+            valueLabel.fontSize = 11;
+            valueLabel.align = ui::Align::End;
+            valueLabel.item.width = 52.0f;
+            ui.label(uiText("%.2f", static_cast<double>(values[kind][axis])), valueLabel);
+            char minusKey[48];
+            char plusKey[48];
+            std::snprintf(minusKey, sizeof(minusKey), "insp.minus.%d.%d", kind, axis);
+            std::snprintf(plusKey, sizeof(plusKey), "insp.plus.%d.%d", kind, axis);
+            const ui::Id minusId = ui::hashId(minusKey, active);
+            const ui::Id plusId = ui::hashId(plusKey, active);
+            ui::ButtonOptions step;
+            step.fontSize = 11;
+            step.paddingX = 4.0f;
+            step.item.width = 24.0f;
+            step.item.height = 18.0f;
+            step.item.enabled = !core_.playing();
+            if (ui.buttonId(minusId, "-", step)) {
+                nudgeActive(kind, axis, -1.0f);
+            }
+            if (ui.buttonId(plusId, "+", step)) {
+                nudgeActive(kind, axis, 1.0f);
+            }
+            ui.end();
+        }
+    }
+
+    ui::ButtonOptions cycle;
+    cycle.fontSize = 11;
+    cycle.paddingX = 6.0f;
+    cycle.item.height = 22.0f;
+    cycle.item.width = content.w - 22.0f;
+    cycle.item.enabled = !core_.playing();
+    if (ui.buttonId(ui::hashId("editor.insp.mesh", active),
+                    uiText("Mesh: %s", editor::meshName(node->render.mesh)), cycle)) {
+        cycleRender(0);
+    }
+    if (ui.buttonId(ui::hashId("editor.insp.tex", active),
+                    uiText("Texture: %s", editor::textureName(node->render.texture)), cycle)) {
+        cycleRender(1);
+    }
+    if (ui.buttonId(ui::hashId("editor.insp.color", active),
+                    uiText("Couleur: #%06X", static_cast<unsigned>(node->render.color)),
+                    cycle)) {
+        cycleRender(2);
+    }
+
+    char parentName[52] = "-";
+    if (node->parent != kNoNode) {
+        const SceneNode *parent = core_.node(node->parent);
+        if (parent != nullptr) {
+            std::snprintf(parentName, sizeof(parentName), "%.40s", parent->name.c_str());
+        }
+    }
+    ui::LabelOptions parentLabel;
+    parentLabel.fontSize = 11;
+    parentLabel.color = th.textDim;
+    ui.label(uiText("Parent: %s", parentName), parentLabel);
+    ui.end();
 }
 
-void Editor::drawTabs(apex::Engine &engine) noexcept
+void Editor::drawLayoutMenuUi(Engine &engine) noexcept
 {
-    const apex::i32 panelTop = kTopBarHeight;
-    const apex::u32 shown = std::min<apex::u32>(gDocCount, 4u);
-    const apex::i32 width = kCodeWidth / static_cast<apex::i32>(shown > 0 ? shown : 1u);
-
-    for (apex::u32 i = 0; i < shown; ++i) {
-        const apex::i32 tabX = kCodeX + static_cast<apex::i32>(i) * width;
-        const bool active = i == gActive;
-        engine.fillRect(tabX + 2, panelTop + kTabHeaderY, width - 4, 24,
-                        toColor(active ? 0x2f2f3d : 0x24242f));
-        if (active) {
-            engine.fillRect(tabX + 2, panelTop + kTabHeaderY + 22, width - 4, 2,
-                            toColor(kAccent));
-        }
-        char name[24];
-        std::snprintf(name, sizeof(name), "%.20s%s", baseName(gDocs[i].path),
-                      gDocs[i].dirty ? "*" : "");
-        // Keep the tab label inside its width.
-        apex::u32 keep = 0;
-        while (name[keep] != '\0' && keep < 12u) {
-            ++keep;
-        }
-        name[keep] = '\0';
-        engine.drawText(tabX + 8, panelTop + kTabHeaderY + 4,
-                        toColor(active ? kTextColor : kDimColor), name, 12, active);
-    }
-}
-
-void Editor::drawCode(apex::Engine &engine) noexcept
-{
-    const apex::i32 height = static_cast<apex::i32>(engine.config().renderHeight);
-    const apex::i32 panelTop = kTopBarHeight;
-    const apex::i32 panelBottom = height - kStatusHeight;
-
-    engine.fillRect(kCodeX, panelTop, kCodeWidth, panelBottom - panelTop, toColor(kCodeColor));
-
-    drawTabs(engine);
-
-    // Gutter.
-    engine.fillRect(kCodeX, panelTop + 34, kGutterWidth, panelBottom - panelTop - 34,
-                    toColor(kGutterColor));
-
-    if (gDocCount == 0) {
+    if (!layoutMenuOpen_) {
         return;
     }
-    Doc &doc = gDocs[gActive];
+    ui::Context &ui = engine.ui();
+    const ui::Theme &th = ui.theme();
+    const f32 screenWidth = static_cast<f32>(engine.config().renderWidth);
+    ui::PanelOptions card;
+    card.direction = ui::Dir::Column;
+    card.align = ui::Align::Stretch;
+    card.gap = 5.0f;
+    card.padding = 8.0f;
+    card.radius = 6.0f;
+    card.background = th.panelBg;
+    card.border = th.panelBorder;
+    card.borderWidth = 1.0f;
+    card.clip = true;
+    ui.beginRectId(ui::hashId("editor.layout.menu"), layoutMenuRect(screenWidth), card);
 
-    apex::u32 caretLine = 0;
-    apex::u32 caretColumn = 0;
-    caretLineColumn(doc, caretLine, caretColumn);
-
-    const apex::i32 visibleLines = (panelBottom - kCodeTop) / kLineHeight;
-
-    // Keep the caret visible, vertically and horizontally.
-    if (caretLine <= doc.scroll + 1u) {
-        doc.scroll = caretLine > 1u ? caretLine - 1u : 0u;
-    } else if (static_cast<apex::i32>(caretLine) >
-               static_cast<apex::i32>(doc.scroll) + visibleLines) {
-        doc.scroll = caretLine - static_cast<apex::u32>(visibleLines);
+    ui::LabelOptions heading;
+    heading.fontSize = 12;
+    heading.bold = true;
+    ui.label("Layouts", heading);
+    ui::PanelOptions row;
+    row.direction = ui::Dir::Row;
+    row.align = ui::Align::Center;
+    row.gap = 4.0f;
+    row.item.height = 24.0f;
+    ui.beginId(ui::hashId("editor.layout.presets"), row);
+    ui::ButtonOptions preset;
+    preset.fontSize = 11;
+    preset.paddingX = 6.0f;
+    preset.item.height = 22.0f;
+    preset.item.grow = 1.0f;
+    if (ui.buttonId(ui::hashId("editor.layout.default"), "Default", preset)) {
+        applyLayoutPreset("Default");
     }
-    if (caretColumn <= doc.hScroll + 1u) {
-        doc.hScroll = caretColumn > 1u ? caretColumn - 1u : 0u;
-    } else if (static_cast<apex::i32>(caretColumn) >
-               static_cast<apex::i32>(doc.hScroll) + visibleColumns_ - 2) {
-        doc.hScroll = caretColumn - static_cast<apex::u32>(visibleColumns_) + 2u;
+    if (ui.buttonId(ui::hashId("editor.layout.modeling"), "Modeling", preset)) {
+        applyLayoutPreset("Modeling");
     }
+    if (ui.buttonId(ui::hashId("editor.layout.compact"), "Compact", preset)) {
+        applyLayoutPreset("Compact");
+    }
+    ui.end();
 
-    // Line start offsets, so hit testing and drawing agree.
-    apex::u32 starts[kMaxCodeLines]{};
-    apex::u32 totalLines = 1;
-    starts[0] = 0;
-    for (apex::u32 i = 0; i < doc.length && totalLines < kMaxCodeLines; ++i) {
-        if (doc.text[i] == '\n') {
-            starts[totalLines++] = i + 1u;
+    ui::LabelOptions dockTitle;
+    dockTitle.fontSize = 11;
+    dockTitle.bold = true;
+    dockTitle.color = th.textDim;
+    ui.label("Dock des panneaux", dockTitle);
+    for (u32 p = 0; p < kPanelCount; ++p) {
+        const PanelId panel = static_cast<PanelId>(p);
+        char rowKey[32];
+        std::snprintf(rowKey, sizeof(rowKey), "editor.layout.dockrow.%u",
+                      static_cast<unsigned>(p));
+        ui.beginId(ui::hashId(rowKey), row);
+        ui::LabelOptions nameLabel;
+        nameLabel.fontSize = 11;
+        nameLabel.item.grow = 1.0f;
+        ui.label(panelName(panel), nameLabel);
+        ui::ButtonOptions dockButton;
+        dockButton.fontSize = 11;
+        dockButton.paddingX = 4.0f;
+        dockButton.item.width = 30.0f;
+        dockButton.item.height = 20.0f;
+        if (ui.buttonId(ui::hashId("editor.layout.dockleft", p), "G", dockButton)) {
+            (void)core_.layout().dock(panel, DockZone::Left);
         }
-    }
-    if (doc.scroll > totalLines - 1u) {
-        doc.scroll = totalLines - 1u;
-    }
-
-    const apex::u32 firstLine = doc.scroll;
-    const apex::u32 lastLine = static_cast<apex::u32>(
-        std::min<int>(static_cast<int>(totalLines),
-                      static_cast<int>(doc.scroll) + visibleLines + 1));
-
-    // Error line marker, when the build failed in this file.
-    apex::u32 errorLine = 0;
-    if (gErrorFile[0] != '\0' && std::strcmp(gErrorFile, doc.path) == 0) {
-        errorLine = gErrorLine;
+        if (ui.buttonId(ui::hashId("editor.layout.dockright", p), "D", dockButton)) {
+            (void)core_.layout().dock(panel, DockZone::Right);
+        }
+        if (ui.buttonId(ui::hashId("editor.layout.dockbottom", p), "B", dockButton)) {
+            (void)core_.layout().dock(panel, DockZone::Bottom);
+        }
+        ui.end();
     }
 
-    char lineNumber[16];
-    for (apex::u32 lineIndex = firstLine; lineIndex < lastLine; ++lineIndex) {
-        const apex::u32 start = starts[lineIndex];
-        const apex::u32 end = lineIndex + 1u < totalLines ? starts[lineIndex + 1u] - 1u : doc.length;
-        const apex::i32 lineY = kCodeTop + (static_cast<apex::i32>(lineIndex) -
-                                            static_cast<apex::i32>(firstLine)) *
-                                               kLineHeight;
-
-        if (lineIndex + 1u == caretLine) {
-            engine.fillRect(kCodeX, lineY - 3, kCodeWidth, kLineHeight, toColor(kLineColor));
-        }
-        if (lineIndex + 1u == errorLine) {
-            engine.fillRect(kCodeX, lineY - 3, kCodeWidth, kLineHeight, toColor(kErrorColor));
-        }
-
-        std::snprintf(lineNumber, sizeof(lineNumber), "%u",
-                      static_cast<unsigned>(lineIndex + 1u));
-        engine.drawText(kCodeX + 12, lineY, toColor(kDimColor), lineNumber, 12, false);
-
-        // Horizontal scroll: start at the first visible character.
-        apex::u32 at = start + std::min(doc.hScroll, end - start);
-        apex::i32 codeX = kCodeTextX;
-        const apex::i32 limitX = kCodeX + kCodeWidth - 6;
-        bool inComment = false;
-
-        while (at < end && codeX < limitX) {
-            apex::u32 length = 1;
-            const apex::u32 kind = tokenAt(doc.text, at, end, inComment, length);
-            if (length == 0) {
-                length = 1;
-            }
-            const apex::u32 room = static_cast<apex::u32>(limitX - codeX) /
-                                   static_cast<apex::u32>(advance_ > 0 ? advance_ : 8);
-            const apex::u32 draw = std::min(length, room > 0 ? room : 1u);
-            drawCharRun(engine, doc.text + at, draw, codeX, lineY, kindColor(kind));
-            codeX += advance_ * static_cast<apex::i32>(draw);
-            at += length;
-        }
-
-        // Caret: one character advance per column, monospace font.
-        if (lineIndex + 1u == caretLine) {
-            const apex::u32 column = caretColumn > 0 ? caretColumn - 1u : 0u;
-            if (column >= doc.hScroll) {
-                const apex::i32 caretX =
-                    kCodeTextX + advance_ * static_cast<apex::i32>(column - doc.hScroll);
-                engine.fillRect(caretX, lineY - 2, 2, kLineHeight - 2, toColor(kCareColor));
-            }
-        }
+    ui.beginId(ui::hashId("editor.layout.buttons"), row);
+    ui::ButtonOptions action;
+    action.fontSize = 11;
+    action.paddingX = 6.0f;
+    action.item.height = 22.0f;
+    action.item.grow = 1.0f;
+    if (ui.buttonId(ui::hashId("editor.layout.save"), "Sauver layout", action)) {
+        saveLayoutFile();
     }
+    action.item.grow = 0.0f;
+    action.item.width = 74.0f;
+    if (ui.buttonId(ui::hashId("editor.layout.close"), "Fermer", action)) {
+        layoutMenuOpen_ = false;
+    }
+    ui.end();
+    ui.end();
 }
 
-void Editor::drawPanels(apex::Engine &engine) noexcept
+void Editor::onOverlay(Engine &engine) noexcept
 {
-    const apex::i32 width = static_cast<apex::i32>(engine.config().renderWidth);
-    const apex::i32 height = static_cast<apex::i32>(engine.config().renderHeight);
+    const f32 screenWidth = static_cast<f32>(engine.config().renderWidth);
+    const f32 screenHeight = static_cast<f32>(engine.config().renderHeight);
 
-    // Top bar.
-    engine.fillRect(0, 0, width, kTopBarHeight, toColor(kBarColor));
-    engine.fillRect(0, kTopBarHeight - 2, width, 2, toColor(0x2f2f3d));
-    engine.fillRect(14, 9, 12, 12, toColor(kAccent));
-    engine.drawText(34, 7, toColor(kTextColor), "Renderbud Editor", 15, true);
-    engine.drawText(190, 9, toColor(kDimColor), "|  scene + code C++  |  rendu CPU", 13,
-                    false);
+    uiTextCursor_ = 0;
+    computeLayout(screenWidth, screenHeight);
+    buildTabHits(engine);
+    rebuildHierarchyRows();
 
-    const apex::u32 fps = engine.fps();
-    char badge[32];
-    std::snprintf(badge, sizeof(badge), "%u FPS", static_cast<unsigned>(fps));
-    engine.fillRect(width - 96, 7, 82, 18, toColor(0x2b2b38));
-    engine.drawText(width - 88, 9, toColor(kOkColor), badge, 12, false);
-
-    // Left panel: live entity list.
-    const apex::i32 panelBottom = height - kStatusHeight;
-    engine.fillRect(0, kTopBarHeight, kLeftWidth, panelBottom - kTopBarHeight,
-                    toColor(kPanelColor));
-    engine.drawText(14, kTopBarHeight + 10, toColor(kDimColor), "SCENE", 12, true);
-
-    apex::World &world = engine.world();
-    const apex::u32 count = world.count();
-    apex::i32 y = kTopBarHeight + 34;
-    char line[64];
-    for (apex::u32 i = 0; i < count && y < panelBottom - 20; ++i) {
-        const apex::Vec3 position = world.positionAt(i);
-        std::snprintf(line, sizeof(line), "%s  %.1f %.1f %.1f",
-                      apex::editor::meshName(world.meshAt(i)),
-                      static_cast<double>(position.x), static_cast<double>(position.y),
-                      static_cast<double>(position.z));
-        if (y < kTopBarHeight + 34 + 20) {
-            engine.fillRect(6, y - 3, kLeftWidth - 12, 18, toColor(0x2c2c3a));
+    // Scene file hot reload in edit mode; report a broken file only once.
+    if (!core_.playing()) {
+        scene::SceneError sceneError;
+        const EditorCore::SceneReload reload = core_.pollSceneHotReload(&sceneError);
+        if (reload == EditorCore::SceneReload::Reloaded) {
+            sceneNeedsSync_ = true;
+            lastSceneReloadError_.clear();
+        } else if (reload == EditorCore::SceneReload::Failed && sceneError.message[0] != '\0') {
+            const std::string message = sceneError.message;
+            if (message != lastSceneReloadError_) {
+                lastSceneReloadError_ = message;
+                appendLog("hot reload scene: %s", message.c_str());
+            }
         }
-        engine.drawText(14, y, toColor(i < 20 ? kTextColor : kDimColor), line, 12, false);
-        y += 17;
+    }
+    syncCoreMessages();
+
+    // Resize the 3D viewport and keep a square camera before projecting the
+    // gizmo handles for this frame's input.
+    viewportWidth_ = static_cast<i32>(viewportRect_.w);
+    viewportHeight_ = static_cast<i32>(viewportRect_.h);
+    engine.setViewport(static_cast<i32>(viewportRect_.x), static_cast<i32>(viewportRect_.y),
+                       viewportWidth_, viewportHeight_);
+    engine.camera().setAspect(viewportRect_.w / (viewportRect_.h > 1.0f ? viewportRect_.h
+                                                                        : 1.0f));
+
+    handleShortcuts(engine);
+    handleRawInput(engine);
+
+    if (!core_.playing() && sceneNeedsSync_) {
+        core_.syncWorld(engine.world());
+        sceneNeedsSync_ = false;
     }
 
-    if (count > 20) {
-        std::snprintf(line, sizeof(line), "+%u autres", static_cast<unsigned>(count - 20u));
-        engine.drawText(14, y, toColor(kDimColor), line, 12, false);
+    drawRawPanels(engine);
+
+    drawToolbarUi(engine);
+    drawHierarchyFooterUi(engine);
+    ui::Rect inspectorContent;
+    if (activePanelRect(PanelId::Inspector, inspectorContent)) {
+        drawInspectorUi(engine, inspectorContent);
     }
+    drawLayoutMenuUi(engine);
 
-    // Right: the code panel.
-    drawCode(engine);
-
-    // Bottom status bar.
-    engine.fillRect(0, panelBottom, width, kStatusHeight, toColor(kBarColor));
-    engine.fillRect(0, panelBottom, width, 2, toColor(0x2f2f3d));
-
-    apex::u32 caretLine = 0;
-    apex::u32 caretColumn = 0;
-    if (gDocCount > 0) {
-        caretLineColumn(gDocs[gActive], caretLine, caretColumn);
-    }
-
-    // Three zones, left to right: caret and file, then the message, then the
-    // key hints. Each zone has its own x so the texts never overlap.
-    char leftLine[120];
-    std::snprintf(leftLine, sizeof(leftLine), "Ligne %u, Col %u  |  %.40s%s  |  %u ent.",
-                  static_cast<unsigned>(caretLine), static_cast<unsigned>(caretColumn),
-                  gDocCount > 0 ? baseName(gDocs[gActive].path) : "aucun fichier",
-                  gDocCount > 0 && gDocs[gActive].dirty ? " *" : "",
-                  static_cast<unsigned>(count));
-    engine.drawText(14, panelBottom + 8, toColor(kTextColor), leftLine, 12, false);
-
-    const char *message = "F5 : scene / build";
-    if (malformed_ > 0) {
-        message = "scene : lignes invalides";
-    } else if (gBuildMessage[0] != '\0') {
-        message = gBuildMessage;
-    } else if (status_[0] != '\0') {
-        message = status_;
-    }
-    engine.drawText(450, panelBottom + 8, toColor(kDimColor), message, 12, false);
-
-    engine.drawText(width - 330, panelBottom + 8, toColor(kDimColor),
-                    "Ctrl+S  Ctrl+O  Ctrl+Z/Y  F6  F4", 12, false);
 }
 
-void Editor::onFixedUpdate(apex::Engine &engine, apex::f32 fixedDelta) noexcept
+void Editor::onShutdown(Engine &engine) noexcept
 {
     (void)engine;
-    (void)fixedDelta;
-}
-
-void Editor::onOverlay(apex::Engine &engine) noexcept
-{
-    // Input runs here, once per frame: a click lasts one frame, a fixed step
-    // does not always run, and the caret must follow the mouse at once.
-    handleInput(engine);
-    drawPanels(engine);
-}
-
-void Editor::onShutdown(apex::Engine &engine) noexcept
-{
-    (void)engine;
-    if (gBuildThread.joinable()) {
-        gBuildThread.join();
-    }
-    for (apex::u32 i = 0; i < gDocCount; ++i) {
-        freeHistory(gDocs[i]);
-    }
+    (void)layoutStore_.set("Current", core_.layout());
+    (void)layoutStore_.saveFile(layoutPath_.c_str());
 }
 
 } // namespace
 
 int main(int argc, char **argv)
 {
-    apex::Config config;
+    Config config;
     config.title = "Renderbud Editor";
     config.width = 1280;
     config.height = 720;
-    // The overlay is GDI text on the back buffer: draw 1:1 with the window so
-    // the text stays sharp, no scaling.
     config.renderWidth = 1280;
     config.renderHeight = 720;
-    config.entityCapacity = 512;
-    // 1280x720: about 8 MiB of geometry, colour/normal atlases, commands and
-    // world, then colour 11 MiB + f32 depth 3.7 MiB + tiny FXAA row scratch
-    // (~22 MiB total), or 4 colour + 4 depth samples (~36 MiB) in MSAA 4x.
-    // 48 MiB leaves a safe margin for both.
+    config.entityCapacity = 2048;
     config.arenaBytes = 48u * 1024u * 1024u;
 
-    apex::Engine engine;
+    Engine engine;
     if (!engine.init(config)) {
         return 1;
     }
 
     Editor editor;
     for (int i = 1; i < argc; ++i) {
-        editor.openAtStart(argv[i]);
-    }
-    if (argc == 1) {
-        if (const char *scene = std::getenv("APEX_SCENE")) {
-            editor.openAtStart(scene);
+        if (endsWith(argv[i], ".apexscript")) {
+            editor.setStartupScript(argv[i]);
+        } else {
+            editor.setStartupScene(argv[i]);
         }
     }
-    if (const char *code = std::getenv("APEX_CODE")) {
-        editor.openAtStart(code);
-    }
-
     const bool ran = engine.run(editor);
     engine.shutdown();
     return ran ? 0 : 1;
