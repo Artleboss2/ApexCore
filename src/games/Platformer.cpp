@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "apex/Renderbud.h"
 #include "games/game_logic.h"
@@ -61,12 +62,12 @@ class Platformer final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override;
+    void onOverlay(apex::Engine &engine) noexcept override;
 
 private:
     void restart(apex::Engine &engine) noexcept;
+    void drawPauseMenu(apex::Engine &engine) noexcept;
     void updateCharacter(apex::Engine &engine) noexcept;
-    void resolveHorizontal() noexcept;
-    void resolveVertical() noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
 
     apex::f32 x_ = kStartX;
@@ -82,19 +83,127 @@ private:
     apex::f32 clock_ = 0.0f;
     apex::f32 bestTime_ = 0.0f;
     gamelogic::JumpAids jump_;
+    apex::physics::PhysicsWorld physics_;
+    apex::physics::CharacterController controller_;
 
-    apex::u32 body_ = apex::World::kInvalidEntity;
-    apex::u32 head_ = apex::World::kInvalidEntity;
-    apex::u32 cap_ = apex::World::kInvalidEntity;
-    apex::u32 armLeft_ = apex::World::kInvalidEntity;
-    apex::u32 armRight_ = apex::World::kInvalidEntity;
-    apex::u32 legLeft_ = apex::World::kInvalidEntity;
-    apex::u32 legRight_ = apex::World::kInvalidEntity;
+    apex::scene::PrefabLibrary prefabs_;
+    apex::Entity characterRoot_;
+    apex::Entity body_;
+    apex::Entity head_;
+    apex::Entity cap_;
+    apex::Entity armLeft_;
+    apex::Entity armRight_;
+    apex::Entity legLeft_;
+    apex::Entity legRight_;
 
-    apex::u32 coinEntity_[kCoinCount]{};
+    apex::Entity coinEntity_[kCoinCount]{};
     Coin coins_[kCoinCount]{};
     char status_[80]{};
+    bool paused_ = false;
+    bool showHelp_ = true;
 };
+
+void buildPlatformerPrefabs(apex::scene::PrefabLibrary &lib) noexcept
+{
+    using namespace apex;
+    using namespace apex::scene;
+
+    auto node = [](PrefabNode &n, const char *name, i32 parent) {
+        std::snprintf(n.name, sizeof(n.name), "%s", name);
+        n.parent = parent;
+        n.hasRender = true;
+        n.hasCollider = false;
+        n.transform = TransformComponent{};
+        n.render = RenderComponent{};
+        n.render.roughness = renderer::materialRoughness(renderer::TextureId::White);
+        n.render.metallic = renderer::materialMetallic(renderer::TextureId::White);
+    };
+
+    Prefab platform{};
+    std::snprintf(platform.name, sizeof(platform.name), "%s", "platform");
+    platform.nodeCount = 1;
+    node(platform.nodes[0], "platform", -1);
+    platform.nodes[0].render.mesh = Mesh::Box;
+    platform.nodes[0].render.color = packColor(Vec3(1.0f));
+    platform.nodes[0].hasCollider = true;
+    platform.nodes[0].collider.shape = ColliderComponent::Shape::Box;
+    platform.nodes[0].collider.halfExtents = Vec3(0.5f);
+    (void)lib.add(platform);
+
+    Prefab coin{};
+    std::snprintf(coin.name, sizeof(coin.name), "%s", "coin");
+    coin.nodeCount = 1;
+    node(coin.nodes[0], "coin", -1);
+    coin.nodes[0].render.mesh = Mesh::Cylinder;
+    coin.nodes[0].render.texture = Texture::Metal;
+    coin.nodes[0].render.color = packColor(Vec3(1.0f, 0.82f, 0.18f));
+    coin.nodes[0].render.roughness = renderer::materialRoughness(Texture::Metal);
+    coin.nodes[0].render.metallic = renderer::materialMetallic(Texture::Metal);
+    coin.nodes[0].transform.rotation.x = kPi * 0.5f;
+    coin.nodes[0].transform.scale = Vec3(0.42f, 0.10f, 0.42f);
+    (void)lib.add(coin);
+
+    Prefab goal{};
+    std::snprintf(goal.name, sizeof(goal.name), "%s", "goal");
+    goal.nodeCount = 3;
+    node(goal.nodes[0], "goal", -1);
+    goal.nodes[0].hasRender = false;
+    node(goal.nodes[1], "pole", 0);
+    goal.nodes[1].render.mesh = Mesh::Cylinder;
+    goal.nodes[1].render.color = packColor(Vec3(0.85f, 0.85f, 0.88f));
+    goal.nodes[1].transform.position = Vec3(0.0f, 1.6f, 0.1f);
+    goal.nodes[1].transform.scale = Vec3(0.16f, 3.2f, 0.16f);
+    node(goal.nodes[2], "banner", 0);
+    goal.nodes[2].render.mesh = Mesh::Box;
+    goal.nodes[2].render.color = packColor(Vec3(0.90f, 0.22f, 0.20f));
+    goal.nodes[2].transform.position = Vec3(0.7f, 2.6f, 0.1f);
+    goal.nodes[2].transform.scale = Vec3(1.3f, 0.8f, 0.08f);
+    (void)lib.add(goal);
+
+    Prefab character{};
+    std::snprintf(character.name, sizeof(character.name), "%s", "character");
+    character.nodeCount = 8;
+    node(character.nodes[0], "character", -1);
+    character.nodes[0].hasRender = false;
+    node(character.nodes[1], "body", 0);
+    character.nodes[1].render.mesh = Mesh::Box;
+    character.nodes[1].render.color = packColor(Vec3(0.18f, 0.36f, 0.78f));
+    character.nodes[1].transform.scale = Vec3(0.78f, 0.70f, 0.62f);
+    node(character.nodes[2], "head", 0);
+    character.nodes[2].render.mesh = Mesh::Box;
+    character.nodes[2].render.texture = Texture::Wood;
+    character.nodes[2].render.color = packColor(Vec3(1.0f, 0.84f, 0.68f));
+    character.nodes[2].render.roughness = renderer::materialRoughness(Texture::Wood);
+    character.nodes[2].render.metallic = renderer::materialMetallic(Texture::Wood);
+    character.nodes[2].transform.position = Vec3(0.0f, 0.62f, 0.0f);
+    character.nodes[2].transform.scale = Vec3(0.58f, 0.52f, 0.55f);
+    node(character.nodes[3], "cap", 0);
+    character.nodes[3].render.mesh = Mesh::Box;
+    character.nodes[3].render.color = packColor(Vec3(0.86f, 0.20f, 0.18f));
+    character.nodes[3].transform.position = Vec3(0.0f, 0.93f, 0.0f);
+    character.nodes[3].transform.scale = Vec3(0.64f, 0.16f, 0.60f);
+    node(character.nodes[4], "armLeft", 0);
+    character.nodes[4].render.mesh = Mesh::Box;
+    character.nodes[4].render.color = packColor(Vec3(1.0f, 0.84f, 0.68f));
+    character.nodes[4].transform.position = Vec3(-0.50f, -0.02f, 0.0f);
+    character.nodes[4].transform.scale = Vec3(0.18f, 0.52f, 0.45f);
+    node(character.nodes[5], "armRight", 0);
+    character.nodes[5].render.mesh = Mesh::Box;
+    character.nodes[5].render.color = packColor(Vec3(1.0f, 0.84f, 0.68f));
+    character.nodes[5].transform.position = Vec3(0.50f, -0.02f, 0.0f);
+    character.nodes[5].transform.scale = Vec3(0.18f, 0.52f, 0.45f);
+    node(character.nodes[6], "legLeft", 0);
+    character.nodes[6].render.mesh = Mesh::Box;
+    character.nodes[6].render.color = packColor(Vec3(0.22f, 0.26f, 0.42f));
+    character.nodes[6].transform.position = Vec3(-0.20f, -0.68f, 0.0f);
+    character.nodes[6].transform.scale = Vec3(0.28f, 0.55f, 0.55f);
+    node(character.nodes[7], "legRight", 0);
+    character.nodes[7].render.mesh = Mesh::Box;
+    character.nodes[7].render.color = packColor(Vec3(0.22f, 0.26f, 0.42f));
+    character.nodes[7].transform.position = Vec3(0.20f, -0.68f, 0.0f);
+    character.nodes[7].transform.scale = Vec3(0.28f, 0.55f, 0.55f);
+    (void)lib.add(character);
+}
 
 void Platformer::onStart(apex::Engine &engine) noexcept
 {
@@ -102,64 +211,90 @@ void Platformer::onStart(apex::Engine &engine) noexcept
     engine.camera().setOrthographic(7.0f);
 
     apex::World &world = engine.world();
+    prefabs_.clear();
+    buildPlatformerPrefabs(prefabs_);
 
-    // Level: grass ground, brick platforms.
+    // Level: grass ground, brick platforms, instantiated from a prefab with
+    // per-instance transform, texture and colour overrides.
     for (apex::u32 i = 0; i < kSolidCount; ++i) {
         const Solid &solid = kSolids[i];
-        const apex::u32 index = world.spawn(
-            apex::Mesh::Box, apex::Vec3(solid.x, solid.y, 0.0f),
-            apex::Vec3(solid.sx, solid.sy, 1.6f));
-        if (index == apex::World::kInvalidEntity) {
-            break;
+        const apex::Texture texture = i == 0 ? apex::Texture::Grass : apex::Texture::Brick;
+        apex::scene::PrefabOverride ov;
+        ov.node = 0;
+        ov.fields = apex::scene::kOverridePosition | apex::scene::kOverrideScale |
+                    apex::scene::kOverrideTexture | apex::scene::kOverrideColor |
+                    apex::scene::kOverrideMaterial;
+        ov.transform.position = apex::Vec3(solid.x, solid.y, 0.0f);
+        ov.transform.scale = apex::Vec3(solid.sx, solid.sy, 1.6f);
+        ov.render.texture = texture;
+        ov.render.color = apex::packColor(i == 0 ? apex::Vec3(0.85f, 0.95f, 0.85f)
+                                                 : apex::Vec3(1.0f, 1.0f, 1.0f));
+        ov.render.roughness = apex::renderer::materialRoughness(texture);
+        ov.render.metallic = apex::renderer::materialMetallic(texture);
+        const apex::Entity platform = prefabs_.instantiate(world, "platform", apex::Entity::invalid(),
+                                                           &ov, 1u);
+        if (apex::scene::ColliderComponent *collider = world.colliderAt(platform)) {
+            collider->halfExtents = apex::Vec3(solid.sx * 0.5f, solid.sy * 0.5f, 0.8f);
         }
-        world.setTexture(index, i == 0 ? apex::Texture::Grass : apex::Texture::Brick);
-        world.setColor(index, i == 0 ? apex::Vec3(0.85f, 0.95f, 0.85f)
-                                     : apex::Vec3(1.0f, 1.0f, 1.0f));
     }
+
+    // Physics: one static box collider per solid and a box character controller
+    // in the gameplay plane z = 0. The visual character stays at z = 0.9.
+    (void)physics_.init();
+    for (apex::u32 i = 0; i < kSolidCount; ++i) {
+        const Solid &solid = kSolids[i];
+        apex::physics::BodyDesc desc;
+        desc.type = apex::physics::BodyType::Static;
+        desc.shape = apex::physics::Shape::box(
+            apex::Vec3(solid.sx * 0.5f, solid.sy * 0.5f, 0.8f));
+        desc.position = apex::Vec3(solid.x, solid.y, 0.0f);
+        desc.friction = 0.8f;
+        (void)physics_.addBody(desc);
+    }
+    controller_.setBox(apex::Vec3(kHalfWidth, kHalfHeight, 0.8f));
+    controller_.setPosition(apex::Vec3(kStartX, 1.2f, 0.0f));
 
     // Coins: thin cylinders facing the camera (axis along Z).
     for (apex::u32 i = 0; i < kCoinCount; ++i) {
         coins_[i] = kCoinLayout[i];
-        coinEntity_[i] = world.spawn(apex::Mesh::Cylinder,
-                                     apex::Vec3(coins_[i].x, coins_[i].y, 0.7f),
-                                     apex::Vec3(0.42f, 0.10f, 0.42f));
-        world.setTexture(coinEntity_[i], apex::Texture::Metal);
-        world.setColor(coinEntity_[i], apex::Vec3(1.0f, 0.82f, 0.18f));
-        world.setRotationX(coinEntity_[i], apex::kPi * 0.5f);
+        apex::scene::PrefabOverride ov;
+        ov.node = 0;
+        ov.fields = apex::scene::kOverridePosition;
+        ov.transform.position = apex::Vec3(coins_[i].x, coins_[i].y, 0.7f);
+        coinEntity_[i] = prefabs_.instantiate(world, "coin", apex::Entity::invalid(), &ov, 1u);
     }
 
-    // Goal flag: pole plus banner.
-    const apex::u32 pole = world.spawn(apex::Mesh::Cylinder,
-                                       apex::Vec3(86.0f, 1.6f, 0.1f),
-                                       apex::Vec3(0.16f, 3.2f, 0.16f));
-    world.setColor(pole, apex::Vec3(0.85f, 0.85f, 0.88f));
-    const apex::u32 banner = world.spawn(apex::Mesh::Box,
-                                         apex::Vec3(86.7f, 2.6f, 0.1f),
-                                         apex::Vec3(1.3f, 0.8f, 0.08f));
-    world.setColor(banner, apex::Vec3(0.90f, 0.22f, 0.20f));
+    // Goal flag: pole plus banner, two children of one prefab root.
+    {
+        apex::scene::PrefabOverride ov;
+        ov.node = 0;
+        ov.fields = apex::scene::kOverridePosition;
+        ov.transform.position = apex::Vec3(86.0f, 0.0f, 0.0f);
+        (void)prefabs_.instantiate(world, "goal", apex::Entity::invalid(), &ov, 1u);
+    }
 
-    // Character, built from seven boxes.
-    body_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_, y_, 0.9f), apex::Vec3(0.78f, 0.70f, 0.62f));
-    world.setColor(body_, apex::Vec3(0.18f, 0.36f, 0.78f));
-    head_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_, y_ + 0.62f, 0.9f), apex::Vec3(0.58f, 0.52f, 0.55f));
-    world.setTexture(head_, apex::Texture::Wood);
-    world.setColor(head_, apex::Vec3(1.0f, 0.84f, 0.68f));
-    cap_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_, y_ + 0.93f, 0.9f), apex::Vec3(0.64f, 0.16f, 0.60f));
-    world.setColor(cap_, apex::Vec3(0.86f, 0.20f, 0.18f));
-    armLeft_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_ - 0.50f, y_ - 0.02f, 0.9f),
-                           apex::Vec3(0.18f, 0.52f, 0.45f));
-    world.setColor(armLeft_, apex::Vec3(1.0f, 0.84f, 0.68f));
-    armRight_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_ + 0.50f, y_ - 0.02f, 0.9f),
-                            apex::Vec3(0.18f, 0.52f, 0.45f));
-    world.setColor(armRight_, apex::Vec3(1.0f, 0.84f, 0.68f));
-    legLeft_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_ - 0.20f, y_ - 0.68f, 0.9f),
-                           apex::Vec3(0.28f, 0.55f, 0.55f));
-    world.setColor(legLeft_, apex::Vec3(0.22f, 0.26f, 0.42f));
-    legRight_ = world.spawn(apex::Mesh::Box, apex::Vec3(x_ + 0.20f, y_ - 0.68f, 0.9f),
-                            apex::Vec3(0.28f, 0.55f, 0.55f));
-    world.setColor(legRight_, apex::Vec3(0.22f, 0.26f, 0.42f));
+    // Character: one root plus seven child boxes, all from the character prefab.
+    {
+        apex::scene::PrefabOverride ov;
+        ov.node = 0;
+        ov.fields = apex::scene::kOverridePosition;
+        ov.transform.position = apex::Vec3(x_, y_, 0.9f);
+        apex::Entity nodes[8]{};
+        characterRoot_ = prefabs_.instantiate(world, "character", apex::Entity::invalid(), &ov, 1u,
+                                              nodes, 8u);
+        body_ = nodes[1];
+        head_ = nodes[2];
+        cap_ = nodes[3];
+        armLeft_ = nodes[4];
+        armRight_ = nodes[5];
+        legLeft_ = nodes[6];
+        legRight_ = nodes[7];
+    }
 
     restart(engine);
+    if (std::getenv("APEX_UI_PAUSE") != nullptr) {
+        paused_ = true;
+    }
 }
 
 void Platformer::restart(apex::Engine &engine) noexcept
@@ -169,6 +304,7 @@ void Platformer::restart(apex::Engine &engine) noexcept
     velocityX_ = 0.0f;
     velocityY_ = 0.0f;
     onGround_ = false;
+    controller_.setPosition(apex::Vec3(x_, y_, 0.0f));
     won_ = false;
     collected_ = 0;
     jumps_ = 0;
@@ -178,47 +314,12 @@ void Platformer::restart(apex::Engine &engine) noexcept
     cameraX_ = x_;
 
     apex::World &world = engine.world();
+    world.setPosition(characterRoot_, apex::Vec3(x_, y_, 0.9f));
     for (apex::u32 i = 0; i < kCoinCount; ++i) {
         coins_[i].taken = false;
-        if (coinEntity_[i] != apex::World::kInvalidEntity) {
+        if (coinEntity_[i].valid()) {
             world.setPosition(coinEntity_[i], apex::Vec3(coins_[i].x, coins_[i].y, 0.7f));
             world.setScale(coinEntity_[i], apex::Vec3(0.42f, 0.10f, 0.42f));
-        }
-    }
-}
-
-void Platformer::resolveHorizontal() noexcept
-{
-    for (apex::u32 i = 0; i < kSolidCount; ++i) {
-        const Solid &solid = kSolids[i];
-        const apex::f32 dx = kHalfWidth + solid.sx * 0.5f;
-        const apex::f32 dy = kHalfHeight + solid.sy * 0.5f;
-        if (std::fabs(x_ - solid.x) < dx && std::fabs(y_ - solid.y) < dy) {
-            if (velocityX_ > 0.0f) {
-                x_ = solid.x - dx;
-            } else if (velocityX_ < 0.0f) {
-                x_ = solid.x + dx;
-            }
-            velocityX_ = 0.0f;
-        }
-    }
-}
-
-void Platformer::resolveVertical() noexcept
-{
-    onGround_ = false;
-    for (apex::u32 i = 0; i < kSolidCount; ++i) {
-        const Solid &solid = kSolids[i];
-        const apex::f32 dx = kHalfWidth + solid.sx * 0.5f;
-        const apex::f32 dy = kHalfHeight + solid.sy * 0.5f;
-        if (std::fabs(x_ - solid.x) < dx && std::fabs(y_ - solid.y) < dy) {
-            if (velocityY_ <= 0.0f) {
-                y_ = solid.y + dy;
-                onGround_ = true;
-            } else {
-                y_ = solid.y - dy;
-            }
-            velocityY_ = 0.0f;
         }
     }
 }
@@ -230,13 +331,7 @@ void Platformer::updateCharacter(apex::Engine &engine) noexcept
     // Legs swing while running, arms follow: a cheap run cycle made of rotation.
     const apex::f32 swing = std::sin(runTime_ * 12.0f) * (onGround_ ? 0.55f : 0.15f);
 
-    world.setPosition(body_, apex::Vec3(x_, y_, 0.9f));
-    world.setPosition(head_, apex::Vec3(x_, y_ + 0.62f, 0.9f));
-    world.setPosition(cap_, apex::Vec3(x_, y_ + 0.93f, 0.9f));
-    world.setPosition(armLeft_, apex::Vec3(x_ - 0.50f, y_ - 0.02f, 0.9f));
-    world.setPosition(armRight_, apex::Vec3(x_ + 0.50f, y_ - 0.02f, 0.9f));
-    world.setPosition(legLeft_, apex::Vec3(x_ - 0.20f, y_ - 0.68f, 0.9f));
-    world.setPosition(legRight_, apex::Vec3(x_ + 0.20f, y_ - 0.68f, 0.9f));
+    world.setPosition(characterRoot_, apex::Vec3(x_, y_, 0.9f));
 
     world.setRotationX(armLeft_, swing);
     world.setRotationX(armRight_, -swing);
@@ -254,8 +349,82 @@ void Platformer::updateStatus(apex::Engine &engine) noexcept
     engine.setStatus(status_);
 }
 
+void Platformer::drawPauseMenu(apex::Engine &engine) noexcept
+{
+    apex::ui::Context &ui = engine.ui();
+    const apex::ui::Theme &th = ui.theme();
+
+    apex::ui::PanelOptions screen;
+    screen.item.width = ui.width();
+    screen.item.height = ui.height();
+    screen.direction = apex::ui::Dir::Column;
+    screen.align = apex::ui::Align::Center;
+    screen.justify = apex::ui::Justify::Center;
+    screen.background = apex::ui::Color::rgb(0x05070c, 150);
+    ui.beginId(apex::ui::hashId("platformer.pause.screen"), screen);
+
+    apex::ui::PanelOptions card;
+    card.item.width = 380.0f;
+    card.padding = 18.0f;
+    card.gap = 10.0f;
+    card.radius = 10.0f;
+    card.background = th.panelBg;
+    card.border = th.panelBorder;
+    card.borderWidth = 1.0f;
+    ui.beginId(apex::ui::hashId("platformer.pause.card"), card);
+
+    apex::ui::LabelOptions title;
+    title.fontSize = 26;
+    title.bold = true;
+    title.align = apex::ui::Align::Center;
+    ui.label("PAUSE", title);
+    apex::ui::LabelOptions sub;
+    sub.color = th.textDim;
+    sub.align = apex::ui::Align::Center;
+    ui.label("ApexPlatformer", sub);
+
+    apex::ui::ButtonOptions primary;
+    primary.primary = true;
+    if (ui.buttonId(apex::ui::hashId("platformer.pause.resume"), "Reprendre", primary)) {
+        paused_ = false;
+    }
+    if (ui.buttonId(apex::ui::hashId("platformer.pause.restart"), "Recommencer")) {
+        paused_ = false;
+        restart(engine);
+    }
+    apex::ui::CheckboxOptions co;
+    co.id = apex::ui::hashId("platformer.pause.help");
+    (void)ui.checkbox("Afficher les commandes", showHelp_, co);
+    if (showHelp_) {
+        apex::ui::LabelOptions hint;
+        hint.fontSize = 12;
+        hint.color = th.textDim;
+        hint.align = apex::ui::Align::Center;
+        ui.label("A/D courir  Espace sauter  R relancer", hint);
+    }
+    if (ui.buttonId(apex::ui::hashId("platformer.pause.quit"), "Quitter")) {
+        engine.quit();
+    }
+    ui.end();
+    ui.end();
+}
+
+void Platformer::onOverlay(apex::Engine &engine) noexcept
+{
+    apex::ui::Context &ui = engine.ui();
+    if (ui.keyPressed(0x1B)) {
+        paused_ = !paused_;
+    }
+    if (paused_) {
+        drawPauseMenu(engine);
+    }
+}
+
 void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 {
+    if (paused_) {
+        return;
+    }
     apex::World &world = engine.world();
 
     if (engine.isKeyDown(apex::Key::R)) {
@@ -284,10 +453,13 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     const apex::f32 gravityScale = (velocityY_ > 0.0f && !spaceDown) ? kJumpCutGravity : 1.0f;
     velocityY_ -= kGravity * gravityScale * dt;
 
-    x_ += velocityX_ * dt;
-    resolveHorizontal();
-    y_ += velocityY_ * dt;
-    resolveVertical();
+    controller_.move(physics_, apex::Vec3(velocityX_ * dt, velocityY_ * dt, 0.0f));
+    x_ = controller_.position.x;
+    y_ = controller_.position.y;
+    onGround_ = controller_.onGround;
+    if (onGround_ && velocityY_ < 0.0f) {
+        velocityY_ = 0.0f;
+    }
 
     runTime_ += std::fabs(velocityX_) * dt;
 
@@ -296,10 +468,11 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         y_ = 1.2f;
         velocityX_ = 0.0f;
         velocityY_ = 0.0f;
+        controller_.setPosition(apex::Vec3(x_, y_, 0.0f));
     }
 
     for (apex::u32 i = 0; i < kCoinCount; ++i) {
-        if (coins_[i].taken || coinEntity_[i] == apex::World::kInvalidEntity) {
+        if (coins_[i].taken || !coinEntity_[i].valid()) {
             continue;
         }
         if (std::fabs(x_ - coins_[i].x) < 0.85f && std::fabs(y_ - coins_[i].y) < 0.9f) {
