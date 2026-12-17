@@ -48,6 +48,7 @@
 #include "core/types.h"
 #include "core/world.h"
 #include "physics/character.h"
+#include "physics/deformation.h"
 #include "physics/physics_world.h"
 #include "physics/scene_bridge.h"
 #include "renderer/mesh.h"
