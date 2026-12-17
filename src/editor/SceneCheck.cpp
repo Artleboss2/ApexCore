@@ -82,15 +82,22 @@ int main(int argc, char **argv)
                     static_cast<unsigned>(stats.malformed));
 
         for (apex::u32 i = 0; i < world.count(); ++i) {
-            const apex::Vec3 position = world.positionAt(i);
-            const apex::Vec3 scale = world.scaleAt(i);
-            std::printf("  %2u  %-8s %-8s pos %6.2f %6.2f %6.2f   size %6.2f %6.2f %6.2f\n",
+            if (!world.isAlive(i)) {
+                continue;
+            }
+            const apex::Entity entity = world.entityAt(i);
+            const apex::Vec3 position = world.worldPosition(entity);
+            const apex::Vec3 scale = world.localScale(entity);
+            const apex::Entity parent = world.parentOf(entity);
+            std::printf("  %2u  %-8s %-8s pos %6.2f %6.2f %6.2f   size %6.2f %6.2f %6.2f%s%.16s\n",
                         static_cast<unsigned>(i),
                         apex::editor::meshName(world.meshAt(i)),
                         apex::editor::textureName(world.textureAt(i)),
                         static_cast<double>(position.x), static_cast<double>(position.y),
                         static_cast<double>(position.z), static_cast<double>(scale.x),
-                        static_cast<double>(scale.y), static_cast<double>(scale.z));
+                        static_cast<double>(scale.y), static_cast<double>(scale.z),
+                        parent.valid() ? "  parent " : "  ",
+                        world.nameOf(entity));
         }
 
         if (stats.entities == 0 || stats.malformed > 0) {
