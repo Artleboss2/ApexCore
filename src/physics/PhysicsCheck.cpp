@@ -10,6 +10,7 @@
 #include "animation/ragdoll.h"
 #include "animation/skeleton.h"
 #include "physics/character.h"
+#include "physics/deformation.h"
 #include "physics/physics_world.h"
 
 namespace {
@@ -472,23 +473,151 @@ void testCharacter() noexcept
     check(climber.position.x > 1.2f, "character climbs step");
     check(maxY > 1.15f, "character rises on step");
 
-    // A dynamic crate blocks the character too: the hero cannot walk through it.
+    // Weight: a one-tonne car blocks the hero, a 10 kg crate is pushed away.
+    // Gravity is off for the pushed bodies so this tests the weight response,
+    // not the ground contact of a resting box.
+    PhysicsConfig pushConfig;
+    pushConfig.gravity = Vec3(0.0f, 0.0f, 0.0f);
     PhysicsWorld crateWorld;
-    (void)crateWorld.init();
+    (void)crateWorld.init(pushConfig);
     (void)crateWorld.addBody(staticBox(Vec3(20.0f, 0.5f, 20.0f), Vec3(0.0f, -0.5f, 0.0f)));
-    BodyDesc crateDesc;
-    crateDesc.type = BodyType::Dynamic;
-    crateDesc.shape = Shape::box(Vec3(0.4f, 0.4f, 0.4f));
-    crateDesc.position = Vec3(1.2f, 0.4f, 0.0f);
-    crateDesc.mass = 4.0f;
-    (void)crateWorld.addBody(crateDesc);
+    BodyDesc carDesc;
+    carDesc.type = BodyType::Dynamic;
+    carDesc.shape = Shape::box(Vec3(0.4f, 0.4f, 0.4f));
+    carDesc.position = Vec3(1.2f, 0.8f, 0.0f);
+    carDesc.mass = kMassCarKg;
+    const BodyId carId = crateWorld.addBody(carDesc);
     CharacterController blocked;
     blocked.setCapsule(0.4f, 0.6f);
     blocked.setPosition(Vec3(0.0f, 1.0f, 0.0f));
     for (int i = 0; i < 90; ++i) {
         blocked.step(crateWorld, Vec3(4.0f, 0.0f, 0.0f), false, 1.0f / 60.0f);
+        crateWorld.step(1.0f / 60.0f);
     }
-    check(blocked.position.x < 0.8f, "character stops at a dynamic crate");
+    check(blocked.position.x < 0.8f, "character stops at a one-tonne car");
+    const Body *carBody = crateWorld.body(carId);
+    check(carBody != nullptr && carBody->position.x < 1.30f, "the car barely moves when pushed");
+
+    PhysicsWorld lightWorld;
+    (void)lightWorld.init(pushConfig);
+    (void)lightWorld.addBody(staticBox(Vec3(20.0f, 0.5f, 20.0f), Vec3(0.0f, -0.5f, 0.0f)));
+    BodyDesc crateDesc;
+    crateDesc.type = BodyType::Dynamic;
+    crateDesc.shape = Shape::box(Vec3(0.4f, 0.4f, 0.4f));
+    crateDesc.position = Vec3(1.2f, 0.8f, 0.0f);
+    crateDesc.mass = kMassCrateKg;
+    const BodyId crateId = lightWorld.addBody(crateDesc);
+    CharacterController pusher;
+    pusher.setCapsule(0.4f, 0.6f);
+    pusher.mass = kMassCharacterKg;
+    pusher.setPosition(Vec3(0.0f, 1.0f, 0.0f));
+    for (int i = 0; i < 90; ++i) {
+        pusher.step(lightWorld, Vec3(4.0f, 0.0f, 0.0f), false, 1.0f / 60.0f);
+        lightWorld.step(1.0f / 60.0f);
+    }
+    const Body *crateBody = lightWorld.body(crateId);
+    check(crateBody != nullptr && crateBody->position.x > 1.45f,
+          "character pushes a 10 kg crate");
+    check(pusher.position.x > 0.75f, "character walks forward while pushing the crate");
+}
+
+void testWeightAndDeformation() noexcept
+{
+    // Weight is mass in kg: the solver applies inverse mass, so a light crate
+    // flies away from a one-tonne car hit at the same speed.
+    PhysicsWorld world;
+    PhysicsConfig config;
+    config.gravity = Vec3(0.0f, 0.0f, 0.0f);
+    (void)world.init(config);
+    BodyDesc light = dynamicBox(Vec3(0.5f, 0.5f, 0.5f), Vec3(-2.0f, 0.0f, 0.0f));
+    light.mass = kMassCrateKg;
+    light.linearVelocity = Vec3(5.0f, 0.0f, 0.0f);
+    BodyDesc heavy = dynamicBox(Vec3(0.5f, 0.5f, 0.5f), Vec3(2.0f, 0.0f, 0.0f));
+    heavy.mass = kMassCarKg;
+    const BodyId lightId = world.addBody(light);
+    const BodyId heavyId = world.addBody(heavy);
+    check(near(world.bodyMass(lightId), kMassCrateKg, 1e-3f) &&
+              near(world.bodyMass(heavyId), kMassCarKg, 1e-3f),
+          "weight: body mass is stored in kg");
+    check(world.setBodyMass(lightId, 20.0f) && near(world.bodyMass(lightId), 20.0f, 1e-3f),
+          "weight: setBodyMass changes the mass");
+    (void)world.setBodyMass(lightId, kMassCrateKg);
+    for (int i = 0; i < 120; ++i) {
+        world.step(1.0f / 60.0f);
+    }
+    const Body *lightBody = world.body(lightId);
+    const Body *heavyBody = world.body(heavyId);
+    check(lightBody != nullptr && heavyBody != nullptr && heavyBody->linearVelocity.x < 0.2f,
+          "weight: the one-tonne car barely reacts to a 10 kg crate");
+    check(lightBody != nullptr && lightBody->linearVelocity.x < 0.2f,
+          "weight: the light crate loses its speed instead of moving the car");
+
+    // Deformation: speed picks whether it marks, energy/hardness picks scratch,
+    // bump or dent.
+    SurfaceMaterial steel;
+    DeformationImpact impact;
+    impact.mass = kMassCrateKg;
+    impact.radius = 0.12f;
+    impact.speed = 0.3f;
+    check(!evaluateImpact(impact, steel).deformed, "deformation: slow touch leaves no mark");
+    impact.speed = 1.0f; // 5 J -> scratch
+    const DeformationResult scratch = evaluateImpact(impact, steel);
+    check(scratch.deformed && scratch.type == DeformationType::Scratch && scratch.depth > 0.0f &&
+              scratch.radius > 0.0f,
+          "deformation: grazing hit makes a scratch");
+    impact.speed = 1.4f; // 9.8 J -> bump
+    const DeformationResult bump = evaluateImpact(impact, steel);
+    check(bump.deformed && bump.type == DeformationType::Bump && bump.depth > scratch.depth,
+          "deformation: medium hit makes a bump");
+    impact.mass = kMassCarKg;
+    impact.speed = 1.0f; // 500 J -> dent
+    const DeformationResult dent = evaluateImpact(impact, steel);
+    check(dent.deformed && dent.type == DeformationType::Dent && dent.depth > bump.depth,
+          "deformation: one-tonne impact makes a dent");
+    SurfaceMaterial soft;
+    soft.hardness = 0.4f;
+    impact.mass = kMassCrateKg;
+    impact.speed = 1.4f;
+    const DeformationResult softBump = evaluateImpact(impact, soft);
+    check(softBump.severity > bump.severity,
+          "deformation: a soft surface deforms more than steel");
+
+    // Attached to a world: a crate dropped on the ground records marks on both
+    // bodies, damage grows, and the per-body mark cap holds.
+    PhysicsWorld dropWorld;
+    (void)dropWorld.init();
+    DeformationSystem deformation;
+    deformation.init();
+    dropWorld.setDeformation(&deformation);
+    const BodyId ground = dropWorld.addBody(staticBox(Vec3(10.0f, 0.5f, 10.0f), Vec3(0.0f, -0.5f, 0.0f)));
+    BodyDesc box = dynamicBox(Vec3(0.4f, 0.4f, 0.4f), Vec3(0.0f, 3.0f, 0.0f));
+    box.mass = kMassCrateKg;
+    const BodyId falling = dropWorld.addBody(box);
+    for (int i = 0; i < 180; ++i) {
+        dropWorld.step(1.0f / 60.0f);
+    }
+    check(deformation.markCount(falling) > 0u && deformation.marks(falling) != nullptr,
+          "deformation: dropped crate records marks");
+    check(deformation.markCount(ground) > 0u, "deformation: the ground is marked too");
+    check(deformation.damage(falling) > 0.0f, "deformation: damage accumulates");
+    if (deformation.marks(falling) != nullptr && !deformation.marks(falling)->empty()) {
+        const DeformationMark &mark = deformation.marks(falling)->front();
+        check(mark.depth > 0.0f && mark.radius > 0.0f && mark.severity > 0.0f,
+              "deformation: mark has depth, radius and severity");
+    }
+    dropWorld.setDeformation(nullptr);
+    dropWorld.removeBody(falling);
+
+    DeformationConfig capped;
+    capped.maxMarksPerBody = 2u;
+    DeformationSystem cappedSystem;
+    cappedSystem.init(capped);
+    for (int i = 0; i < 5; ++i) {
+        (void)cappedSystem.apply(7u, impact, steel);
+    }
+    check(cappedSystem.markCount(7u) == 2u, "deformation: per-body mark cap is enforced");
+    cappedSystem.removeBody(7u);
+    check(cappedSystem.markCount(7u) == 0u, "deformation: removeBody clears marks");
 }
 
 void testRaycasts() noexcept
@@ -1045,6 +1174,7 @@ int main()
     testDeterminism();
     testConstraints();
     testCharacter();
+    testWeightAndDeformation();
     testRaycasts();
     testTriggers();
     testRamp();
