@@ -21,8 +21,12 @@ namespace {
 // Baked meshes take about 1 400 vertices. The rest of the two arrays is the
 // patch cache: 14 900 vertices is 51 patches of 16x16, the index side carries
 // one shared topology per resolution.
-constexpr u32 kMaxVertices = 16384;
-constexpr u32 kMaxIndices = 49152;
+constexpr u32 kMaxPatchVertices = 16384;
+constexpr u32 kMaxPatchIndices = 49152;
+constexpr u32 kMaxRuntimeVertices = 16384;
+constexpr u32 kMaxRuntimeIndices = 49152;
+constexpr u32 kMaxVertices = kMaxPatchVertices + kMaxRuntimeVertices;
+constexpr u32 kMaxIndices = kMaxPatchIndices + kMaxRuntimeIndices;
 
 struct Builder {
     Vertex *vertices;
@@ -694,14 +698,23 @@ f32 materialNormalStrength(TextureId texture) noexcept
 
 bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
 {
-    geometry.vertices = arena.allocateArray<Vertex>(kMaxVertices);
-    geometry.indices = arena.allocateArray<u32>(kMaxIndices);
-    if (geometry.vertices == nullptr || geometry.indices == nullptr) {
+    Vertex *vertices = arena.allocateArray<Vertex>(kMaxVertices);
+    u32 *indices = arena.allocateArray<u32>(kMaxIndices);
+    if (vertices == nullptr || indices == nullptr) {
         return false;
     }
 
+    geometry = Geometry{};
+    geometry.vertices = vertices;
+    geometry.indices = indices;
     geometry.vertexCapacity = kMaxVertices;
     geometry.indexCapacity = kMaxIndices;
+    geometry.patchVertexCapacity = kMaxPatchVertices;
+    geometry.patchIndexCapacity = kMaxPatchIndices;
+    geometry.runtimeVertexBase = kMaxPatchVertices;
+    geometry.runtimeVertexCapacity = kMaxRuntimeVertices;
+    geometry.runtimeIndexBase = kMaxPatchIndices;
+    geometry.runtimeIndexCapacity = kMaxRuntimeIndices;
 
     Builder b{geometry.vertices, geometry.indices};
     buildBox(b, geometry.meshes[static_cast<u32>(MeshId::Box)]);
