@@ -41,7 +41,7 @@ namespace {
 class Parser {
 public:
     Parser(const char *text, usize length, AssetError *error, const char *file) noexcept
-        : begin_(text), cursor_(text), end_(text + length), error_(error), file_(file)
+        : cursor_(text), end_(text + length), error_(error), file_(file)
     {
     }
 
@@ -59,7 +59,6 @@ public:
     }
 
 private:
-    const char *begin_;
     const char *cursor_;
     const char *end_;
     AssetError *error_;
