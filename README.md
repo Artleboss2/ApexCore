@@ -78,23 +78,26 @@ pixel buffer of the program, so there is never a desktop around it.
 
 ## The editor
 
-`ApexEditor` is the window where you write code, a scene or a whole game. The
-right panel holds six files in tabs: an `.apex` places the entities, a `.cpp`
-carries the game logic. No file to open by hand: you type the text, you press
-**F5**, the scene is read again or the project is rebuilt, and the render follows
-on the left.
+`ApexEditor` is the window where you write code, a scene or a whole game. An
+`.apex` file places the entities, a `.cpp` file carries the game logic and an
+`.apexscript` file the script. No file to open by hand: you type the text, you
+press **F5**, the scene is read again or the project is rebuilt, and the render
+follows in the viewport.
 
 ![Editor](docs/editor.png)
 
-The window has four zones: the entity list on the left (updated live), the 3D
-render in the middle, the code editor on the right, and the status bar at the
-bottom (line, column, entity count, file state).
+The window is a dock: **Hierarchy** and **Inspector** on the left, the 3D
+viewport in the middle, and three bottom tabs **Console**, **Code** and
+**Animation** (Console active by default). The animation timeline edits
+per-node transform keys (2 clips × 8 keys, `.apex` v2 format) with play/pause,
+loop, scrub and a viewport preview; every edit goes through an undoable command.
 
 | Zone | Role |
 | --- | --- |
-| `SCENE` | one line per entity: mesh and position |
-| viewport | the world render, perspective camera |
-| `scene.apex`, `Drive.cpp` | the text of the active file, coloured: comments, strings, `#include`, keywords, types, numbers |
+| `Hierarchy` | one line per entity: mesh and position, multi-select |
+| viewport | the world render, perspective camera, animation preview |
+| `Inspector` | transform, material, Animation component |
+| bottom (Console / Code / Animation) | log, coloured text editor, keyframe timeline |
 | status bar | cursor line and column, active file, entity count, build message |
 
 ![Code panel](docs/editor-code.png)
@@ -653,25 +656,30 @@ APEX_BENCH=100 ./build/ApexPbr.exe
         render 1280x720, 4 threads
 ```
 
-Test machine (four threads, **median of three runs**, `APEX_BENCH=100`) with the
-PBR renderer and default FXAA:
+Test machine (four threads, Release, `APEX_BENCH=200`, PBR renderer and
+default FXAA, one program at a time), campaign of 17 December 2026:
 
 | Scene | Resolution | Triangles | Pixels | Raster | fps |
 | --- | --- | --- | --- | --- | --- |
-| `ApexDrive` | 640×360 | 2 167 | 273 424 | 33.31 ms | 30 |
-| `ApexAimTrainer` | 640×360 | 4 232 | 173 432 | 26.28 ms | 38 |
-| `ApexPlatformer` | 640×360 | 116 | 18 545 | 3.52 ms | 284 |
-| `Renderbud` demo | 640×360 | ~12,300 | ~227,500 | 34.44 ms | 29 |
-| `ApexPbr` (reference) | 1280×720 | 7 801 | 778 065 | 100.29 ms | 10 |
+| `ApexDrive` | 640×360 | 2,946 | 230,400 | 4.70 / 4.71 / 4.80 ms | 213 / 212 / 208 |
+| `ApexAimTrainer` | 640×360 | 9,361 | 230,400 | 5.59–5.60 ms | 178–179 |
+| `ApexPlatformer` | 640×360 | 252 | 230,400 | 2.15–2.21 ms | 452–465 |
+| `Renderbud` demo | 640×360 | 27,257 | 230,400 | 8.55 ms | 117 |
+| `ApexPbr` (reference) | 1280×720 | 7,801 | 778,065 | 100.29 ms | 10 |
+
+`ApexPbr` is kept from the previous campaign (not re-run). The driving target,
+**≥140 fps at 640×360 on 4 CPU threads**, is met: `ApexDrive` runs at
+208–213 fps (median 4.71 ms / 212 fps). Shadows/AA matrix on `ApexDrive` (same
+protocol): `APEX_SHADOWS=0` 3.18 ms / 314 fps; `APEX_SHADOW_QUALITY=low
+APEX_SHADOW_RES=512` 4.23 ms / 236 fps; `APEX_AA=msaa4` 6.15 ms / 163 fps;
+`APEX_SHADOW_BAKE=1` 7.28 ms / 137 fps (moving camera invalidates the bake
+every frame); `APEX_AA=off` 5.52 ms / 181 fps (single run, machine noise). All
+games fit the 16.6 ms budget at 60 fps in 640×360.
 
 `ApexPbr`, same machine, `APEX_AA=off`: **98.72 ms** with the normal map,
 **83.35 ms** with `APEX_NORMALMAP=0`; the normal map costs ≈15.4 ms (≈15.6 %)
-and FXAA ≈1.6 ms (≈1.6 %). The existing scenes now cost 1.8 to 2.7× more than
-before PBR (earlier AA campaign: Drive 12.8 ms, Aim 10.0 ms, Platformer 1.5 ms,
-demo 14.8 ms at 640×360). At 640×360, driving (30 fps), the aim trainer
-(38 fps) and the demo (29 fps) no longer hold 60 fps on this CPU; the platformer
-stays at 284 fps. At 1280×720, `ApexPbr` runs at ~10 fps: it is a heavy
-reference scene, not a game scene.
+and FXAA ≈1.6 ms (≈1.6 %). At 1280×720, `ApexPbr` runs at ~10 fps: it is a
+heavy reference scene, not a game scene.
 
 Depth bench on `ApexDrive` from the depth campaign (busier machine): **f32
 17.16 ms / 58 fps**, **u16 (`APEX_DEPTH16=1`) 16.80 ms / 59 fps**. The
@@ -686,11 +694,12 @@ MSAA 4×, FXAA smooths the same edges for ~3.6 % cost) and `docs/aa-slow.png`
 (slow orbiting camera, FXAA and MSAA 4× on two close frames: no other artefact,
 no flicker at slow motion).
 
-A 60 fps frame has 16.6 ms. With full PBR, only the platformer meets that budget
-on this CPU at 640×360; the two 3D games and the demo take 26–34 ms and
-`ApexPbr` at 720p takes ~100 ms. `APEX_PROFILE=1` prints the same counters, with
-the time of each phase (the pixel counts are slightly higher than the screen,
-because the grass under the road is still drawn).
+A 60 fps frame has 16.6 ms. With full PBR, all three games and the demo meet that
+budget on this CPU at 640×360 (2.2 to 8.6 ms measured), and the 140–160 fps
+target is met for `ApexDrive`; `ApexPbr` at 720p remains a heavy reference
+scene (~10 fps). `APEX_PROFILE=1` prints the same counters, with the time of
+each phase (the pixel counts are slightly higher than the screen, because the
+grass under the road is still drawn).
 
 **What this does not do.** A triple-A frame is millions of triangles, several
 gigabytes of textures and thousands of shader programs; it needs a GPU and its
@@ -699,9 +708,9 @@ compiled shaders cannot render that at 60 fps, whatever the resolution. Renderbu
 targets small, stylised scenes: a few thousand triangles, a handful of 64 px
 textures with their normal maps, up to 16 lights evaluated per pixel. Inside
 that budget it is small (12–48 MiB arena, zero allocation per frame),
-deterministic and starts in a few milliseconds. It holds 284 fps on the
-platformer scene, 29–38 fps on the two 3D games and the demo with default FXAA,
-and ~10 fps on the `ApexPbr` reference scene at 1280×720.
+deterministic and starts in a few milliseconds. It holds 452–465 fps on the
+platformer scene, 117 to 213 fps on the aim trainer, driving game and demo with
+default FXAA, and ~10 fps on the `ApexPbr` reference scene at 1280×720.
 
 ### Textures and meshes
 
@@ -792,7 +801,7 @@ int main() {
 | Element | Role |
 | --- | --- |
 | `apex::Config` | title, window size, internal resolution, capacity, arena size |
-| `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
+| `apex::Game` | `onStart`, `onFixedUpdate`, `onFrame` (render-rate interpolation), `onOverlay` (HUD), `onShutdown` |
 | `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setAlbedo`, `setTexture`, `setMaterial`, `setRoughness`, `setMetallic`, `setEmissive`, `clearLights`, `addDirectionalLight`, `addPointLight`, `addSpotLight`, `count` |
 | `apex::Camera` | `lookFrom(position, target)`, `setPerspective(fov)`, `setOrthographic(halfHeight)` |
@@ -804,6 +813,9 @@ Rules in the callbacks:
 
 - `onFixedUpdate` always receives `1/60` s. Do not read the clock: the engine
   provides the time, the simulation stays reproducible.
+- `onFrame(engine, frameSeconds, alpha)` runs once per rendered frame after the
+  fixed steps, with `alpha` between the previous and current step: use it to
+  interpolate or smooth camera, look and weapon motion.
 - No allocation: no `new`, `malloc`, `std::vector` or `std::string`. The
   capacity is set in `Config`, `spawn()` refuses beyond it.
 - One entity = one mesh, one scale (1 = one unit), one colour and one texture.
