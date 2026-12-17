@@ -61,22 +61,22 @@ class AimTrainer final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override;
+    void onFrame(apex::Engine &engine, apex::f32 frameSeconds, apex::f32 alpha) noexcept override;
     void onOverlay(apex::Engine &engine) noexcept override;
 
 private:
     void placeTarget(apex::Engine &engine, apex::u32 index) noexcept;
     void spawnWeapon(apex::Engine &engine) noexcept;
-    void updateWeapon(apex::Engine &engine, const Basis &basis) noexcept;
+    void updateWeapon(apex::Engine &engine, const Basis &basis, apex::f32 dt) noexcept;
+    void drawCrosshair(apex::Engine &engine) const noexcept;
     void restart(apex::Engine &engine) noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
 
     gamelogic::Look look_;
     // False after Escape: the pointer is free, a click takes it back.
     bool grabbed_ = true;
-    // Movement and clicks of the frames since the last fixed step: at 100 fps
-    // two frames happen between two steps, and nothing must be lost.
-    apex::f32 pendingLookX_ = 0.0f;
-    apex::f32 pendingLookY_ = 0.0f;
+    // Click read on the frame, consumed by the next fixed step: a click never
+    // spans two steps and is never lost.
     bool clicked_ = false;
     apex::f32 time_ = 0.0f;
     apex::f32 flashTimer_ = 0.0f;
@@ -232,7 +232,7 @@ void AimTrainer::spawnWeapon(apex::Engine &engine) noexcept
     world.setPosition(weaponRoot_, kEye);
 }
 
-void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
+void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis, apex::f32 dt) noexcept
 {
     apex::World &world = engine.world();
 
@@ -244,7 +244,7 @@ void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
     // The slide cycles: back 3.2 cm, then forward, in 70 ms. The frame, the grip
     // and the muzzle stay put, the way they do on a real pistol.
     if (slideTimer_ > 0.0f) {
-        slideTimer_ -= engine.frameMs() * 0.001f;
+        slideTimer_ -= dt;
         if (slideTimer_ < 0.0f) {
             slideTimer_ = 0.0f;
         }
@@ -272,7 +272,10 @@ void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
 
     // Muzzle flash: the box is scaled up for a few frames after a shot.
     if (flashTimer_ > 0.0f) {
-        flashTimer_ -= engine.frameMs() * 0.001f;
+        flashTimer_ -= dt;
+        if (flashTimer_ < 0.0f) {
+            flashTimer_ = 0.0f;
+        }
         world.setPosition(flash_, apex::Vec3(0.0f, 0.090f, -0.30f));
         world.setScale(flash_, apex::Vec3(0.16f));
         world.setRotationY(flash_, flashTimer_ * 40.0f);
@@ -357,15 +360,46 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
     engine.setStatus(status_);
 }
 
-void AimTrainer::onOverlay(apex::Engine &engine) noexcept
+void AimTrainer::drawCrosshair(apex::Engine &engine) const noexcept
 {
-    // Input is read once per drawn frame and used by the fixed step.
+    if (!grabbed_) {
+        return;
+    }
+    const apex::Config &config = engine.config();
+    const gamelogic::CrosshairLayout layout = gamelogic::crosshairFor(
+        static_cast<apex::i32>(config.renderWidth),
+        static_cast<apex::i32>(config.renderHeight));
+    const apex::Vec3 outline(0.04f, 0.05f, 0.07f);
+    const apex::Vec3 fill(0.96f, 0.98f, 1.0f);
+    for (apex::u32 i = 0; i < layout.count; ++i) {
+        const gamelogic::PixelRect &rect = layout.rects[i];
+        engine.fillRect(rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2, outline);
+    }
+    for (apex::u32 i = 0; i < layout.count; ++i) {
+        const gamelogic::PixelRect &rect = layout.rects[i];
+        engine.fillRect(rect.x, rect.y, rect.w, rect.h, fill);
+    }
+}
+
+void AimTrainer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
+                         apex::f32 alpha) noexcept
+{
+    (void)alpha;
+    // Look, camera and weapon run at the render rate, independent of the 60 Hz
+    // fixed step. A click is latched for the next fixed step.
     const apex::Vec2 delta = engine.mouseDelta();
-    pendingLookX_ += delta.x;
-    pendingLookY_ += delta.y;
+    look_.move(delta.x, delta.y, kSensitivity);
     if (engine.mouseClicked(apex::MouseButton::Left)) {
         clicked_ = true;
     }
+    const Basis basis = cameraBasis(look_.yaw, look_.pitch);
+    engine.camera().lookFrom(kEye, kEye + basis.forward);
+    updateWeapon(engine, basis, frameSeconds);
+}
+
+void AimTrainer::onOverlay(apex::Engine &engine) noexcept
+{
+    drawCrosshair(engine);
 }
 
 void AimTrainer::onStart(apex::Engine &engine) noexcept
@@ -449,13 +483,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         justGrabbed = true;
     }
 
-    look_.move(pendingLookX_, pendingLookY_, kSensitivity);
-    pendingLookX_ = 0.0f;
-    pendingLookY_ = 0.0f;
-
     const Basis basis = cameraBasis(look_.yaw, look_.pitch);
-    engine.camera().lookFrom(kEye, kEye + basis.forward);
-    updateWeapon(engine, basis);
 
     if (!justGrabbed && clicked) {
         ++shots_;
