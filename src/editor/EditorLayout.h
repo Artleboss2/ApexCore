@@ -17,6 +17,7 @@ enum class PanelId : u8 {
     Console,
     Code,
     Animation,
+    Asset,
     Count,
 };
 
