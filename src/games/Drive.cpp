@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "apex/Renderbud.h"
 #include "games/game_logic.h"
@@ -29,6 +30,32 @@ constexpr apex::f32 kWheelbase = 2.7f;
 // The asphalt sits 6 cm above the grass: the car rides on the road, not on the
 // ground, so every part is lifted by this height.
 constexpr apex::f32 kTrackHeight = 0.06f;
+
+// Static collider mesh of the oval asphalt ribbon, at the road height.
+void buildTrackTriangles(std::vector<apex::physics::Triangle> &triangles) noexcept
+{
+    const apex::u32 count = kRoadTiles;
+    for (apex::u32 i = 0; i < count; ++i) {
+        const apex::f32 t0 = (2.0f * apex::kPi * static_cast<apex::f32>(i)) /
+                             static_cast<apex::f32>(count);
+        const apex::f32 t1 = (2.0f * apex::kPi * static_cast<apex::f32>(i + 1u)) /
+                             static_cast<apex::f32>(count);
+        auto point = [](apex::f32 t, apex::f32 offset) {
+            const apex::f32 px = std::cos(t) * kRadiusX;
+            const apex::f32 pz = std::sin(t) * kRadiusZ;
+            const apex::f32 nx = px / (kRadiusX * kRadiusX);
+            const apex::f32 nz = pz / (kRadiusZ * kRadiusZ);
+            const apex::f32 inv = 1.0f / std::sqrt(nx * nx + nz * nz);
+            return apex::Vec3(px + nx * inv * offset, kTrackHeight, pz + nz * inv * offset);
+        };
+        const apex::Vec3 inner0 = point(t0, -kRoadWidth * 0.5f);
+        const apex::Vec3 outer0 = point(t0, kRoadWidth * 0.5f);
+        const apex::Vec3 inner1 = point(t1, -kRoadWidth * 0.5f);
+        const apex::Vec3 outer1 = point(t1, kRoadWidth * 0.5f);
+        triangles.push_back(apex::physics::Triangle{inner0, outer0, outer1});
+        triangles.push_back(apex::physics::Triangle{inner0, outer1, inner1});
+    }
+}
 
 // One bicubic Bezier patch shaped as a smooth mound: sixteen control points on
 // a 4x4 grid, the middle ones raised, and the normals come from the analytic
@@ -81,15 +108,21 @@ private:
     apex::f32 cameraX_ = 0.0f;
     apex::f32 cameraY_ = 5.0f;
     apex::f32 cameraZ_ = 0.0f;
+    apex::f32 surfaceY_ = kTrackHeight;
     bool offRoad_ = false;
+    apex::physics::PhysicsWorld physics_;
+    apex::physics::BodyId carBody_ = apex::physics::kInvalidBody;
+    apex::physics::BodyId trackBody_ = apex::physics::kInvalidBody;
 
-    apex::u32 body_ = apex::World::kInvalidEntity;
-    apex::u32 canopy_ = apex::World::kInvalidEntity;
-    apex::u32 spoiler_ = apex::World::kInvalidEntity;
-    apex::u32 headlight_[2]{};
-    apex::u32 taillight_[2]{};
-    apex::u32 wheel_[4]{};
-    apex::u32 rim_[4]{};
+    apex::scene::PrefabLibrary prefabs_;
+    apex::Entity carRoot_;
+    apex::Entity body_;
+    apex::Entity canopy_;
+    apex::Entity spoiler_;
+    apex::Entity headlight_[2]{};
+    apex::Entity taillight_[2]{};
+    apex::Entity wheel_[4]{};
+    apex::Entity rim_[4]{};
     char status_[112]{};
 };
 
@@ -102,10 +135,89 @@ void Drive::restart() noexcept
     distance_ = 0.0f;
     wheelSpin_ = 0.0f;
     offRoad_ = false;
+    surfaceY_ = kTrackHeight;
     laps_.reset();
     cameraX_ = x_ - std::sin(heading_) * 9.0f;
     cameraY_ = 3.8f;
     cameraZ_ = z_ - std::cos(heading_) * 9.0f;
+    if (carBody_ != apex::physics::kInvalidBody) {
+        (void)physics_.setBodyTransform(
+            carBody_, apex::Vec3(x_, surfaceY_ + 0.5f, z_),
+            apex::quatFromAxisAngle(apex::Vec3(0.0f, 1.0f, 0.0f), heading_));
+    }
+}
+
+void buildDrivePrefabs(apex::scene::PrefabLibrary &lib) noexcept
+{
+    using namespace apex;
+    using namespace apex::scene;
+
+    auto node = [](PrefabNode &n, const char *name, i32 parent) {
+        std::snprintf(n.name, sizeof(n.name), "%s", name);
+        n.parent = parent;
+        n.hasRender = true;
+        n.hasCollider = false;
+        n.transform = TransformComponent{};
+        n.render = RenderComponent{};
+        n.render.roughness = renderer::materialRoughness(renderer::TextureId::White);
+        n.render.metallic = renderer::materialMetallic(renderer::TextureId::White);
+    };
+    auto material = [](PrefabNode &n, Texture texture, Vec3 color) {
+        n.render.texture = texture;
+        n.render.color = packColor(color);
+        n.render.roughness = renderer::materialRoughness(texture);
+        n.render.metallic = renderer::materialMetallic(texture);
+    };
+
+    Prefab car{};
+    std::snprintf(car.name, sizeof(car.name), "%s", "car");
+    car.nodeCount = 16;
+    node(car.nodes[0], "car", -1);
+    car.nodes[0].hasRender = false;
+
+    node(car.nodes[1], "body", 0);
+    car.nodes[1].render.mesh = Mesh::CarBody;
+    material(car.nodes[1], Texture::Metal, Vec3(0.82f, 0.10f, 0.07f));
+    node(car.nodes[2], "canopy", 0);
+    car.nodes[2].render.mesh = Mesh::CarCanopy;
+    material(car.nodes[2], Texture::White, Vec3(0.20f, 0.24f, 0.30f));
+    node(car.nodes[3], "spoiler", 0);
+    car.nodes[3].render.mesh = Mesh::Box;
+    material(car.nodes[3], Texture::Metal, Vec3(0.14f, 0.14f, 0.16f));
+    car.nodes[3].transform.position = Vec3(0.0f, 0.86f, -1.98f);
+    car.nodes[3].transform.scale = Vec3(1.44f, 0.05f, 0.26f);
+
+    for (int i = 0; i < 2; ++i) {
+        const f32 side = i == 0 ? -0.42f : 0.42f;
+        node(car.nodes[4 + i], i == 0 ? "headlightL" : "headlightR", 0);
+        car.nodes[4 + i].render.mesh = Mesh::Box;
+        material(car.nodes[4 + i], Texture::White, Vec3(1.0f, 0.97f, 0.82f));
+        car.nodes[4 + i].transform.position = Vec3(side, 0.58f, 2.04f);
+        car.nodes[4 + i].transform.scale = Vec3(0.30f, 0.09f, 0.05f);
+        node(car.nodes[6 + i], i == 0 ? "taillightL" : "taillightR", 0);
+        car.nodes[6 + i].render.mesh = Mesh::Box;
+        material(car.nodes[6 + i], Texture::White, Vec3(0.85f, 0.12f, 0.10f));
+        car.nodes[6 + i].transform.position = Vec3(side, 0.62f, -2.07f);
+        car.nodes[6 + i].transform.scale = Vec3(0.28f, 0.08f, 0.04f);
+    }
+
+    const f32 wheelSide[4] = {-0.94f, 0.94f, -0.94f, 0.94f};
+    const f32 wheelForward[4] = {1.36f, 1.36f, -1.36f, -1.36f};
+    for (u32 i = 0; i < 4; ++i) {
+        node(car.nodes[8 + i], "wheel", 0);
+        car.nodes[8 + i].render.mesh = Mesh::Cylinder;
+        material(car.nodes[8 + i], Texture::White, Vec3(0.11f, 0.11f, 0.12f));
+        car.nodes[8 + i].transform.position = Vec3(wheelSide[i], 0.36f, wheelForward[i]);
+        car.nodes[8 + i].transform.scale = Vec3(0.72f, 0.26f, 0.72f);
+        car.nodes[8 + i].transform.rotation.z = kPi * 0.5f;
+        node(car.nodes[12 + i], "rim", 0);
+        car.nodes[12 + i].render.mesh = Mesh::Cylinder;
+        material(car.nodes[12 + i], Texture::Metal, Vec3(0.80f, 0.82f, 0.85f));
+        car.nodes[12 + i].transform.position = Vec3(wheelSide[i], 0.36f, wheelForward[i]);
+        car.nodes[12 + i].transform.scale = Vec3(0.44f, 0.28f, 0.44f);
+        car.nodes[12 + i].transform.rotation.z = kPi * 0.5f;
+    }
+    (void)lib.add(car);
 }
 
 void Drive::onStart(apex::Engine &engine) noexcept
@@ -114,19 +226,46 @@ void Drive::onStart(apex::Engine &engine) noexcept
     engine.camera().setPerspective(55.0f);
 
     apex::World &world = engine.world();
+    prefabs_.clear();
+    buildDrivePrefabs(prefabs_);
+
+    // Physics: static ground, static track mesh, kerbs and crates, plus a
+    // kinematic car body. The bicycle model and LapTracker stay unchanged.
+    apex::physics::PhysicsConfig physicsConfig;
+    physicsConfig.gravity = apex::Vec3(0.0f, 0.0f, 0.0f);
+    (void)physics_.init(physicsConfig);
+    auto addStaticBox = [&](apex::Vec3 halfExtents, apex::Vec3 position, apex::f32 yaw) {
+        apex::physics::BodyDesc desc;
+        desc.type = apex::physics::BodyType::Static;
+        desc.shape = apex::physics::Shape::box(halfExtents);
+        desc.position = position;
+        desc.rotation = apex::quatFromAxisAngle(apex::Vec3(0.0f, 1.0f, 0.0f), yaw);
+        desc.friction = 0.9f;
+        (void)physics_.addBody(desc);
+    };
+    addStaticBox(apex::Vec3(200.0f, 0.5f, 200.0f), apex::Vec3(0.0f, -0.5f, 0.0f), 0.0f);
+    {
+        std::vector<apex::physics::Triangle> trackTriangles;
+        buildTrackTriangles(trackTriangles);
+        apex::physics::BodyDesc trackDesc;
+        trackDesc.type = apex::physics::BodyType::Static;
+        trackDesc.shape = apex::physics::Shape::mesh(trackTriangles);
+        trackDesc.friction = 0.9f;
+        trackBody_ = physics_.addBody(trackDesc);
+    }
 
     auto part = [&](apex::Mesh mesh, apex::Vec3 position, apex::Vec3 size,
-                    apex::Vec3 color, apex::Texture texture) -> apex::u32 {
-        const apex::u32 index = world.spawn(mesh, position, size);
-        world.setColor(index, color);
-        world.setTexture(index, texture);
-        return index;
+                    apex::Vec3 color, apex::Texture texture) -> apex::Entity {
+        const apex::Entity entity = world.spawnEntity(mesh, position, size);
+        world.setColor(entity, color);
+        world.setTexture(entity, texture);
+        return entity;
     };
 
     // Grass ground.
-    const apex::u32 ground = part(apex::Mesh::Quad, apex::Vec3(0.0f, 0.0f, 0.0f),
-                                  apex::Vec3(400.0f, 1.0f, 400.0f),
-                                  apex::Vec3(0.80f, 0.88f, 0.78f), apex::Texture::Grass);
+    const apex::Entity ground = part(apex::Mesh::Quad, apex::Vec3(0.0f, 0.0f, 0.0f),
+                                     apex::Vec3(400.0f, 1.0f, 400.0f),
+                                     apex::Vec3(0.80f, 0.88f, 0.78f), apex::Texture::Grass);
 
     // Oval asphalt track: one ribbon mesh, baked at these radii (see
     // renderer/mesh.cpp). The surface is continuous, so there is no joint and no
@@ -156,12 +295,14 @@ void Drive::onStart(apex::Engine &engine) noexcept
             const apex::f32 sign = edge == 0 ? 1.0f : -1.0f;
             const apex::f32 kx = px + nx * invNormal * offset * sign;
             const apex::f32 kz = pz + nz * invNormal * offset * sign;
-            const apex::u32 kerb = part(
+            const apex::Entity kerb = part(
                 apex::Mesh::Box, apex::Vec3(kx, 0.10f, kz),
                 apex::Vec3(kerbLength, 0.18f, 0.45f),
                 edge == 0 ? apex::Vec3(0.90f, 0.25f, 0.22f) : apex::Vec3(0.95f, 0.95f, 0.95f),
                 apex::Texture::White);
             world.setRotationY(kerb, yaw);
+            addStaticBox(apex::Vec3(kerbLength * 0.5f, 0.09f, 0.225f),
+                         apex::Vec3(kx, 0.10f, kz), yaw);
         }
     }
     (void)ground;
@@ -177,45 +318,39 @@ void Drive::onStart(apex::Engine &engine) noexcept
     // model was baked, so the game runs either way.
     for (int i = 0; i < 3; ++i) {
         const apex::f32 step = static_cast<apex::f32>(i);
-        part(apex::Mesh::Prop,
-             apex::Vec3(kRadiusX - 2.4f + step * 1.7f, 0.6f + step * 0.02f,
-                        kRoadWidth * 0.5f + 3.2f + step * 1.1f),
-             apex::Vec3(1.2f), apex::Vec3(0.66f, 0.45f, 0.26f), apex::Texture::Wood);
+        const apex::Vec3 cratePosition(kRadiusX - 2.4f + step * 1.7f, 0.6f + step * 0.02f,
+                                       kRoadWidth * 0.5f + 3.2f + step * 1.1f);
+        part(apex::Mesh::Prop, cratePosition, apex::Vec3(1.2f),
+             apex::Vec3(0.66f, 0.45f, 0.26f), apex::Texture::Wood);
+        addStaticBox(apex::Vec3(0.6f, 0.6f, 0.6f), cratePosition, 0.0f);
     }
 
-    // Car: a lofted shell, not a stack of boxes. The body and its glasshouse
-    // are curved surfaces with smooth normals, so the highlight runs along the
-    // flank the way it does on a real car.
-    // 4.2 m long, 1.9 m wide, 1.3 m high, wheels at the four corners.
-    body_ = part(apex::Mesh::CarBody, apex::Vec3(x_, kTrackHeight, z_), apex::Vec3(1.0f),
-                 apex::Vec3(0.82f, 0.10f, 0.07f), apex::Texture::Metal);
-    canopy_ = part(apex::Mesh::CarCanopy, apex::Vec3(x_, kTrackHeight, z_), apex::Vec3(1.0f),
-                   apex::Vec3(0.20f, 0.24f, 0.30f), apex::Texture::White);
-    spoiler_ = part(apex::Mesh::Box, apex::Vec3(x_, 0.86f + kTrackHeight, z_ - 1.98f),
-                    apex::Vec3(1.44f, 0.05f, 0.26f), apex::Vec3(0.14f, 0.14f, 0.16f),
-                    apex::Texture::Metal);
-
-    for (int i = 0; i < 2; ++i) {
-        const apex::f32 side = i == 0 ? -0.42f : 0.42f;
-        headlight_[i] = part(apex::Mesh::Box,
-                             apex::Vec3(x_ + side, 0.58f + kTrackHeight, z_ + 2.04f),
-                             apex::Vec3(0.30f, 0.09f, 0.05f), apex::Vec3(1.0f, 0.97f, 0.82f),
-                             apex::Texture::White);
-        taillight_[i] = part(apex::Mesh::Box,
-                             apex::Vec3(x_ + side, 0.62f + kTrackHeight, z_ - 2.07f),
-                             apex::Vec3(0.28f, 0.08f, 0.04f), apex::Vec3(0.85f, 0.12f, 0.10f),
-                             apex::Texture::White);
-    }
-
-    // Wheels: a black tyre plus a smaller metal hub, both cylinders turned so
-    // their axis becomes the axle (rotationZ = 90 degrees, set every frame).
-    for (apex::u32 i = 0; i < 4; ++i) {
-        wheel_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f + kTrackHeight, z_),
-                         apex::Vec3(0.72f, 0.26f, 0.72f), apex::Vec3(0.11f, 0.11f, 0.12f),
-                         apex::Texture::White);
-        rim_[i] = part(apex::Mesh::Cylinder, apex::Vec3(x_, 0.36f + kTrackHeight, z_),
-                       apex::Vec3(0.44f, 0.28f, 0.44f), apex::Vec3(0.80f, 0.82f, 0.85f),
-                       apex::Texture::Metal);
+    // Car: one prefab root with body, glasshouse, lights, wheels and rims as
+    // children. The root carries position and heading; the wheels keep their
+    // local offsets and animate steering and spin locally.
+    {
+        apex::Entity nodes[16]{};
+        carRoot_ = prefabs_.instantiate(world, "car", apex::Entity::invalid(), nullptr, 0u,
+                                        nodes, 16u);
+        body_ = nodes[1];
+        canopy_ = nodes[2];
+        spoiler_ = nodes[3];
+        headlight_[0] = nodes[4];
+        headlight_[1] = nodes[5];
+        taillight_[0] = nodes[6];
+        taillight_[1] = nodes[7];
+        for (apex::u32 i = 0; i < 4; ++i) {
+            wheel_[i] = nodes[8 + i];
+            rim_[i] = nodes[12 + i];
+        }
+        world.setPosition(carRoot_, apex::Vec3(x_, kTrackHeight, z_));
+        world.setRotationY(carRoot_, heading_);
+        apex::physics::BodyDesc carDesc;
+        carDesc.type = apex::physics::BodyType::Kinematic;
+        carDesc.shape = apex::physics::Shape::box(apex::Vec3(0.9f, 0.5f, 2.0f));
+        carDesc.position = apex::Vec3(x_, kTrackHeight + 0.5f, z_);
+        carDesc.rotation = apex::quatFromAxisAngle(apex::Vec3(0.0f, 1.0f, 0.0f), heading_);
+        carBody_ = physics_.addBody(carDesc);
     }
 
     // Smooth forms: the dunes inside the oval are Bezier patches, tessellated
@@ -232,35 +367,17 @@ void Drive::updateCarVisuals(apex::Engine &engine, apex::f32 steerAngle) noexcep
 {
     apex::World &world = engine.world();
 
-    const apex::f32 fx = std::sin(heading_);
-    const apex::f32 fz = std::cos(heading_);
-    const apex::f32 rx = std::cos(heading_);
-    const apex::f32 rz = -std::sin(heading_);
-
-    auto place = [&](apex::u32 entity, apex::f32 side, apex::f32 forward, apex::f32 y) {
-        world.setPosition(entity, apex::Vec3(x_ + rx * side + fx * forward, y,
-                                             z_ + rz * side + fz * forward));
-        world.setRotationY(entity, heading_);
-    };
-
-    place(body_, 0.0f, 0.0f, kTrackHeight);
-    place(canopy_, 0.0f, 0.0f, kTrackHeight);
-    place(spoiler_, 0.0f, -1.98f, 0.86f + kTrackHeight);
-    place(headlight_[0], -0.42f, 2.04f, 0.58f + kTrackHeight);
-    place(headlight_[1], 0.42f, 2.04f, 0.58f + kTrackHeight);
-    place(taillight_[0], -0.42f, -2.07f, 0.62f + kTrackHeight);
-    place(taillight_[1], 0.42f, -2.07f, 0.62f + kTrackHeight);
+    world.setPosition(carRoot_, apex::Vec3(x_, surfaceY_, z_));
+    world.setRotationY(carRoot_, heading_);
 
     // Just outside the shell: a wheel flush with the flank disappears into it.
     const apex::f32 wheelSide[4] = {-0.94f, 0.94f, -0.94f, 0.94f};
     const apex::f32 wheelForward[4] = {1.36f, 1.36f, -1.36f, -1.36f};
     for (apex::u32 i = 0; i < 4; ++i) {
-        const apex::f32 px = x_ + rx * wheelSide[i] + fx * wheelForward[i];
-        const apex::f32 pz = z_ + rz * wheelSide[i] + fz * wheelForward[i];
-        const apex::f32 wheelYaw = heading_ + (i < 2 ? steerAngle : 0.0f);
-        const apex::u32 parts[2] = {wheel_[i], rim_[i]};
+        const apex::f32 wheelYaw = i < 2 ? steerAngle : 0.0f;
+        const apex::Entity parts[2] = {wheel_[i], rim_[i]};
         for (int p = 0; p < 2; ++p) {
-            world.setPosition(parts[p], apex::Vec3(px, 0.36f + kTrackHeight, pz));
+            world.setPosition(parts[p], apex::Vec3(wheelSide[i], 0.36f, wheelForward[i]));
             world.setRotationY(parts[p], wheelYaw);
             world.setRotationX(parts[p], wheelSpin_);
             // Cylinder axis Y becomes the axle along X.
@@ -339,6 +456,20 @@ void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 
     x_ = apex::clampf(x_, -60.0f, 60.0f);
     z_ = apex::clampf(z_, -60.0f, 60.0f);
+
+    // Ground raycast: the car rides on the track mesh or on the grass.
+    apex::physics::RaycastHit groundHit;
+    if (physics_.raycast(apex::Vec3(x_, 2.0f, z_), apex::Vec3(0.0f, -1.0f, 0.0f), 5.0f,
+                         groundHit, 0xFFFFFFFFu, carBody_)) {
+        surfaceY_ = groundHit.point.y;
+    } else {
+        surfaceY_ = kTrackHeight;
+    }
+    if (carBody_ != apex::physics::kInvalidBody) {
+        (void)physics_.setBodyTransform(
+            carBody_, apex::Vec3(x_, surfaceY_ + 0.5f, z_),
+            apex::quatFromAxisAngle(apex::Vec3(0.0f, 1.0f, 0.0f), heading_));
+    }
 
     (void)laps_.update(x_, z_, distance_, dt);
 
