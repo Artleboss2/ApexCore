@@ -33,6 +33,8 @@ public:
     void setCellSize(f32 cellSize) noexcept;
     [[nodiscard]] f32 cellSize() const noexcept { return cellSize_; }
 
+    // Reserves the internal arrays once so steady-state builds stay allocation-free.
+    void reserve(u32 proxyCapacity) noexcept;
     void build(const std::vector<BroadphaseProxy> &proxies) noexcept;
     void pairs(std::vector<BroadphasePair> &out) const noexcept;
     void query(const Aabb &box, std::vector<u32> &out) const noexcept;
@@ -67,6 +69,7 @@ private:
     std::vector<u32> large_;
     std::vector<BvhNode> nodes_;
     std::vector<u32> order_;
+    mutable std::vector<u32> hitsScratch_;
 };
 
 } // namespace apex::physics
