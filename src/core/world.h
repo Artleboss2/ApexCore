@@ -58,6 +58,10 @@ public:
     // ---- Entities ---------------------------------------------------------
     [[nodiscard]] Entity createEntity() noexcept;
     [[nodiscard]] Entity spawnEntity(renderer::MeshId mesh, Vec3 position, Vec3 size) noexcept;
+    // Spawns an entity that references a cooked model asset (assetToken is a
+    // runtime registry handle token, 0 when the scene only stores the path).
+    [[nodiscard]] Entity spawnModelAsset(const char *path, u32 assetToken, Vec3 position,
+                                         Vec3 size) noexcept;
     // Legacy index API: returns the slot index, or kInvalidEntity when full.
     u32 spawn(renderer::MeshId mesh, Vec3 position, Vec3 size) noexcept;
     // Destroys the entity and all of its descendants.
@@ -133,6 +137,16 @@ public:
     [[nodiscard]] Vec3 emissiveAt(u32 index) const noexcept;
     [[nodiscard]] bool hasRenderAt(u32 slot) const noexcept;
 
+    // Cooked model reference stored in the render component.
+    void setModelAsset(Entity entity, const char *path, u32 assetToken = 0u) noexcept;
+    void setModelAssetRaw(Entity entity, const char *path, u32 assetToken) noexcept;
+    void setAssetTokenRaw(Entity entity, u32 assetToken) noexcept;
+    [[nodiscard]] u32 assetTokenAt(u32 slot) const noexcept;
+    [[nodiscard]] u32 assetTokenAt(Entity entity) const noexcept;
+    [[nodiscard]] const char *assetPathAt(u32 slot) const noexcept;
+    [[nodiscard]] const char *assetPathAt(Entity entity) const noexcept;
+    [[nodiscard]] bool hasAssetAt(u32 slot) const noexcept;
+
     void setName(Entity entity, const char *name) noexcept;
     [[nodiscard]] const char *nameOf(Entity entity) const noexcept;
     [[nodiscard]] const char *nameAt(u32 slot) const noexcept;
@@ -148,12 +162,17 @@ public:
     [[nodiscard]] scene::LightComponent *lightComponentAt(Entity entity) noexcept;
     [[nodiscard]] const scene::LightComponent *lightComponentAt(Entity entity) const noexcept;
 
+    void setAnimation(Entity entity, const scene::AnimationComponent &animation) noexcept;
+    [[nodiscard]] scene::AnimationComponent *animationAt(Entity entity) noexcept;
+    [[nodiscard]] const scene::AnimationComponent *animationAt(Entity entity) const noexcept;
+
     // Raw setters used by prefab refresh and scene loading: they do not mark a
     // prefab override.
     void setLocalTransformRaw(Entity entity, const scene::TransformComponent &transform) noexcept;
     void setRenderRaw(Entity entity, const scene::RenderComponent &render) noexcept;
     void setColliderRaw(Entity entity, const scene::ColliderComponent &collider) noexcept;
     void setLightRaw(Entity entity, const scene::LightComponent &light) noexcept;
+    void setAnimationRaw(Entity entity, const scene::AnimationComponent &animation) noexcept;
     void setNameRaw(Entity entity, const char *name) noexcept;
     void setScriptRaw(Entity entity, const char *name) noexcept;
 
@@ -173,6 +192,8 @@ public:
             return scene::kComponentScript;
         } else if constexpr (std::is_same_v<T, scene::NameComponent>) {
             return scene::kComponentName;
+        } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
+            return scene::kComponentAnimation;
         } else {
             return 0u;
         }
@@ -237,6 +258,12 @@ public:
             if ((mask_[slot] & scene::kComponentScript) == 0u) {
                 script_[slot] = scene::ScriptComponent{};
                 mask_[slot] |= scene::kComponentScript;
+            }
+            return true;
+        } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
+            if ((mask_[slot] & scene::kComponentAnimation) == 0u) {
+                animation_[slot] = scene::AnimationComponent{};
+                mask_[slot] |= scene::kComponentAnimation;
             }
             return true;
         } else {
@@ -335,6 +362,8 @@ private:
             return lightComp_[slot];
         } else if constexpr (std::is_same_v<T, scene::ScriptComponent>) {
             return script_[slot];
+        } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
+            return animation_[slot];
         } else {
             return name_[slot];
         }
@@ -353,6 +382,8 @@ private:
             return lightComp_[slot];
         } else if constexpr (std::is_same_v<T, scene::ScriptComponent>) {
             return script_[slot];
+        } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
+            return animation_[slot];
         } else {
             return name_[slot];
         }
@@ -372,6 +403,7 @@ private:
     scene::ColliderComponent *collider_ = nullptr;
     scene::LightComponent *lightComp_ = nullptr;
     scene::ScriptComponent *script_ = nullptr;
+    scene::AnimationComponent *animation_ = nullptr;
     scene::NameComponent *name_ = nullptr;
 
     u32 *mask_ = nullptr;
