@@ -33,6 +33,16 @@ void Broadphase::setCellSize(f32 cellSize) noexcept
     cellSize_ = cellSize > 0.01f ? cellSize : 0.01f;
 }
 
+void Broadphase::reserve(u32 proxyCapacity) noexcept
+{
+    proxies_.reserve(proxyCapacity);
+    cells_.reserve(static_cast<usize>(proxyCapacity) * 8u);
+    large_.reserve(proxyCapacity);
+    nodes_.reserve(static_cast<usize>(proxyCapacity) * 2u + 1u);
+    order_.reserve(proxyCapacity);
+    hitsScratch_.reserve(proxyCapacity);
+}
+
 void Broadphase::build(const std::vector<BroadphaseProxy> &proxies) noexcept
 {
     proxies_ = proxies;
@@ -195,9 +205,9 @@ void Broadphase::pairs(std::vector<BroadphasePair> &out) const noexcept
         }
     } else {
         for (u32 i = 0; i < static_cast<u32>(proxies_.size()); ++i) {
-            std::vector<u32> hits;
-            queryNode(0, proxies_[i].aabb, hits);
-            for (u32 id : hits) {
+            hitsScratch_.clear();
+            queryNode(0, proxies_[i].aabb, hitsScratch_);
+            for (u32 id : hitsScratch_) {
                 if (id > proxies_[i].id) {
                     out.push_back(BroadphasePair{proxies_[i].id, id});
                 }
