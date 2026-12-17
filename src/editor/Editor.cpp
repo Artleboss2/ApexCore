@@ -42,6 +42,29 @@ constexpr i32 kRowHeight = 18;
 constexpr u32 kMaxConsole = 64;
 constexpr u32 kUiTextSlots = 160;
 
+// Starter C++ project created by the Code panel: it compiles against the
+// public Renderbud API and shows the minimal Game class.
+const char *const kCppTemplate =
+    "// Fichier C++ Renderbud\n"
+    "#include \"apex/Renderbud.h\"\n"
+    "\n"
+    "class MonJeu final : public apex::Game {\n"
+    "public:\n"
+    "    void onFixedUpdate(apex::Engine &, apex::f32) noexcept override {}\n"
+    "};\n"
+    "\n"
+    "int main()\n"
+    "{\n"
+    "    apex::Config config;\n"
+    "    config.title = \"Mon jeu Renderbud\";\n"
+    "    apex::Engine engine;\n"
+    "    if (!engine.init(config)) return 1;\n"
+    "    MonJeu game;\n"
+    "    const bool ran = engine.run(game);\n"
+    "    engine.shutdown();\n"
+    "    return ran ? 0 : 1;\n"
+    "}\n";
+
 Vec3 toColor(u32 rgb) noexcept
 {
     return Vec3(static_cast<f32>((rgb >> 16) & 0xFFu) / 255.0f,
@@ -208,6 +231,7 @@ private:
     bool applySelectedAssetToNode(NodeId id) noexcept;
     void placeSelectedAsset() noexcept;
     void drawCodeContent(Engine &engine, const ui::Rect &content) noexcept;
+    void createNewCppFile(Engine &engine) noexcept;
     void drawAnimationContent(Engine &engine, const ui::Rect &content) noexcept;
     void drawRigContent(Engine &engine, const ui::Rect &content, const SceneNode &node) noexcept;
     void drawMachineContent(Engine &engine, const ui::Rect &content,
@@ -541,6 +565,36 @@ void Editor::onStart(Engine &engine) noexcept
     core_.scanCodeFiles(".", 8u);
     if (!scenePath_.empty()) {
         (void)core_.openCodeFile(scenePath_.c_str());
+    }
+    // Make sure a C++ tab is always present: create main.cpp from the starter
+    // template when the project folder has no C++ file yet.
+    {
+        bool hasCpp = false;
+        for (u32 i = 0; i < core_.codeFileCount(); ++i) {
+            const CodeBuffer *codeFile = core_.codeFile(i);
+            if (codeFile != nullptr && codeFile->language() == CodeBuffer::Language::Cpp) {
+                hasCpp = true;
+                break;
+            }
+        }
+        if (!hasCpp) {
+            for (int attempt = 0; attempt < 100 && !hasCpp; ++attempt) {
+                char name[32];
+                if (attempt == 0) {
+                    std::snprintf(name, sizeof(name), "main.cpp");
+                } else {
+                    std::snprintf(name, sizeof(name), "main%d.cpp", attempt + 1);
+                }
+                if (fileExists(name)) {
+                    continue;
+                }
+                if (core_.createCodeFile(name, kCppTemplate)) {
+                    hasCpp = true;
+                    appendLog("fichier C++ cree: %s", name);
+                }
+                break;
+            }
+        }
     }
     lastCoreMessage_ = core_.lastMessage();
     appendLog("editeur pret: %s%s", core_.sceneName().c_str(),
@@ -1648,6 +1702,11 @@ bool Editor::handleCodeClick(Engine &engine, const Vec2 &click) noexcept
     if (core_.playing() || !activePanelRect(PanelId::Code, content)) {
         return false;
     }
+    const ui::Rect newCppButton{content.x + content.w - 74.0f, content.y + 2.0f, 70.0f, 20.0f};
+    if (newCppButton.contains(click)) {
+        createNewCppFile(engine);
+        return true;
+    }
     const u32 count = core_.codeFileCount();
     const u32 maxTabs = content.w > 8.0f ? static_cast<u32>((content.w - 8.0f) / 112.0f) : 0u;
     if (click.y >= content.y && click.y <= content.y + 24.0f) {
@@ -2432,6 +2491,31 @@ bool Editor::handleAnimationClick(Engine &engine, const Vec2 &click, bool leftDo
     return false;
 }
 
+void Editor::createNewCppFile(Engine &engine) noexcept
+{
+    (void)engine;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        char name[32];
+        if (attempt == 0) {
+            std::snprintf(name, sizeof(name), "main.cpp");
+        } else {
+            std::snprintf(name, sizeof(name), "main%d.cpp", attempt + 1);
+        }
+        if (fileExists(name)) {
+            continue;
+        }
+        if (core_.createCodeFile(name, kCppTemplate)) {
+            appendLog("fichier C++ cree: %s", name);
+        } else {
+            appendLog("creation C++ impossible: %s", name);
+        }
+        syncCoreMessages();
+        return;
+    }
+    appendLog("creation C++ impossible: trop de fichiers main*.cpp");
+    syncCoreMessages();
+}
+
 void Editor::drawCodeContent(Engine &engine, const ui::Rect &content) noexcept
 {
     const u32 count = core_.codeFileCount();
@@ -2453,6 +2537,11 @@ void Editor::drawCodeContent(Engine &engine, const ui::Rect &content) noexcept
                       buffer->dirty() ? "*" : "");
         engine.drawText(x + 6, y + 3, toColor(active ? 0xE6E9F2 : 0x8E96AA), title, 11, active);
     }
+    // New C++ file button on the right of the tab row.
+    const i32 newCppX = static_cast<i32>(content.x + content.w - 74.0f);
+    const i32 newCppY = static_cast<i32>(content.y) + 2;
+    engine.fillRect(newCppX, newCppY, 70, 19, toColor(0x2F4668));
+    engine.drawText(newCppX + 8, newCppY + 3, toColor(0xE6E9F2), "+ C++", 11, true);
     const CodeBuffer *buffer = core_.activeCodeFile();
     if (buffer == nullptr) {
         engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(content.y) + 32,
@@ -2541,6 +2630,12 @@ void Editor::drawCodeContent(Engine &engine, const ui::Rect &content) noexcept
         engine.fillRect(textLeft + col * 7, textTop + row * lineH + 1, 2, lineH - 2,
                         toColor(0xF0F4FF));
     }
+    // Language badge in the lower right corner of the code panel.
+    const char *language = CodeBuffer::languageName(buffer->language());
+    const i32 langW = engine.textWidth(language, 10);
+    engine.drawText(static_cast<i32>(content.x + content.w) - langW - 8,
+                    static_cast<i32>(content.y + content.h) - 14, toColor(0x8E96AA), language, 10,
+                    true);
 }
 
 void Editor::drawRigContent(Engine &engine, const ui::Rect &content,
