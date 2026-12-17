@@ -67,6 +67,9 @@ struct GpuBackend {
     bool (*resize)(u32 width, u32 height) = nullptr;
     void (*destroy)() = nullptr;
     void (*stats)(GpuStats &out) = nullptr;
+    // True when the backend shader can draw imported cooked models with their
+    // authored UVs (D3D11); other backends keep the CPU fallback for them.
+    bool supportsImportedMeshes = false;
 };
 
 // Returns the native backend compiled into this binary, or nullptr.
