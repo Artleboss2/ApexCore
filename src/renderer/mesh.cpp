@@ -25,8 +25,11 @@ constexpr u32 kMaxPatchVertices = 16384;
 constexpr u32 kMaxPatchIndices = 49152;
 constexpr u32 kMaxRuntimeVertices = 16384;
 constexpr u32 kMaxRuntimeIndices = 49152;
-constexpr u32 kMaxVertices = kMaxPatchVertices + kMaxRuntimeVertices;
-constexpr u32 kMaxIndices = kMaxPatchIndices + kMaxRuntimeIndices;
+constexpr u32 kMaxSkinnedVertices = 8192;
+constexpr u32 kMaxSkinnedIndices = 24576;
+constexpr u32 kMaxVertices =
+    kMaxPatchVertices + kMaxRuntimeVertices + kMaxSkinnedVertices;
+constexpr u32 kMaxIndices = kMaxPatchIndices + kMaxRuntimeIndices + kMaxSkinnedIndices;
 
 struct Builder {
     Vertex *vertices;
@@ -715,6 +718,10 @@ bool buildGeometry(memory::ArenaAllocator &arena, Geometry &geometry) noexcept
     geometry.runtimeVertexCapacity = kMaxRuntimeVertices;
     geometry.runtimeIndexBase = kMaxPatchIndices;
     geometry.runtimeIndexCapacity = kMaxRuntimeIndices;
+    geometry.skinnedVertexBase = kMaxPatchVertices + kMaxRuntimeVertices;
+    geometry.skinnedVertexCapacity = kMaxSkinnedVertices;
+    geometry.skinnedIndexBase = kMaxPatchIndices + kMaxRuntimeIndices;
+    geometry.skinnedIndexCapacity = kMaxSkinnedIndices;
 
     Builder b{geometry.vertices, geometry.indices};
     buildBox(b, geometry.meshes[static_cast<u32>(MeshId::Box)]);
