@@ -519,7 +519,7 @@ int main() {
 | तत्व | भूमिका |
 | --- | --- |
 | `apex::Config` | शीर्षक, विंडो आकार, अंदरूनी रिज़ॉल्यूशन, क्षमता, एरीना आकार |
-| `apex::Game` | `onStart`, `onFixedUpdate`, `onOverlay` (HUD), `onShutdown` |
+| `apex::Game` | `onStart`, `onFixedUpdate`, `onFrame` (render-rate interpolation), `onOverlay` (HUD), `onShutdown` |
 | `apex::Engine` | `init`, `run`, `shutdown`, `quit`, `isKeyDown`, `nextChar`, `setMouseCaptured`, `mouseDelta`, `mousePosition`, `mouseClickPosition`, `isMouseDown`, `mouseClicked`, `world`, `camera`, `setClearColor`, `setStatus`, `setViewport`, `fillRect`, `drawText`, `textWidth`, `fps`, `frameMs`, `arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, size)`, `setPosition`, `setScale`, `setRotationX/Y/Z`, `setColor`, `setTexture`, `count` |
 | `apex::Camera` | `lookFrom(position, target)`, `setPerspective(fov)`, `setOrthographic(halfHeight)` |
