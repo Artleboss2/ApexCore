@@ -124,6 +124,39 @@ void drawLine(Engine &engine, Vec2 a, Vec2 b, u32 color) noexcept
     }
 }
 
+i32 findRigTrack(const animation::RigAsset &rig, u32 clip, u32 joint,
+                 animation::TrackPath path) noexcept
+{
+    if (clip >= rig.clips.size()) {
+        return -1;
+    }
+    const animation::AnimationClip &target = rig.clips[clip];
+    for (usize i = 0u; i < target.tracks.size(); ++i) {
+        if (target.tracks[i].joint == joint && target.tracks[i].path == path) {
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+
+const char *rigPathLabel(animation::TrackPath path) noexcept
+{
+    switch (path) {
+    case animation::TrackPath::Translation:
+        return "Pos";
+    case animation::TrackPath::Rotation:
+        return "Rot";
+    case animation::TrackPath::Scale:
+        return "Scale";
+    }
+    return "Pos";
+}
+
+u32 rigPathComponents(animation::TrackPath path) noexcept
+{
+    return path == animation::TrackPath::Rotation ? 4u : 3u;
+}
+
 struct TabHit {
     ui::Rect rect{};
     DockZone zone = DockZone::Left;
@@ -166,8 +199,22 @@ private:
     bool handleCodeClick(Engine &engine, const Vec2 &click) noexcept;
     bool handleAnimationClick(Engine &engine, const Vec2 &click, bool leftDown,
                               bool leftClicked) noexcept;
+    bool handleRigClick(Engine &engine, const ui::Rect &content, const Vec2 &click,
+                        bool leftDown, bool leftClicked, NodeId active, SceneNode &node) noexcept;
+    bool handleMachineClick(Engine &engine, const ui::Rect &content, const Vec2 &click,
+                            bool leftDown, bool leftClicked, NodeId active,
+                            SceneNode &node) noexcept;
+    bool handleAssetClick(Engine &engine, const Vec2 &click, bool leftClicked) noexcept;
+    bool applySelectedAssetToNode(NodeId id) noexcept;
+    void placeSelectedAsset() noexcept;
     void drawCodeContent(Engine &engine, const ui::Rect &content) noexcept;
     void drawAnimationContent(Engine &engine, const ui::Rect &content) noexcept;
+    void drawRigContent(Engine &engine, const ui::Rect &content, const SceneNode &node) noexcept;
+    void drawMachineContent(Engine &engine, const ui::Rect &content,
+                            const SceneNode &node) noexcept;
+    void drawAnimationUi(Engine &engine, const ui::Rect &content) noexcept;
+    void drawRigPreviewOverlay(Engine &engine) noexcept;
+    void drawAssetContent(Engine &engine, const ui::Rect &content) noexcept;
     void togglePlay(Engine &engine) noexcept;
     void applyLayoutPreset(const char *name) noexcept;
     void saveLayoutFile() noexcept;
@@ -194,6 +241,7 @@ private:
     void drawToolbarUi(Engine &engine) noexcept;
     void drawHierarchyFooterUi(Engine &engine) noexcept;
     void drawInspectorUi(Engine &engine, const ui::Rect &content) noexcept;
+    void drawAssetUi(Engine &engine, const ui::Rect &content) noexcept;
     void drawLayoutMenuUi(Engine &engine) noexcept;
 
     void createSampleScene(Engine &engine) noexcept;
@@ -224,9 +272,23 @@ private:
     ui::Rect splitterBottom_{};
     i32 codeScrollLine_ = 0;
     std::string codeClipboard_;
+    enum class AnimMode : u8 { Node = 0, Skeleton = 1, Machine = 2 };
+    AnimMode animMode_ = AnimMode::Node;
     i32 animSelectedClip_ = 0;
     i32 animSelectedKey_ = -1;
     bool animScrubbing_ = false;
+    i32 rigSelectedClip_ = 0;
+    i32 rigSelectedJoint_ = 0;
+    i32 rigSelectedTrack_ = 0;
+    i32 rigSelectedComponent_ = 0;
+    i32 rigSelectedKey_ = -1;
+    i32 rigSelectedState_ = 0;
+    i32 rigSelectedTransition_ = -1;
+    bool rigScrubbing_ = false;
+    char rigTriggerBuf_[32]{};
+    i32 rigTriggerNode_ = -1;
+    i32 rigTriggerTransition_ = -1;
+    i32 assetSelected_ = -1;
     TabHit tabHits_[12]{};
     u32 tabHitCount_ = 0;
     std::vector<HierarchyRow> hierarchyRows_;
@@ -353,6 +415,18 @@ void Editor::onStart(Engine &engine) noexcept
         core_.layout() = *fallback;
     }
 
+    const char *projectEnv = std::getenv("APEX_EDITOR_PROJECT");
+    const char *projectRoot = projectEnv != nullptr && projectEnv[0] != '\0' ? projectEnv : ".";
+    if (core_.openProject(projectRoot, "assets")) {
+        appendLog("projet: %s (%u assets)", core_.assetSourceDir().c_str(),
+                  static_cast<unsigned>(core_.assetCount()));
+        if (core_.assetCount() > 0u) {
+            assetSelected_ = 0;
+        }
+    } else {
+        appendLog("projet: %s", core_.lastAssetError().c_str());
+    }
+
     if (startupScene_.empty()) {
         if (const char *env = std::getenv("APEX_SCENE")) {
             startupScene_ = env;
@@ -379,6 +453,70 @@ void Editor::onStart(Engine &engine) noexcept
         core_.syncWorld(engine.world());
         sceneNeedsSync_ = false;
         appendLog("scene chargee: %s", baseName(scenePath_.c_str()));
+    }
+    if (const char *importEnv = std::getenv("APEX_EDITOR_IMPORT_RIG")) {
+        if (importEnv[0] != '\0') {
+            std::vector<NodeId> importIds;
+            for (const SceneNode &node : core_.scene().nodes()) {
+                if (node.hasRender && node.render.assetPath[0] != '\0' && !node.hasRig) {
+                    importIds.push_back(node.id);
+                }
+            }
+            for (NodeId id : importIds) {
+                if (core_.importRigForNode(id)) {
+                    appendLog("rig importe: %s", core_.node(id) != nullptr
+                                                     ? core_.node(id)->name.c_str()
+                                                     : "");
+                }
+            }
+        }
+    }
+    if (const char *modeEnv = std::getenv("APEX_EDITOR_ANIM_MODE")) {
+        if (std::strcmp(modeEnv, "skeleton") == 0) {
+            animMode_ = AnimMode::Skeleton;
+        } else if (std::strcmp(modeEnv, "machine") == 0) {
+            animMode_ = AnimMode::Machine;
+        }
+    }
+    if (const char *rigEnv = std::getenv("APEX_EDITOR_RIG_PREVIEW")) {
+        if (rigEnv[0] != '\0') {
+            for (const SceneNode &node : core_.scene().nodes()) {
+                if (!node.hasRig) {
+                    continue;
+                }
+                core_.select(node.id);
+                bool started = false;
+                if (std::strcmp(rigEnv, "machine") == 0) {
+                    started = core_.startRigMachinePreview(node.id);
+                } else {
+                    const u32 clip = static_cast<u32>(std::strtoul(rigEnv, nullptr, 10));
+                    started = core_.startRigPreview(node.id, clip);
+                }
+                if (started) {
+                    rigSelectedClip_ = static_cast<i32>(core_.rigPreviewClip());
+                    if (core_.rigPreviewSkeleton() != nullptr &&
+                        core_.rigPreviewSkeleton()->joints.size() > 1u) {
+                        rigSelectedJoint_ = 1;
+                        rigSelectedTrack_ = 1;
+                        rigSelectedKey_ = 0;
+                        rigSelectedComponent_ = 0;
+                    }
+                    if (const char *timeEnv = std::getenv("APEX_EDITOR_RIG_TIME")) {
+                        if (timeEnv[0] != '\0') {
+                            (void)core_.setRigPreviewTime(
+                                static_cast<f32>(std::strtod(timeEnv, nullptr)));
+                            (void)core_.setRigPreviewPlaying(false);
+                        }
+                    }
+                    if (const char *triggerEnv = std::getenv("APEX_EDITOR_RIG_TRIGGER")) {
+                        if (triggerEnv[0] != '\0') {
+                            (void)core_.triggerRigPreview(triggerEnv);
+                        }
+                    }
+                }
+                break;
+            }
+        }
     }
 
     if (!startupScript_.empty()) {
@@ -418,6 +556,7 @@ void Editor::onFixedUpdate(Engine &engine, f32 fixedDelta) noexcept
         if (core_.tickAnimationPreview(fixedDelta)) {
             sceneNeedsSync_ = true;
         }
+        (void)core_.tickRigPreview(fixedDelta);
         return;
     }
     script::ScriptError error;
@@ -742,7 +881,8 @@ void Editor::cycleRender(int property) noexcept
 void Editor::handleShortcuts(Engine &engine) noexcept
 {
     const bool control = engine.isKeyDown(Key::Control);
-    const bool textFocused = engine.ui().focusedId() == ui::hashId("editor.inspector.name");
+    const bool textFocused = engine.ui().focusedId() == ui::hashId("editor.inspector.name") ||
+                             engine.ui().focusedId() == ui::hashId("editor.anim.trigger");
 
     // The active Code tab owns the keyboard: typing edits the file, F5 builds
     // and Ctrl+S saves the code file. Other tabs keep the scene shortcuts.
@@ -920,6 +1060,10 @@ void Editor::handleRawInput(Engine &engine) noexcept
             dragMoved_ = false;
             return;
         }
+        // Asset panel row selection.
+        if (handleAssetClick(engine, click, leftClicked)) {
+            return;
+        }
         // Hierarchy row selection (Ctrl/Shift toggles multi-selection).
         for (const RowHit &row : rowHits_) {
             if (!row.rect.contains(click)) {
@@ -931,6 +1075,25 @@ void Editor::handleRawInput(Engine &engine) noexcept
         }
         // Code panel: file tabs and text cursor.
         if (handleCodeClick(engine, click)) {
+            return;
+        }
+        // Terrain brush click in the viewport.
+        if (!core_.playing() && core_.terrainSelected() && viewportRect_.contains(click) &&
+            core_.terrain() != nullptr) {
+            const ViewInfo view = engine.camera().viewInfo();
+            const f32 ndcX = ((click.x - viewportRect_.x) / viewportRect_.w) * 2.0f - 1.0f;
+            const f32 ndcY = 1.0f - ((click.y - viewportRect_.y) / viewportRect_.h) * 2.0f;
+            const f32 tanHalf = std::tan(view.fovY * 0.5f);
+            const Vec3 dir = normalize(view.forward +
+                                       view.right * (ndcX * tanHalf * view.aspect) +
+                                       view.up * (ndcY * tanHalf));
+            terrain::TerrainRayHit hit;
+            if (core_.terrain()->raycast(view.position, dir, 400.0f, hit)) {
+                if (core_.applyTerrainTool(hit.point.x, hit.point.z)) {
+                    sceneNeedsSync_ = true;
+                    syncCoreMessages();
+                }
+            }
             return;
         }
         // Gizmo handle hit in the viewport.
@@ -1179,6 +1342,167 @@ void Editor::drawConsoleContent(Engine &engine, const ui::Rect &content) noexcep
     }
 }
 
+bool Editor::handleAssetClick(Engine &engine, const Vec2 &click, bool leftClicked) noexcept
+{
+    (void)engine;
+    if (!leftClicked) {
+        return false;
+    }
+    ui::Rect content;
+    if (!activePanelRect(PanelId::Asset, content)) {
+        return false;
+    }
+    const f32 listTop = content.y + 52.0f;
+    if (click.x < content.x || click.x >= content.x + content.w || click.y < listTop ||
+        click.y >= content.y + content.h) {
+        return false;
+    }
+    const i32 row = static_cast<i32>((click.y - listTop) / 17.0f);
+    const u32 count = core_.assetCount();
+    if (row < 0 || static_cast<u32>(row) >= count) {
+        return false;
+    }
+    assetSelected_ = row;
+    return true;
+}
+
+bool Editor::applySelectedAssetToNode(NodeId id) noexcept
+{
+    if (id == kNoNode || core_.playing()) {
+        return false;
+    }
+    if (assetSelected_ < 0 && core_.assetCount() > 0u) {
+        assetSelected_ = 0;
+    }
+    if (assetSelected_ < 0) {
+        appendLog("asset: aucun asset disponible");
+        return false;
+    }
+    const u32 index = static_cast<u32>(assetSelected_);
+    const assets::ScannedAsset *selected = core_.asset(index);
+    if (selected == nullptr || selected->kind != assets::AssetKind::Model) {
+        appendLog("asset: selectionnez un modele .gltf/.glb");
+        return false;
+    }
+    if (selected->state != assets::CookedState::Cooked) {
+        if (!core_.cookAsset(index)) {
+            appendLog("cuisson: %s", core_.lastAssetError().c_str());
+            return false;
+        }
+        selected = core_.asset(index);
+    }
+    if (selected == nullptr || selected->state != assets::CookedState::Cooked ||
+        selected->product.empty()) {
+        appendLog("asset: cuisson requise avant remplacement");
+        return false;
+    }
+    if (!core_.replaceNodeAsset(id, selected->product.c_str())) {
+        appendLog("remplacement d'asset impossible");
+        return false;
+    }
+    sceneNeedsSync_ = true;
+    syncCoreMessages();
+    appendLog("asset remplace: %s", selected->relative.c_str());
+    return true;
+}
+
+void Editor::placeSelectedAsset() noexcept
+{
+    if (assetSelected_ < 0 && core_.assetCount() > 0u) {
+        assetSelected_ = 0;
+    }
+    if (assetSelected_ < 0) {
+        appendLog("placer: aucun asset disponible");
+        return;
+    }
+    const u32 index = static_cast<u32>(assetSelected_);
+    const assets::ScannedAsset *selected = core_.asset(index);
+    if (selected == nullptr || selected->kind != assets::AssetKind::Model) {
+        appendLog("placer: selectionnez un modele .gltf/.glb");
+        return;
+    }
+    if (selected->state != assets::CookedState::Cooked) {
+        if (!core_.cookAsset(index)) {
+            appendLog("cuisson: %s", core_.lastAssetError().c_str());
+            return;
+        }
+        selected = core_.asset(index);
+    }
+    if (selected == nullptr || selected->state != assets::CookedState::Cooked ||
+        selected->product.empty()) {
+        appendLog("placer: cuisson du modele impossible");
+        return;
+    }
+    const NodeId placed = core_.placeModelAsset(selected->product.c_str());
+    if (placed == kNoNode) {
+        appendLog("placement impossible: %s", core_.lastMessage().c_str());
+        return;
+    }
+    sceneNeedsSync_ = true;
+    syncCoreMessages();
+    appendLog("modele place: %s", selected->product.c_str());
+}
+
+void Editor::drawAssetContent(Engine &engine, const ui::Rect &content) noexcept
+{
+    const u32 count = core_.assetCount();
+    const f32 listTop = content.y + 52.0f;
+    if (count == 0u) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(listTop),
+                        toColor(0x7A7A88), "Aucun asset dans le dossier du projet", 12, false);
+        return;
+    }
+    if (assetSelected_ >= static_cast<i32>(count)) {
+        assetSelected_ = static_cast<i32>(count) - 1;
+    }
+    engine.fillRect(static_cast<i32>(content.x) + 4, static_cast<i32>(listTop) - 2,
+                    static_cast<i32>(content.w) - 8, 1, toColor(0x3A4158));
+    const i32 rowHeight = 17;
+    const i32 maxRows = static_cast<i32>((content.h - 54.0f) / static_cast<f32>(rowHeight));
+    if (maxRows <= 0) {
+        return;
+    }
+    const i32 nameX = static_cast<i32>(content.x) + 8;
+    const i32 typeX = static_cast<i32>(content.x + content.w * 0.55f);
+    const i32 stateX = static_cast<i32>(content.x + content.w * 0.72f);
+    i32 maxNameChars = (typeX - nameX) / 7 - 1;
+    if (maxNameChars < 4) {
+        maxNameChars = 4;
+    }
+    if (maxNameChars > 39) {
+        maxNameChars = 39;
+    }
+    for (u32 i = 0; i < count && static_cast<i32>(i) < maxRows; ++i) {
+        const assets::ScannedAsset *asset = core_.asset(i);
+        if (asset == nullptr) {
+            continue;
+        }
+        const bool selected = static_cast<i32>(i) == assetSelected_;
+        const i32 y = static_cast<i32>(listTop) + static_cast<i32>(i) * rowHeight;
+        if (selected) {
+            engine.fillRect(static_cast<i32>(content.x) + 3, y - 1,
+                            static_cast<i32>(content.w) - 6, rowHeight, toColor(0x2F4668));
+        }
+        char nameBuf[48];
+        std::snprintf(nameBuf, sizeof(nameBuf), "%s", asset->relative.c_str());
+        if (static_cast<i32>(std::strlen(nameBuf)) > maxNameChars) {
+            nameBuf[maxNameChars] = '\0';
+        }
+        engine.drawText(nameX, y, toColor(selected ? 0xF0F4FF : 0xD2D2DC), nameBuf, 11,
+                        selected);
+        engine.drawText(typeX, y, toColor(0x7FB4FF), assets::assetKindName(asset->kind), 11,
+                        false);
+        u32 stateColor = 0xD2D2DC;
+        if (asset->state == assets::CookedState::Cooked) {
+            stateColor = 0x8EE08E;
+        } else if (asset->state == assets::CookedState::Outdated) {
+            stateColor = 0xE6B86A;
+        }
+        engine.drawText(stateX, y, toColor(stateColor), assets::cookedStateName(asset->state), 11,
+                        false);
+    }
+}
+
 void Editor::buildCode(Engine &engine) noexcept
 {
     (void)engine;
@@ -1364,6 +1688,550 @@ bool Editor::handleCodeClick(Engine &engine, const Vec2 &click) noexcept
     return true;
 }
 
+bool Editor::handleRigClick(Engine &engine, const ui::Rect &content, const Vec2 &click,
+                            bool leftDown, bool leftClicked, NodeId active,
+                            SceneNode &node) noexcept
+{
+    (void)engine;
+    const f32 rowY = content.y + 26.0f;
+    const f32 btnY = rowY + 22.0f;
+    const f32 timelineY = btnY + 24.0f;
+    const f32 timelineWidth = content.w - 108.0f > 40.0f ? content.w - 108.0f : 40.0f;
+    const ui::Rect timeline{content.x + 92.0f, timelineY, timelineWidth, 16.0f};
+    const f32 listTop = timelineY + 22.0f;
+    auto buttonRect = [&](f32 offset, f32 width) {
+        return ui::Rect{content.x + 6.0f + offset, btnY, width, 18.0f};
+    };
+    if (!node.hasRig) {
+        if (leftClicked && buttonRect(0.0f, 96.0f).contains(click)) {
+            if (core_.importRigForNode(active)) {
+                rigSelectedClip_ = 0;
+                rigSelectedJoint_ = 0;
+                rigSelectedTrack_ = 0;
+                rigSelectedKey_ = -1;
+                appendLog("rig importe");
+            } else {
+                appendLog("rig: %s", core_.lastMessage().c_str());
+            }
+            syncCoreMessages();
+            return true;
+        }
+        return false;
+    }
+    if (node.rig.clips.empty()) {
+        return false;
+    }
+    if (rigSelectedClip_ < 0) {
+        rigSelectedClip_ = 0;
+    }
+    if (static_cast<u32>(rigSelectedClip_) >= node.rig.clips.size()) {
+        rigSelectedClip_ = static_cast<i32>(node.rig.clips.size()) - 1;
+    }
+    const u32 clip = static_cast<u32>(rigSelectedClip_);
+    if (rigSelectedJoint_ < 0) {
+        rigSelectedJoint_ = 0;
+    }
+    if (static_cast<u32>(rigSelectedJoint_) >= node.rig.skeleton.joints.size()) {
+        rigSelectedJoint_ = static_cast<i32>(node.rig.skeleton.joints.size()) - 1;
+    }
+    if (rigSelectedTrack_ < 0 || rigSelectedTrack_ > 2) {
+        rigSelectedTrack_ = 0;
+    }
+    const animation::TrackPath path = static_cast<animation::TrackPath>(rigSelectedTrack_);
+    const u32 joint = static_cast<u32>(rigSelectedJoint_);
+    auto trackIndex = [&]() { return findRigTrack(node.rig, clip, joint, path); };
+    auto selectedTrack = [&]() -> animation::Track * {
+        const i32 index = trackIndex();
+        if (index < 0 || rigSelectedKey_ < 0) {
+            return nullptr;
+        }
+        animation::Track &track = node.rig.clips[clip].tracks[static_cast<usize>(index)];
+        if (static_cast<u32>(rigSelectedKey_) >= track.times.size()) {
+            return nullptr;
+        }
+        return &track;
+    };
+    auto clampComponent = [&]() {
+        const u32 comps = rigPathComponents(path);
+        if (rigSelectedComponent_ < 0 || static_cast<u32>(rigSelectedComponent_) >= comps) {
+            rigSelectedComponent_ = 0;
+        }
+    };
+    auto nudgeTime = [&](f32 delta) {
+        animation::Track *track = selectedTrack();
+        if (track == nullptr) {
+            return;
+        }
+        f32 time = track->times[static_cast<usize>(rigSelectedKey_)] + delta;
+        if (time < 0.0f) {
+            time = 0.0f;
+        }
+        const i32 index = trackIndex();
+        if (index >= 0 && core_.moveRigKey(active, clip, static_cast<u32>(index),
+                                           static_cast<u32>(rigSelectedKey_), time)) {
+            const SceneNode *fresh = core_.node(active);
+            if (fresh != nullptr && fresh->hasRig) {
+                const i32 moved = findRigTrack(fresh->rig, clip, joint, path);
+                if (moved >= 0) {
+                    const animation::Track &updated =
+                        fresh->rig.clips[clip].tracks[static_cast<usize>(moved)];
+                    for (usize k = 0u; k < updated.times.size(); ++k) {
+                        if (std::fabs(updated.times[k] - time) < 1e-5f) {
+                            rigSelectedKey_ = static_cast<i32>(k);
+                            break;
+                        }
+                    }
+                }
+            }
+            syncCoreMessages();
+        }
+    };
+    auto nudgeValue = [&](f32 delta) {
+        animation::Track *track = selectedTrack();
+        if (track == nullptr) {
+            return;
+        }
+        clampComponent();
+        const u32 comps = rigPathComponents(track->path);
+        const u32 stride = comps * (track->interpolation == animation::Interpolation::CubicSpline
+                                       ? 3u
+                                       : 1u);
+        const usize base = static_cast<usize>(rigSelectedKey_) * stride +
+                           (track->interpolation == animation::Interpolation::CubicSpline ? comps
+                                                                                         : 0u);
+        if (base + comps > track->values.size()) {
+            return;
+        }
+        f32 values[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (u32 c = 0u; c < comps; ++c) {
+            values[c] = track->values[base + c];
+        }
+        values[static_cast<usize>(rigSelectedComponent_)] += delta;
+        const i32 index = trackIndex();
+        if (index >= 0 && core_.setRigKeyValue(active, clip, static_cast<u32>(index),
+                                               static_cast<u32>(rigSelectedKey_), values, comps)) {
+            syncCoreMessages();
+        }
+    };
+    if (leftClicked && click.y >= rowY && click.y <= rowY + 18.0f) {
+        for (u32 c = 0u; c < node.rig.clips.size() && c < 6u; ++c) {
+            const ui::Rect tab{content.x + 6.0f + static_cast<f32>(c) * 84.0f, rowY, 80.0f, 18.0f};
+            if (tab.contains(click)) {
+                rigSelectedClip_ = static_cast<i32>(c);
+                rigSelectedKey_ = -1;
+                return true;
+            }
+        }
+    }
+    if (leftClicked) {
+        if (buttonRect(0.0f, 50.0f).contains(click)) {
+            if (core_.rigPreviewActive() && core_.rigPreviewNode() == active &&
+                !core_.rigPreviewMachine() && core_.rigPreviewClip() == clip) {
+                (void)core_.setRigPreviewPlaying(!core_.rigPreviewPlaying());
+            } else if (core_.startRigPreview(active, clip)) {
+                rigSelectedKey_ = -1;
+            }
+            return true;
+        }
+        if (buttonRect(54.0f, 54.0f).contains(click)) {
+            if (core_.setRigClipLoop(active, clip, !node.rig.clips[clip].loop)) {
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(112.0f, 44.0f).contains(click)) {
+            i32 index = trackIndex();
+            if (index < 0 && core_.addRigTrack(active, clip, joint, path)) {
+                syncCoreMessages();
+                index = trackIndex();
+            }
+            if (index >= 0) {
+                f32 time = 0.0f;
+                if (core_.rigPreviewActive() && core_.rigPreviewNode() == active &&
+                    !core_.rigPreviewMachine() && core_.rigPreviewClip() == clip) {
+                    time = core_.rigPreviewTime();
+                }
+                animation::Pose pose;
+                animation::sampleClip(node.rig.clips[clip], node.rig.skeleton, time,
+                                      node.rig.clips[clip].loop, pose);
+                f32 values[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                if (joint < pose.joints.size()) {
+                    const animation::JointTransform &jt = pose.joints[joint];
+                    if (path == animation::TrackPath::Translation) {
+                        values[0] = jt.translation.x;
+                        values[1] = jt.translation.y;
+                        values[2] = jt.translation.z;
+                    } else if (path == animation::TrackPath::Rotation) {
+                        values[0] = jt.rotation.x;
+                        values[1] = jt.rotation.y;
+                        values[2] = jt.rotation.z;
+                        values[3] = jt.rotation.w;
+                    } else {
+                        values[0] = jt.scale.x;
+                        values[1] = jt.scale.y;
+                        values[2] = jt.scale.z;
+                    }
+                }
+                if (core_.addRigKey(active, clip, static_cast<u32>(index), time, values,
+                                    rigPathComponents(path))) {
+                    const SceneNode *fresh = core_.node(active);
+                    if (fresh != nullptr && fresh->hasRig) {
+                        const i32 added = findRigTrack(fresh->rig, clip, joint, path);
+                        if (added >= 0) {
+                            const animation::Track &updated =
+                                fresh->rig.clips[clip].tracks[static_cast<usize>(added)];
+                            for (usize k = 0u; k < updated.times.size(); ++k) {
+                                if (std::fabs(updated.times[k] - time) < 1e-5f) {
+                                    rigSelectedKey_ = static_cast<i32>(k);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    syncCoreMessages();
+                }
+            }
+            return true;
+        }
+        if (buttonRect(160.0f, 44.0f).contains(click)) {
+            const i32 index = trackIndex();
+            if (index >= 0 && rigSelectedKey_ >= 0 &&
+                core_.removeRigKey(active, clip, static_cast<u32>(index),
+                                   static_cast<u32>(rigSelectedKey_))) {
+                rigSelectedKey_ = -1;
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(208.0f, 26.0f).contains(click)) {
+            nudgeTime(-0.1f);
+            return true;
+        }
+        if (buttonRect(238.0f, 26.0f).contains(click)) {
+            nudgeTime(0.1f);
+            return true;
+        }
+        if (buttonRect(268.0f, 46.0f).contains(click)) {
+            const u32 comps = rigPathComponents(path);
+            rigSelectedComponent_ = (rigSelectedComponent_ + 1) % static_cast<i32>(comps);
+            return true;
+        }
+        if (buttonRect(318.0f, 26.0f).contains(click)) {
+            nudgeValue(-0.1f);
+            return true;
+        }
+        if (buttonRect(348.0f, 26.0f).contains(click)) {
+            nudgeValue(0.1f);
+            return true;
+        }
+        if (buttonRect(378.0f, 50.0f).contains(click)) {
+            if (core_.addRigTrack(active, clip, joint, path)) {
+                rigSelectedKey_ = -1;
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(432.0f, 50.0f).contains(click)) {
+            const i32 index = trackIndex();
+            if (index >= 0 && core_.removeRigTrack(active, clip, static_cast<u32>(index))) {
+                rigSelectedKey_ = -1;
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(486.0f, 36.0f).contains(click)) {
+            if (core_.importRigForNode(active)) {
+                rigSelectedKey_ = -1;
+                appendLog("rig importe");
+            } else {
+                appendLog("rig: %s", core_.lastMessage().c_str());
+            }
+            syncCoreMessages();
+            return true;
+        }
+    }
+    if ((leftClicked && timeline.contains(click)) || (rigScrubbing_ && leftDown)) {
+        if (node.rig.clips.empty()) {
+            return true;
+        }
+        if (leftClicked) {
+            if (!(core_.rigPreviewActive() && core_.rigPreviewNode() == active &&
+                  !core_.rigPreviewMachine() && core_.rigPreviewClip() == clip)) {
+                if (!core_.startRigPreview(active, clip)) {
+                    return true;
+                }
+            }
+            (void)core_.setRigPreviewPlaying(false);
+            rigScrubbing_ = true;
+        }
+        const f32 denominator = timeline.w > 1.0f ? timeline.w : 1.0f;
+        const f32 fraction = clampf((click.x - timeline.x) / denominator, 0.0f, 1.0f);
+        const f32 duration = node.rig.clips[clip].duration > 0.0f
+                                 ? node.rig.clips[clip].duration
+                                 : 1.0f;
+        (void)core_.setRigPreviewTime(fraction * duration);
+        return true;
+    }
+    if (leftClicked && click.y >= listTop && click.y < content.y + content.h) {
+        const f32 bonesX = content.x + 6.0f;
+        const f32 bonesW = 130.0f;
+        if (click.x >= bonesX && click.x < bonesX + bonesW) {
+            const i32 row = static_cast<i32>((click.y - listTop) / 15.0f);
+            if (row >= 0 && static_cast<u32>(row) < node.rig.skeleton.joints.size()) {
+                rigSelectedJoint_ = row;
+                rigSelectedKey_ = -1;
+                rigSelectedComponent_ = 0;
+                return true;
+            }
+        }
+        const f32 rightX = content.x + 142.0f;
+        if (click.x >= rightX) {
+            if (click.y >= listTop && click.y <= listTop + 18.0f) {
+                for (u32 t = 0u; t < 3u; ++t) {
+                    const ui::Rect trackButton{rightX + static_cast<f32>(t) * 44.0f, listTop,
+                                               42.0f, 18.0f};
+                    if (trackButton.contains(click)) {
+                        rigSelectedTrack_ = static_cast<i32>(t);
+                        rigSelectedKey_ = -1;
+                        rigSelectedComponent_ = 0;
+                        return true;
+                    }
+                }
+            }
+            const f32 keysTop = listTop + 22.0f;
+            if (click.y >= keysTop) {
+                const i32 index = trackIndex();
+                if (index >= 0) {
+                    const animation::Track &track =
+                        node.rig.clips[clip].tracks[static_cast<usize>(index)];
+                    const i32 row = static_cast<i32>((click.y - keysTop) / 14.0f);
+                    if (row >= 0 && static_cast<u32>(row) < track.times.size()) {
+                        rigSelectedKey_ = row;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool Editor::handleMachineClick(Engine &engine, const ui::Rect &content, const Vec2 &click,
+                                bool leftDown, bool leftClicked, NodeId active,
+                                SceneNode &node) noexcept
+{
+    (void)engine;
+    (void)leftDown;
+    const f32 rowY = content.y + 26.0f;
+    const f32 btnY = rowY + 22.0f;
+    const f32 listTop = btnY + 24.0f;
+    auto stateButton = [&](f32 offset, f32 width) {
+        return ui::Rect{content.x + 6.0f + offset, rowY, width, 18.0f};
+    };
+    auto transButton = [&](f32 offset, f32 width) {
+        return ui::Rect{content.x + 6.0f + offset, btnY, width, 18.0f};
+    };
+    if (!node.hasRig || node.rig.clips.empty()) {
+        return false;
+    }
+    if (rigSelectedState_ < 0) {
+        rigSelectedState_ = 0;
+    }
+    if (!node.rig.states.empty() &&
+        static_cast<u32>(rigSelectedState_) >= node.rig.states.size()) {
+        rigSelectedState_ = static_cast<i32>(node.rig.states.size()) - 1;
+    }
+    if (rigSelectedTransition_ >= static_cast<i32>(node.rig.transitions.size())) {
+        rigSelectedTransition_ = node.rig.transitions.empty()
+                                     ? -1
+                                     : static_cast<i32>(node.rig.transitions.size()) - 1;
+    }
+    if (!leftClicked) {
+        return false;
+    }
+    if (stateButton(0.0f, 48.0f).contains(click)) {
+        if (core_.addRigState(active, nullptr, 0u)) {
+            rigSelectedState_ = static_cast<i32>(node.rig.states.size()) - 1;
+            syncCoreMessages();
+        }
+        return true;
+    }
+    if (stateButton(52.0f, 48.0f).contains(click)) {
+        if (!node.rig.states.empty() &&
+            core_.removeRigState(active, static_cast<u32>(rigSelectedState_))) {
+            if (node.rig.states.empty()) {
+                rigSelectedState_ = 0;
+            } else if (static_cast<u32>(rigSelectedState_) >= node.rig.states.size()) {
+                rigSelectedState_ = static_cast<i32>(node.rig.states.size()) - 1;
+            }
+            rigSelectedTransition_ = -1;
+            syncCoreMessages();
+        }
+        return true;
+    }
+    if (stateButton(104.0f, 48.0f).contains(click)) {
+        if (!node.rig.states.empty() &&
+            core_.setRigInitialState(active, static_cast<u32>(rigSelectedState_))) {
+            syncCoreMessages();
+        }
+        return true;
+    }
+    if (stateButton(156.0f, 42.0f).contains(click) || stateButton(202.0f, 42.0f).contains(click)) {
+        if (!node.rig.states.empty()) {
+            const animation::StateDef &state = node.rig.states[static_cast<usize>(rigSelectedState_)];
+            const u32 count = static_cast<u32>(node.rig.clips.size());
+            const i32 delta = stateButton(156.0f, 42.0f).contains(click) ? -1 : 1;
+            const u32 clip = static_cast<u32>((static_cast<i32>(state.clip) + delta + static_cast<i32>(count)) % static_cast<i32>(count));
+            if (core_.setRigState(active, static_cast<u32>(rigSelectedState_), state.name, clip,
+                                  state.loop, state.speed)) {
+                syncCoreMessages();
+            }
+        }
+        return true;
+    }
+    if (stateButton(248.0f, 52.0f).contains(click)) {
+        if (!node.rig.states.empty()) {
+            const animation::StateDef &state = node.rig.states[static_cast<usize>(rigSelectedState_)];
+            if (core_.setRigState(active, static_cast<u32>(rigSelectedState_), state.name,
+                                  state.clip, !state.loop, state.speed)) {
+                syncCoreMessages();
+            }
+        }
+        return true;
+    }
+    if (stateButton(304.0f, 38.0f).contains(click) || stateButton(346.0f, 38.0f).contains(click)) {
+        if (!node.rig.states.empty()) {
+            const animation::StateDef &state = node.rig.states[static_cast<usize>(rigSelectedState_)];
+            f32 speed = state.speed + (stateButton(304.0f, 38.0f).contains(click) ? -0.1f : 0.1f);
+            if (speed < 0.0f) {
+                speed = 0.0f;
+            }
+            if (core_.setRigState(active, static_cast<u32>(rigSelectedState_), state.name,
+                                  state.clip, state.loop, speed)) {
+                syncCoreMessages();
+            }
+        }
+        return true;
+    }
+    if (transButton(0.0f, 48.0f).contains(click)) {
+        if (!node.rig.states.empty()) {
+            const u32 from = static_cast<u32>(rigSelectedState_);
+            const u32 to = node.rig.states.size() > 1u ? (from + 1u) % static_cast<u32>(node.rig.states.size()) : from;
+            if (core_.addRigTransition(active, from, to, 0.2f, "go")) {
+                rigSelectedTransition_ = static_cast<i32>(node.rig.transitions.size()) - 1;
+                syncCoreMessages();
+            }
+        }
+        return true;
+    }
+    if (transButton(52.0f, 48.0f).contains(click)) {
+        if (rigSelectedTransition_ >= 0 &&
+            core_.removeRigTransition(active, static_cast<u32>(rigSelectedTransition_))) {
+            if (node.rig.transitions.empty()) {
+                rigSelectedTransition_ = -1;
+            } else if (static_cast<u32>(rigSelectedTransition_) >= node.rig.transitions.size()) {
+                rigSelectedTransition_ = static_cast<i32>(node.rig.transitions.size()) - 1;
+            }
+            syncCoreMessages();
+        }
+        return true;
+    }
+    if (rigSelectedTransition_ >= 0 &&
+        static_cast<u32>(rigSelectedTransition_) < node.rig.transitions.size()) {
+        const animation::TransitionDef &tr =
+            node.rig.transitions[static_cast<usize>(rigSelectedTransition_)];
+        auto applyTransition = [&](u32 from, u32 to, f32 duration, const char *trigger) {
+            if (core_.setRigTransition(active, static_cast<u32>(rigSelectedTransition_), from, to,
+                                       duration, trigger)) {
+                syncCoreMessages();
+            }
+        };
+        if (transButton(104.0f, 42.0f).contains(click) || transButton(150.0f, 42.0f).contains(click)) {
+            const i32 count = static_cast<i32>(node.rig.states.size());
+            i32 current = tr.from == animation::kAnyState ? -1 : static_cast<i32>(tr.from);
+            current += transButton(104.0f, 42.0f).contains(click) ? -1 : 1;
+            if (current < -1) {
+                current = count - 1;
+            }
+            if (current >= count) {
+                current = -1;
+            }
+            applyTransition(current < 0 ? animation::kAnyState : static_cast<u32>(current), tr.to,
+                            tr.duration, tr.trigger);
+            return true;
+        }
+        if (transButton(196.0f, 38.0f).contains(click) || transButton(238.0f, 38.0f).contains(click)) {
+            const i32 count = static_cast<i32>(node.rig.states.size());
+            i32 to = static_cast<i32>(tr.to) + (transButton(196.0f, 38.0f).contains(click) ? -1 : 1);
+            if (to < 0) {
+                to = count - 1;
+            }
+            if (to >= count) {
+                to = 0;
+            }
+            applyTransition(tr.from, static_cast<u32>(to), tr.duration, tr.trigger);
+            return true;
+        }
+        if (transButton(280.0f, 38.0f).contains(click) || transButton(322.0f, 38.0f).contains(click)) {
+            f32 duration = tr.duration + (transButton(280.0f, 38.0f).contains(click) ? -0.1f : 0.1f);
+            if (duration < 0.0f) {
+                duration = 0.0f;
+            }
+            applyTransition(tr.from, tr.to, duration, tr.trigger);
+            return true;
+        }
+        if (transButton(364.0f, 50.0f).contains(click)) {
+            if (!(core_.rigPreviewActive() && core_.rigPreviewNode() == active &&
+                  core_.rigPreviewMachine())) {
+                (void)core_.startRigMachinePreview(active);
+            }
+            (void)core_.triggerRigPreview(tr.trigger);
+            syncCoreMessages();
+            return true;
+        }
+    }
+    if (transButton(418.0f, 58.0f).contains(click)) {
+        if (core_.rigPreviewActive() && core_.rigPreviewNode() == active &&
+            core_.rigPreviewMachine()) {
+            (void)core_.stopRigPreview();
+        } else if (core_.startRigMachinePreview(active)) {
+            rigSelectedState_ = static_cast<i32>(core_.rigPreviewState());
+        }
+        syncCoreMessages();
+        return true;
+    }
+    if (transButton(480.0f, 44.0f).contains(click)) {
+        if (core_.rigPreviewActive() && core_.rigPreviewNode() == active &&
+            core_.rigPreviewMachine()) {
+            (void)core_.setRigPreviewPlaying(!core_.rigPreviewPlaying());
+        } else if (core_.startRigMachinePreview(active)) {
+            rigSelectedState_ = static_cast<i32>(core_.rigPreviewState());
+        }
+        syncCoreMessages();
+        return true;
+    }
+    if (click.y >= listTop && click.y < content.y + content.h) {
+        const f32 statesX = content.x + 6.0f;
+        const f32 statesW = 140.0f;
+        if (click.x >= statesX && click.x < statesX + statesW) {
+            const i32 row = static_cast<i32>((click.y - listTop) / 15.0f);
+            if (row >= 0 && static_cast<u32>(row) < node.rig.states.size()) {
+                rigSelectedState_ = row;
+                return true;
+            }
+        }
+        const f32 transX = content.x + 150.0f;
+        if (click.x >= transX) {
+            const i32 row = static_cast<i32>((click.y - listTop) / 15.0f);
+            if (row >= 0 && static_cast<u32>(row) < node.rig.transitions.size()) {
+                rigSelectedTransition_ = row;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool Editor::handleAnimationClick(Engine &engine, const Vec2 &click, bool leftDown,
                                   bool leftClicked) noexcept
 {
@@ -1371,17 +2239,39 @@ bool Editor::handleAnimationClick(Engine &engine, const Vec2 &click, bool leftDo
     if (animScrubbing_ && !leftDown) {
         animScrubbing_ = false;
     }
+    if (rigScrubbing_ && !leftDown) {
+        rigScrubbing_ = false;
+    }
     ui::Rect content;
     if (core_.playing() || !activePanelRect(PanelId::Animation, content)) {
         return false;
     }
-    if (!leftClicked && !(animScrubbing_ && leftDown)) {
+    if (!leftClicked && !((animScrubbing_ || rigScrubbing_) && leftDown)) {
         return false;
+    }
+    if (leftClicked) {
+        const f32 tabX = content.x + content.w - 180.0f;
+        for (u32 m = 0u; m < 3u; ++m) {
+            const ui::Rect tab{tabX + static_cast<f32>(m) * 60.0f, content.y + 2.0f, 58.0f,
+                               18.0f};
+            if (tab.contains(click)) {
+                animMode_ = static_cast<AnimMode>(m);
+                animScrubbing_ = false;
+                rigScrubbing_ = false;
+                return true;
+            }
+        }
     }
     const NodeId active = core_.activeNode();
     SceneNode *node = core_.node(active);
     if (node == nullptr) {
         return false;
+    }
+    if (animMode_ == AnimMode::Skeleton) {
+        return handleRigClick(engine, content, click, leftDown, leftClicked, active, *node);
+    }
+    if (animMode_ == AnimMode::Machine) {
+        return handleMachineClick(engine, content, click, leftDown, leftClicked, active, *node);
     }
     const u32 clipCount = node->hasAnimation ? node->animation.clipCount : 0u;
     u32 clip = 0;
@@ -1653,10 +2543,428 @@ void Editor::drawCodeContent(Engine &engine, const ui::Rect &content) noexcept
     }
 }
 
+void Editor::drawRigContent(Engine &engine, const ui::Rect &content,
+                            const SceneNode &node) noexcept
+{
+    const f32 rowY = content.y + 26.0f;
+    const f32 btnY = rowY + 22.0f;
+    const f32 timelineY = btnY + 24.0f;
+    const f32 timelineWidth = content.w - 108.0f > 40.0f ? content.w - 108.0f : 40.0f;
+    const ui::Rect timeline{content.x + 92.0f, timelineY, timelineWidth, 16.0f};
+    const f32 listTop = timelineY + 22.0f;
+    auto button = [&](f32 offset, f32 width, const char *label, bool highlight) {
+        const i32 x = static_cast<i32>(content.x) + 6 + static_cast<i32>(offset);
+        engine.fillRect(x, static_cast<i32>(btnY), static_cast<i32>(width), 18,
+                        toColor(highlight ? 0x2F4668 : 0x2A2A36));
+        engine.drawText(x + 4, static_cast<i32>(btnY) + 3, toColor(0xD2D2DC), label, 11, false);
+    };
+    if (!node.hasRig) {
+        button(0.0f, 96.0f, "Importer rig", false);
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(rowY) + 28,
+                        toColor(0x7A7A88),
+                        "Aucun rig. Importez le skin du modele cuit pour editer os et cles.", 12,
+                        false);
+        return;
+    }
+    if (node.rig.clips.empty()) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(rowY) + 4,
+                        toColor(0x7A7A88), "Aucun clip dans le rig", 12, false);
+        return;
+    }
+    if (rigSelectedClip_ < 0) {
+        rigSelectedClip_ = 0;
+    }
+    if (static_cast<u32>(rigSelectedClip_) >= node.rig.clips.size()) {
+        rigSelectedClip_ = static_cast<i32>(node.rig.clips.size()) - 1;
+    }
+    if (rigSelectedJoint_ < 0) {
+        rigSelectedJoint_ = 0;
+    }
+    if (static_cast<u32>(rigSelectedJoint_) >= node.rig.skeleton.joints.size()) {
+        rigSelectedJoint_ = static_cast<i32>(node.rig.skeleton.joints.size()) - 1;
+    }
+    if (rigSelectedTrack_ < 0 || rigSelectedTrack_ > 2) {
+        rigSelectedTrack_ = 0;
+    }
+    const u32 clipIndex = static_cast<u32>(rigSelectedClip_);
+    const animation::AnimationClip &clip = node.rig.clips[clipIndex];
+    const u32 joint = static_cast<u32>(rigSelectedJoint_);
+    const animation::TrackPath path = static_cast<animation::TrackPath>(rigSelectedTrack_);
+    const u32 comps = rigPathComponents(path);
+    if (rigSelectedComponent_ < 0 || static_cast<u32>(rigSelectedComponent_) >= comps) {
+        rigSelectedComponent_ = 0;
+    }
+    for (u32 c = 0u; c < node.rig.clips.size() && c < 6u; ++c) {
+        const bool selected = c == clipIndex;
+        const i32 x = static_cast<i32>(content.x) + 6 + static_cast<i32>(c) * 84;
+        engine.fillRect(x, static_cast<i32>(rowY), 80, 18,
+                        toColor(selected ? 0x2F2F3D : 0x24242F));
+        if (selected) {
+            engine.fillRect(x, static_cast<i32>(rowY) + 16, 80, 2, toColor(0x4FA3FF));
+        }
+        engine.drawText(x + 4, static_cast<i32>(rowY) + 3,
+                        toColor(selected ? 0xE6E9F2 : 0x8E96AA), node.rig.clips[c].name, 11,
+                        selected);
+    }
+    const bool previewHere = core_.rigPreviewActive() && core_.rigPreviewNode() == node.id &&
+                             !core_.rigPreviewMachine() && core_.rigPreviewClip() == clipIndex;
+    button(0.0f, 50.0f, previewHere && core_.rigPreviewPlaying() ? "Pause" : "Play", previewHere);
+    button(54.0f, 54.0f, clip.loop ? "Loop: on" : "Loop: off", clip.loop);
+    button(112.0f, 44.0f, "+Cle", false);
+    button(160.0f, 44.0f, "-Cle", false);
+    button(208.0f, 26.0f, "T-", false);
+    button(238.0f, 26.0f, "T+", false);
+    char compLabel[16];
+    static const char kCompNames[4] = {'X', 'Y', 'Z', 'W'};
+    std::snprintf(compLabel, sizeof(compLabel), "Comp: %c", kCompNames[rigSelectedComponent_]);
+    button(268.0f, 46.0f, compLabel, false);
+    button(318.0f, 26.0f, "V-", false);
+    button(348.0f, 26.0f, "V+", false);
+    button(378.0f, 50.0f, "+Piste", false);
+    button(432.0f, 50.0f, "-Piste", false);
+    button(486.0f, 36.0f, "Rig", false);
+    const f32 duration = clip.duration > 0.0f ? clip.duration : 1.0f;
+    engine.drawText(static_cast<i32>(content.x) + 6, static_cast<i32>(timelineY) + 2,
+                    toColor(0x8E96AA), "Timeline", 11, false);
+    engine.fillRect(static_cast<i32>(timeline.x), static_cast<i32>(timeline.y),
+                    static_cast<i32>(timeline.w), static_cast<i32>(timeline.h),
+                    toColor(0x1B1B24));
+    const i32 trackIndex = findRigTrack(node.rig, clipIndex, joint, path);
+    if (trackIndex >= 0) {
+        const animation::Track &track = clip.tracks[static_cast<usize>(trackIndex)];
+        for (u32 k = 0u; k < track.times.size(); ++k) {
+            const f32 fraction = clampf(track.times[k] / duration, 0.0f, 1.0f);
+            const i32 x = static_cast<i32>(timeline.x + fraction * timeline.w);
+            const bool selected = static_cast<i32>(k) == rigSelectedKey_;
+            engine.fillRect(x - 1, static_cast<i32>(timeline.y) + 2, 3, 12,
+                            toColor(selected ? 0xFFFFFF : 0xFFD24A));
+        }
+    }
+    if (previewHere) {
+        const f32 fraction = clampf(core_.rigPreviewTime() / duration, 0.0f, 1.0f);
+        const i32 x = static_cast<i32>(timeline.x + fraction * timeline.w);
+        engine.fillRect(x - 1, static_cast<i32>(timeline.y) - 2, 2, 20, toColor(0xE05A5A));
+    }
+    engine.fillRect(static_cast<i32>(content.x) + 4, static_cast<i32>(listTop) - 2,
+                    static_cast<i32>(content.w) - 8, 1, toColor(0x3A4158));
+    const f32 bonesX = content.x + 6.0f;
+    const f32 bonesW = 130.0f;
+    for (u32 j = 0u; j < node.rig.skeleton.joints.size(); ++j) {
+        const f32 y = listTop + static_cast<f32>(j) * 15.0f;
+        if (y + 14.0f > content.y + content.h) {
+            break;
+        }
+        const bool selected = static_cast<i32>(j) == rigSelectedJoint_;
+        if (selected) {
+            engine.fillRect(static_cast<i32>(bonesX), static_cast<i32>(y),
+                            static_cast<i32>(bonesW), 14, toColor(0x2F4668));
+        }
+        char jointName[24];
+        std::snprintf(jointName, sizeof(jointName), "%.20s", node.rig.skeleton.joints[j].name);
+        engine.drawText(static_cast<i32>(bonesX) + 4, static_cast<i32>(y) + 1,
+                        toColor(selected ? 0xF0F4FF : 0xC8CCD8), jointName, 11, selected);
+    }
+    const f32 rightX = content.x + 142.0f;
+    for (u32 t = 0u; t < 3u; ++t) {
+        const bool selected = static_cast<i32>(t) == rigSelectedTrack_;
+        const i32 x = static_cast<i32>(rightX) + static_cast<i32>(t) * 44;
+        engine.fillRect(x, static_cast<i32>(listTop), 42, 18,
+                        toColor(selected ? 0x2F4668 : 0x2A2A36));
+        engine.drawText(x + 4, static_cast<i32>(listTop) + 3, toColor(0xD2D2DC),
+                        rigPathLabel(static_cast<animation::TrackPath>(t)), 11, selected);
+    }
+    const f32 keysTop = listTop + 22.0f;
+    if (trackIndex >= 0) {
+        const animation::Track &track = clip.tracks[static_cast<usize>(trackIndex)];
+        const u32 stride = comps * (track.interpolation == animation::Interpolation::CubicSpline
+                                       ? 3u
+                                       : 1u);
+        for (u32 k = 0u; k < track.times.size(); ++k) {
+            const f32 y = keysTop + static_cast<f32>(k) * 14.0f;
+            if (y + 14.0f > content.y + content.h) {
+                break;
+            }
+            const bool selected = static_cast<i32>(k) == rigSelectedKey_;
+            if (selected) {
+                engine.fillRect(static_cast<i32>(rightX), static_cast<i32>(y),
+                                static_cast<i32>(content.x + content.w - rightX - 4.0f), 14,
+                                toColor(0x2F4668));
+            }
+            const usize base = static_cast<usize>(k) * stride +
+                               (track.interpolation == animation::Interpolation::CubicSpline ? comps
+                                                                                             : 0u);
+            char keyText[96];
+            if (comps == 4u) {
+                std::snprintf(keyText, sizeof(keyText), "t=%.2f  %.2f %.2f %.2f %.2f",
+                              static_cast<double>(track.times[k]),
+                              static_cast<double>(base + 0u < track.values.size() ? track.values[base] : 0.0f),
+                              static_cast<double>(base + 1u < track.values.size() ? track.values[base + 1u] : 0.0f),
+                              static_cast<double>(base + 2u < track.values.size() ? track.values[base + 2u] : 0.0f),
+                              static_cast<double>(base + 3u < track.values.size() ? track.values[base + 3u] : 0.0f));
+            } else {
+                std::snprintf(keyText, sizeof(keyText), "t=%.2f  %.2f %.2f %.2f",
+                              static_cast<double>(track.times[k]),
+                              static_cast<double>(base + 0u < track.values.size() ? track.values[base] : 0.0f),
+                              static_cast<double>(base + 1u < track.values.size() ? track.values[base + 1u] : 0.0f),
+                              static_cast<double>(base + 2u < track.values.size() ? track.values[base + 2u] : 0.0f));
+            }
+            engine.drawText(static_cast<i32>(rightX) + 4, static_cast<i32>(y) + 1,
+                            toColor(selected ? 0xF0F4FF : 0xC8CCD8), keyText, 11, selected);
+        }
+    } else {
+        engine.drawText(static_cast<i32>(rightX), static_cast<i32>(keysTop),
+                        toColor(0x7A7A88), "Aucune piste pour cet os", 11, false);
+    }
+}
+
+void Editor::drawMachineContent(Engine &engine, const ui::Rect &content,
+                                const SceneNode &node) noexcept
+{
+    const f32 rowY = content.y + 26.0f;
+    const f32 btnY = rowY + 22.0f;
+    const f32 listTop = btnY + 24.0f;
+    auto button = [&](f32 x, f32 y, f32 width, const char *label, bool highlight) {
+        const i32 px = static_cast<i32>(content.x) + 6 + static_cast<i32>(x);
+        const i32 py = static_cast<i32>(y);
+        engine.fillRect(px, py, static_cast<i32>(width), 18,
+                        toColor(highlight ? 0x2F4668 : 0x2A2A36));
+        engine.drawText(px + 4, py + 3, toColor(0xD2D2DC), label, 11, false);
+    };
+    if (!node.hasRig || node.rig.clips.empty()) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(rowY) + 4,
+                        toColor(0x7A7A88), "Aucun rig pour editer la machine a etats", 12,
+                        false);
+        return;
+    }
+    if (rigSelectedState_ < 0) {
+        rigSelectedState_ = 0;
+    }
+    if (!node.rig.states.empty() &&
+        static_cast<u32>(rigSelectedState_) >= node.rig.states.size()) {
+        rigSelectedState_ = static_cast<i32>(node.rig.states.size()) - 1;
+    }
+    if (rigSelectedTransition_ >= static_cast<i32>(node.rig.transitions.size())) {
+        rigSelectedTransition_ = node.rig.transitions.empty()
+                                     ? -1
+                                     : static_cast<i32>(node.rig.transitions.size()) - 1;
+    }
+    button(0.0f, rowY, 48.0f, "+Etat", false);
+    button(52.0f, rowY, 48.0f, "-Etat", false);
+    button(104.0f, rowY, 48.0f, "Initial", false);
+    button(156.0f, rowY, 42.0f, "Clip-", false);
+    button(202.0f, rowY, 42.0f, "Clip+", false);
+    const bool stateLoop = !node.rig.states.empty() &&
+                           node.rig.states[static_cast<usize>(rigSelectedState_)].loop;
+    button(248.0f, rowY, 52.0f, stateLoop ? "Loop: on" : "Loop: off", stateLoop);
+    button(304.0f, rowY, 38.0f, "Spd-", false);
+    button(346.0f, rowY, 38.0f, "Spd+", false);
+    button(0.0f, btnY, 48.0f, "+Trans", false);
+    button(52.0f, btnY, 48.0f, "-Trans", false);
+    button(104.0f, btnY, 42.0f, "From-", false);
+    button(150.0f, btnY, 42.0f, "From+", false);
+    button(196.0f, btnY, 38.0f, "To-", false);
+    button(238.0f, btnY, 38.0f, "To+", false);
+    button(280.0f, btnY, 38.0f, "Dur-", false);
+    button(322.0f, btnY, 38.0f, "Dur+", false);
+    button(364.0f, btnY, 50.0f, "Trigger", false);
+    const bool machineHere = core_.rigPreviewActive() && core_.rigPreviewNode() == node.id &&
+                             core_.rigPreviewMachine();
+    button(418.0f, btnY, 58.0f, machineHere ? "Stop" : "Machine", machineHere);
+    button(480.0f, btnY, 44.0f,
+           machineHere && core_.rigPreviewPlaying() ? "Pause" : "Play", machineHere);
+    engine.fillRect(static_cast<i32>(content.x) + 4, static_cast<i32>(listTop) - 2,
+                    static_cast<i32>(content.w) - 8, 1, toColor(0x3A4158));
+    const f32 statesX = content.x + 6.0f;
+    const f32 statesW = 140.0f;
+    for (u32 s = 0u; s < node.rig.states.size(); ++s) {
+        const f32 y = listTop + static_cast<f32>(s) * 15.0f;
+        if (y + 14.0f > content.y + content.h) {
+            break;
+        }
+        const bool selected = static_cast<i32>(s) == rigSelectedState_;
+        if (selected) {
+            engine.fillRect(static_cast<i32>(statesX), static_cast<i32>(y),
+                            static_cast<i32>(statesW), 14, toColor(0x2F4668));
+        }
+        const animation::StateDef &state = node.rig.states[s];
+        const char *clipName = state.clip < node.rig.clips.size()
+                                   ? node.rig.clips[state.clip].name
+                                   : "?";
+        char stateText[64];
+        std::snprintf(stateText, sizeof(stateText), "%.18s [%.12s]", state.name, clipName);
+        engine.drawText(static_cast<i32>(statesX) + 4, static_cast<i32>(y) + 1,
+                        toColor(selected ? 0xF0F4FF : 0xC8CCD8), stateText, 11, selected);
+    }
+    const f32 transX = content.x + 150.0f;
+    for (u32 t = 0u; t < node.rig.transitions.size(); ++t) {
+        const f32 y = listTop + static_cast<f32>(t) * 15.0f;
+        if (y + 14.0f > content.y + content.h) {
+            break;
+        }
+        const bool selected = static_cast<i32>(t) == rigSelectedTransition_;
+        if (selected) {
+            engine.fillRect(static_cast<i32>(transX), static_cast<i32>(y),
+                            static_cast<i32>(content.x + content.w - transX - 4.0f), 14,
+                            toColor(0x2F4668));
+        }
+        const animation::TransitionDef &tr = node.rig.transitions[t];
+        char fromText[16];
+        if (tr.from == animation::kAnyState) {
+            std::snprintf(fromText, sizeof(fromText), "any");
+        } else {
+            std::snprintf(fromText, sizeof(fromText), "%u", static_cast<unsigned>(tr.from));
+        }
+        char transText[96];
+        std::snprintf(transText, sizeof(transText), "%s -> %u  d=%.2f  \"%.16s\"", fromText,
+                      static_cast<unsigned>(tr.to), static_cast<double>(tr.duration), tr.trigger);
+        engine.drawText(static_cast<i32>(transX) + 4, static_cast<i32>(y) + 1,
+                        toColor(selected ? 0xF0F4FF : 0xC8CCD8), transText, 11, selected);
+    }
+    if (machineHere) {
+        engine.drawText(static_cast<i32>(content.x) + 6,
+                        static_cast<i32>(content.y + content.h) - 18,
+                        toColor(0x8EE08E),
+                        uiText("Etat %u -> %u | transition %s | %.2f",
+                               static_cast<unsigned>(core_.rigPreviewState()),
+                               static_cast<unsigned>(core_.rigPreviewState()),
+                               core_.rigPreviewTransitioning() ? "oui" : "non",
+                               static_cast<double>(core_.rigPreviewTransitionProgress())),
+                        11, false);
+    } else {
+        engine.drawText(static_cast<i32>(content.x) + 6,
+                        static_cast<i32>(content.y + content.h) - 18,
+                        toColor(0x8E96AA),
+                        uiText("%u etats | %u transitions",
+                               static_cast<unsigned>(node.rig.states.size()),
+                               static_cast<unsigned>(node.rig.transitions.size())),
+                        11, false);
+    }
+}
+
+void Editor::drawAnimationUi(Engine &engine, const ui::Rect &content) noexcept
+{
+    if (animMode_ != AnimMode::Machine) {
+        return;
+    }
+    const NodeId active = core_.activeNode();
+    const SceneNode *node = core_.node(active);
+    if (node == nullptr || !node->hasRig || node->rig.transitions.empty() ||
+        rigSelectedTransition_ < 0 ||
+        static_cast<u32>(rigSelectedTransition_) >= node->rig.transitions.size()) {
+        return;
+    }
+    const u32 transitionIndex = static_cast<u32>(rigSelectedTransition_);
+    const animation::TransitionDef &tr = node->rig.transitions[transitionIndex];
+    const ui::Id triggerId = ui::hashId("editor.anim.trigger");
+    const bool focused = engine.ui().focusedId() == triggerId;
+    if (rigTriggerNode_ != static_cast<i32>(active) ||
+        rigTriggerTransition_ != rigSelectedTransition_ ||
+        (!focused && std::strcmp(rigTriggerBuf_, tr.trigger) != 0)) {
+        std::snprintf(rigTriggerBuf_, sizeof(rigTriggerBuf_), "%s", tr.trigger);
+        rigTriggerNode_ = static_cast<i32>(active);
+        rigTriggerTransition_ = rigSelectedTransition_;
+    }
+    ui::Context &ui = engine.ui();
+    const ui::Theme &th = ui.theme();
+    ui::PanelOptions panel;
+    panel.direction = ui::Dir::Row;
+    panel.align = ui::Align::Center;
+    panel.gap = 4.0f;
+    panel.padding = 0.0f;
+    panel.background = ui::Color::clear();
+    panel.item.enabled = true;
+    ui.beginRectId(ui::hashId("editor.anim.trigger.panel"),
+                   ui::Rect{content.x + content.w - 250.0f, content.y + content.h - 22.0f,
+                            244.0f, 20.0f},
+                   panel);
+    ui::LabelOptions label;
+    label.fontSize = 11;
+    label.color = th.textDim;
+    label.item.width = 52.0f;
+    ui.label("Trigger", label);
+    ui::TextFieldOptions field;
+    field.fontSize = 11;
+    field.item.height = 18.0f;
+    field.item.width = 180.0f;
+    field.item.enabled = !core_.playing();
+    if (ui.textFieldId(triggerId, rigTriggerBuf_, sizeof(rigTriggerBuf_), field)) {
+        if (core_.setRigTransition(active, transitionIndex, tr.from, tr.to, tr.duration,
+                                   rigTriggerBuf_)) {
+            syncCoreMessages();
+        }
+    }
+    ui.end();
+}
+
+void Editor::drawRigPreviewOverlay(Engine &engine) noexcept
+{
+    if (!core_.rigPreviewActive()) {
+        return;
+    }
+    const SceneNode *node = core_.node(core_.rigPreviewNode());
+    const animation::Pose *pose = core_.rigPreviewPose();
+    const animation::Skeleton *skeleton = core_.rigPreviewSkeleton();
+    if (node == nullptr || pose == nullptr || skeleton == nullptr ||
+        skeleton->joints.empty()) {
+        return;
+    }
+    std::vector<Mat4> world;
+    std::vector<u8> ready;
+    skeleton->computeWorld(*pose, world, ready);
+    const Mat4 model = animation::mat4FromTRS(node->transform.position,
+                                              quatFromEulerYXZ(node->transform.rotation),
+                                              node->transform.scale);
+    std::vector<Vec2> screens(world.size());
+    std::vector<u8> visible(world.size(), 0u);
+    for (usize i = 0u; i < world.size(); ++i) {
+        const Vec3 local(world[i].m[12], world[i].m[13], world[i].m[14]);
+        const Vec4 transformed = transform(model, Vec4(local.x, local.y, local.z, 1.0f));
+        Vec2 screen{};
+        if (projectPoint(engine, Vec3(transformed.x, transformed.y, transformed.z), screen) &&
+            viewportRect_.contains(screen)) {
+            screens[i] = screen;
+            visible[i] = 1u;
+        }
+    }
+    for (usize i = 0u; i < skeleton->joints.size(); ++i) {
+        if (visible[i] == 0u) {
+            continue;
+        }
+        const i32 parent = skeleton->joints[i].parent;
+        if (parent >= 0 && static_cast<usize>(parent) < visible.size() &&
+            visible[static_cast<usize>(parent)] != 0u) {
+            drawLine(engine, screens[static_cast<usize>(parent)], screens[i], 0x5AD8FF);
+        }
+        const bool selected = static_cast<i32>(i) == rigSelectedJoint_;
+        engine.fillRect(static_cast<i32>(screens[i].x) - 2, static_cast<i32>(screens[i].y) - 2,
+                        4, 4, toColor(selected ? 0xFFD24A : 0x8EE08E));
+    }
+    if (rigSelectedJoint_ >= 0 && static_cast<usize>(rigSelectedJoint_) < visible.size() &&
+        visible[static_cast<usize>(rigSelectedJoint_)] != 0u) {
+        const Vec2 point = screens[static_cast<usize>(rigSelectedJoint_)];
+        engine.drawText(static_cast<i32>(point.x) + 6, static_cast<i32>(point.y) - 6,
+                        toColor(0xFFD24A), skeleton->joints[static_cast<usize>(rigSelectedJoint_)].name,
+                        11, true);
+    }
+}
+
 void Editor::drawAnimationContent(Engine &engine, const ui::Rect &content) noexcept
 {
     const NodeId active = core_.activeNode();
     const SceneNode *node = core_.node(active);
+    const f32 modeTabX = content.x + content.w - 180.0f;
+    static const char *const kModeNames[3] = {"Noeuds", "Squelette", "Etats"};
+    for (u32 m = 0u; m < 3u; ++m) {
+        const bool selected = static_cast<u32>(animMode_) == m;
+        const i32 x = static_cast<i32>(modeTabX) + static_cast<i32>(m) * 60;
+        engine.fillRect(x, static_cast<i32>(content.y) + 2, 58, 18,
+                        toColor(selected ? 0x2F4668 : 0x24242F));
+        if (selected) {
+            engine.fillRect(x, static_cast<i32>(content.y) + 18, 58, 2, toColor(0x4FA3FF));
+        }
+        engine.drawText(x + 4, static_cast<i32>(content.y) + 5,
+                        toColor(selected ? 0xE6E9F2 : 0x8E96AA), kModeNames[m], 11, selected);
+    }
     if (node == nullptr) {
         engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(content.y) + 6,
                         toColor(0x7A7A88), "Selectionnez une entite pour editer ses animations",
@@ -1666,6 +2974,14 @@ void Editor::drawAnimationContent(Engine &engine, const ui::Rect &content) noexc
     engine.drawText(static_cast<i32>(content.x) + 6, static_cast<i32>(content.y) + 4,
                     toColor(0xE6E9F2), uiText("Animation - %.32s", node->name.c_str()), 12,
                     true);
+    if (animMode_ == AnimMode::Skeleton) {
+        drawRigContent(engine, content, *node);
+        return;
+    }
+    if (animMode_ == AnimMode::Machine) {
+        drawMachineContent(engine, content, *node);
+        return;
+    }
     const u32 clipCount = node->hasAnimation ? node->animation.clipCount : 0u;
     u32 clip = 0;
     if (clipCount > 0u) {
@@ -1807,6 +3123,8 @@ void Editor::drawZone(Engine &engine, DockZone zone, const ui::Rect &rect) noexc
         drawCodeContent(engine, content);
     } else if (active == PanelId::Animation) {
         drawAnimationContent(engine, content);
+    } else if (active == PanelId::Asset) {
+        drawAssetContent(engine, content);
     }
 }
 
@@ -1948,6 +3266,18 @@ void Editor::drawToolbarUi(Engine &engine) noexcept
                     modeButton)) {
         core_.setSnap(!core_.snapEnabled());
     }
+    modeButton.primary = core_.terrainSelected();
+    if (ui.buttonId(ui::hashId("editor.terrain"), "Terrain", modeButton)) {
+        if (core_.terrain() == nullptr) {
+            terrain::TerrainDesc desc;
+            if (core_.createTerrain(desc)) {
+                sceneNeedsSync_ = true;
+                syncCoreMessages();
+            }
+        } else if (core_.selectTerrain()) {
+            appendLog("terrain selectionne");
+        }
+    }
     modeButton.primary = layoutMenuOpen_;
     if (ui.buttonId(ui::hashId("editor.layout"), "Layout", modeButton)) {
         layoutMenuOpen_ = !layoutMenuOpen_;
@@ -2045,6 +3375,107 @@ void Editor::drawInspectorUi(Engine &engine, const ui::Rect &content) noexcept
                     core_.selection().size() == 1u ? "" : "s"),
              title);
     if (node == nullptr) {
+        if (core_.terrainSelected() && core_.terrain() != nullptr) {
+            const terrain::Terrain *t = core_.terrain();
+            ui::LabelOptions sub;
+            sub.fontSize = 11;
+            sub.color = th.textDim;
+            ui.label(uiText("Heightmap %ux%u  taille %.1f  couches %u", t->resolution(),
+                            t->resolution(), static_cast<double>(t->size()), t->layerCount()), sub);
+            ui::PanelOptions tools;
+            tools.direction = ui::Dir::Row;
+            tools.align = ui::Align::Center;
+            tools.gap = 4.0f;
+            tools.padding = 0.0f;
+            tools.background = ui::Color::clear();
+            tools.item.height = 22.0f;
+            tools.item.enabled = !core_.playing();
+            ui.beginId(ui::hashId("editor.terrain.tools"), tools);
+            ui::ButtonOptions tb;
+            tb.fontSize = 11;
+            tb.paddingX = 5.0f;
+            tb.item.height = 22.0f;
+            tb.item.grow = 1.0f;
+            tb.primary = core_.terrainTool() == terrain::BrushMode::Raise;
+            if (ui.buttonId(ui::hashId("editor.terrain.raise"), "Monter", tb)) {
+                core_.setTerrainTool(terrain::BrushMode::Raise);
+            }
+            tb.primary = core_.terrainTool() == terrain::BrushMode::Lower;
+            if (ui.buttonId(ui::hashId("editor.terrain.lower"), "Baisser", tb)) {
+                core_.setTerrainTool(terrain::BrushMode::Lower);
+            }
+            tb.primary = core_.terrainTool() == terrain::BrushMode::Smooth;
+            if (ui.buttonId(ui::hashId("editor.terrain.smooth"), "Lisser", tb)) {
+                core_.setTerrainTool(terrain::BrushMode::Smooth);
+            }
+            tb.primary = core_.terrainTool() == terrain::BrushMode::Paint;
+            if (ui.buttonId(ui::hashId("editor.terrain.paint"), "Peindre", tb)) {
+                core_.setTerrainTool(terrain::BrushMode::Paint);
+            }
+            ui.end();
+            ui::PanelOptions row;
+            row.direction = ui::Dir::Row;
+            row.align = ui::Align::Center;
+            row.gap = 4.0f;
+            row.padding = 0.0f;
+            row.background = ui::Color::clear();
+            row.item.height = 22.0f;
+            ui.beginId(ui::hashId("editor.terrain.params"), row);
+            ui::ButtonOptions step;
+            step.fontSize = 11;
+            step.paddingX = 5.0f;
+            step.item.height = 22.0f;
+            step.item.grow = 1.0f;
+            if (ui.buttonId(ui::hashId("editor.terrain.radius.minus"), "Rayon -", step)) {
+                core_.setTerrainBrushRadius(core_.terrainBrushRadius() * 0.75f);
+            }
+            if (ui.buttonId(ui::hashId("editor.terrain.radius.plus"), "Rayon +", step)) {
+                core_.setTerrainBrushRadius(core_.terrainBrushRadius() * 1.33f);
+            }
+            if (ui.buttonId(ui::hashId("editor.terrain.strength.minus"), "Force -", step)) {
+                core_.setTerrainBrushStrength(core_.terrainBrushStrength() * 0.75f);
+            }
+            if (ui.buttonId(ui::hashId("editor.terrain.strength.plus"), "Force +", step)) {
+                core_.setTerrainBrushStrength(core_.terrainBrushStrength() * 1.33f);
+            }
+            ui.end();
+            ui::LabelOptions info;
+            info.fontSize = 11;
+            info.color = th.textDim;
+            ui.label(uiText("Rayon %.1f  force %.2f  couche %u",
+                            static_cast<double>(core_.terrainBrushRadius()),
+                            static_cast<double>(core_.terrainBrushStrength()),
+                            core_.terrainPaintLayer() + 1u), info);
+            ui::ButtonOptions layerButton;
+            layerButton.fontSize = 11;
+            layerButton.paddingX = 6.0f;
+            layerButton.item.height = 22.0f;
+            layerButton.item.width = content.w - 16.0f;
+            layerButton.item.enabled = !core_.playing();
+            if (ui.buttonId(ui::hashId("editor.terrain.layer"), "Couche suivante", layerButton)) {
+                core_.setTerrainPaintLayer((core_.terrainPaintLayer() + 1u) %
+                                           (t->layerCount() > 0u ? t->layerCount() : 1u));
+            }
+            if (ui.buttonId(ui::hashId("editor.terrain.material"), "Materiau suivant",
+                            layerButton)) {
+                static const renderer::TextureId kMaterials[4] = {
+                    renderer::TextureId::Grass, renderer::TextureId::Asphalt,
+                    renderer::TextureId::Checker, renderer::TextureId::Wood};
+                usize next = 0u;
+                for (usize i = 0u; i < 4u; ++i) {
+                    if (kMaterials[i] == t->material()) {
+                        next = (i + 1u) % 4u;
+                        break;
+                    }
+                }
+                if (core_.setTerrainMaterial(kMaterials[next])) {
+                    sceneNeedsSync_ = true;
+                    syncCoreMessages();
+                }
+            }
+            ui.end();
+            return;
+        }
         ui::LabelOptions dim;
         dim.fontSize = 11;
         dim.color = th.textDim;
@@ -2155,6 +3586,129 @@ void Editor::drawInspectorUi(Engine &engine, const ui::Rect &content) noexcept
     parentLabel.fontSize = 11;
     parentLabel.color = th.textDim;
     ui.label(uiText("Parent: %s", parentName), parentLabel);
+
+    const char *assetLabel = node->hasRender && node->render.assetPath[0] != '\0'
+                                 ? baseName(node->render.assetPath)
+                                 : "aucun";
+    ui::LabelOptions assetInfo;
+    assetInfo.fontSize = 11;
+    assetInfo.color = th.textDim;
+    ui.label(uiText("Asset: %.40s", assetLabel), assetInfo);
+    const assets::ScannedAsset *selectedAsset =
+        assetSelected_ >= 0 && static_cast<u32>(assetSelected_) < core_.assetCount()
+            ? core_.asset(static_cast<u32>(assetSelected_))
+            : nullptr;
+    ui::ButtonOptions replaceButton;
+    replaceButton.fontSize = 11;
+    replaceButton.paddingX = 6.0f;
+    replaceButton.item.height = 22.0f;
+    replaceButton.item.width = content.w - 22.0f;
+    replaceButton.item.enabled = !core_.playing() && selectedAsset != nullptr &&
+                                 selectedAsset->kind == assets::AssetKind::Model;
+    if (ui.buttonId(ui::hashId("editor.insp.replaceasset", active),
+                    "Remplacer par l'asset selectionne", replaceButton)) {
+        if (applySelectedAssetToNode(active)) {
+            node = core_.node(active);
+        }
+    }
+    ui.end();
+}
+
+void Editor::drawAssetUi(Engine &engine, const ui::Rect &content) noexcept
+{
+    ui::Context &ui = engine.ui();
+    const ui::Theme &th = ui.theme();
+    ui::PanelOptions panel;
+    panel.direction = ui::Dir::Column;
+    panel.align = ui::Align::Stretch;
+    panel.gap = 3.0f;
+    panel.padding = 6.0f;
+    panel.background = ui::Color::clear();
+    panel.clip = true;
+    panel.item.enabled = true;
+    ui.beginRectId(ui::hashId("editor.asset.panel"), content, panel);
+
+    ui::PanelOptions row;
+    row.direction = ui::Dir::Row;
+    row.align = ui::Align::Center;
+    row.gap = 4.0f;
+    row.item.height = 22.0f;
+    ui.beginId(ui::hashId("editor.asset.actions"), row);
+    ui::ButtonOptions button;
+    button.fontSize = 11;
+    button.paddingX = 6.0f;
+    button.item.height = 22.0f;
+    button.item.grow = 1.0f;
+    const u32 count = core_.assetCount();
+    const bool editing = !core_.playing();
+    const i32 selectedIndex =
+        assetSelected_ >= 0 && static_cast<u32>(assetSelected_) < count ? assetSelected_ : -1;
+    const assets::ScannedAsset *selected =
+        selectedIndex >= 0 ? core_.asset(static_cast<u32>(selectedIndex)) : nullptr;
+
+    if (ui.buttonId(ui::hashId("editor.asset.refresh"), "Rafraichir", button)) {
+        (void)core_.refreshAssets();
+        const u32 refreshed = core_.assetCount();
+        if (refreshed == 0u) {
+            assetSelected_ = -1;
+        } else if (assetSelected_ < 0 || static_cast<u32>(assetSelected_) >= refreshed) {
+            assetSelected_ = static_cast<i32>(refreshed) - 1;
+        }
+        appendLog("assets: %u", static_cast<unsigned>(refreshed));
+    }
+    button.item.enabled = editing && selectedIndex >= 0;
+    if (ui.buttonId(ui::hashId("editor.asset.cook"), "Cuire", button)) {
+        if (core_.cookAsset(static_cast<u32>(selectedIndex))) {
+            const u32 refreshed = core_.assetCount();
+            if (refreshed == 0u) {
+                assetSelected_ = -1;
+            } else if (static_cast<u32>(assetSelected_) >= refreshed) {
+                assetSelected_ = static_cast<i32>(refreshed) - 1;
+            }
+            appendLog("asset cuit: %.80s", core_.lastMessage().c_str());
+        } else {
+            appendLog("cuisson: %.120s", core_.lastAssetError().c_str());
+        }
+    }
+    button.item.enabled = editing && count > 0u;
+    if (ui.buttonId(ui::hashId("editor.asset.cookall"), "Tout cuire", button)) {
+        const bool ok = core_.cookAllAssets();
+        const u32 refreshed = core_.assetCount();
+        if (refreshed == 0u) {
+            assetSelected_ = -1;
+        } else if (static_cast<u32>(assetSelected_) >= refreshed) {
+            assetSelected_ = static_cast<i32>(refreshed) - 1;
+        }
+        if (ok) {
+            appendLog("assets: %.100s", core_.lastMessage().c_str());
+        } else {
+            appendLog("cuisson: %.120s", core_.lastAssetError().c_str());
+        }
+    }
+    button.item.enabled = editing && selected != nullptr &&
+                           selected->kind == assets::AssetKind::Model;
+    if (ui.buttonId(ui::hashId("editor.asset.place"), "Placer", button)) {
+        placeSelectedAsset();
+    }
+    ui.end();
+
+    ui::LabelOptions status;
+    status.fontSize = 11;
+    status.item.height = 14.0f;
+    status.color = th.textDim;
+    if (!core_.lastAssetError().empty()) {
+        status.color = ui::Color::rgb(0xE66A6A);
+        ui.label(uiText("%.100s", core_.lastAssetError().c_str()), status);
+    } else if (selected != nullptr) {
+        ui.label(uiText("%.24s | %s | %s", selected->relative.c_str(),
+                        assets::assetKindName(selected->kind),
+                        assets::cookedStateName(selected->state)),
+                 status);
+    } else {
+        ui.label(uiText("%u assets | %.50s", static_cast<unsigned>(count),
+                        core_.assetSourceDir().c_str()),
+                 status);
+    }
     ui.end();
 }
 
@@ -2299,12 +3853,21 @@ void Editor::onOverlay(Engine &engine) noexcept
     }
 
     drawRawPanels(engine);
+    drawRigPreviewOverlay(engine);
 
     drawToolbarUi(engine);
     drawHierarchyFooterUi(engine);
     ui::Rect inspectorContent;
     if (activePanelRect(PanelId::Inspector, inspectorContent)) {
         drawInspectorUi(engine, inspectorContent);
+    }
+    ui::Rect assetContent;
+    if (activePanelRect(PanelId::Asset, assetContent)) {
+        drawAssetUi(engine, assetContent);
+    }
+    ui::Rect animContent;
+    if (activePanelRect(PanelId::Animation, animContent)) {
+        drawAnimationUi(engine, animContent);
     }
     drawLayoutMenuUi(engine);
 
