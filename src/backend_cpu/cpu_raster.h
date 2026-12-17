@@ -540,6 +540,13 @@ struct Surface {
     // units * depth step, in metres. Negative pulls toward the eye.
     f32 polygonOffsetFactor = 0.0f;
     f32 polygonOffsetUnits = 0.0f;
+    // Extended material state.
+    u32 alphaMode = 0;
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    u32 preset = 0;
+    f32 animTime = 0.0f;
+    bool doubleSided = false;
 };
 
 // Per-command material state prepared once per frame by the binning pass: the
@@ -552,6 +559,10 @@ struct PreparedDraw {
     bool normalMap = false;
     bool cull = false;
     bool affine = false;
+    bool blend = false;
+    bool mask = false;
+    f32 sortDepth = 0.0f;
+    u32 drawIndex = 0;
     u32 mipCount = renderer::kAtlasMipCount;
     f32 texelSize = 64.0f;
     i32 lodOffsetBits = 115 << 23;
@@ -1020,6 +1031,11 @@ private:
     u32 *tileOrder_ = nullptr;
     PreparedDraw *preparedDraws_ = nullptr;
     u32 preparedDrawCap_ = 0;
+    // Instanced GPU-style commands are expanded once per frame into ordinary
+    // draw commands so every pass (shadows, occlusion, tiles) sees one draw per
+    // instance with its own model matrix.
+    renderer::RenderCommand *expandedCommands_ = nullptr;
+    u32 expandedCap_ = 0;
     // Per-thread partial results of the parallel binning pass. Slot i owns a
     // contiguous range of input triangles; merging slots in order restores the
     // submission order in every tile whatever the thread count.
