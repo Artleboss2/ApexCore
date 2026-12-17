@@ -565,6 +565,9 @@ struct Span {
     const MipLevel *mips = nullptr;
     f32 mipBias = 0.0f;
     i32 mipBiasFix = 0;
+    u32 mipCount = renderer::kAtlasMipCount;
+    f32 texelSize = 64.0f;
+    i32 lodOffsetBits = 115 << 23;
     // Derivative and 1/w gradient vectors for the pixel loop, packed once per
     // triangle: (du/dx, dv/dx, du/dy, dv/dy) and (diw/dx, diw/dx, diw/dy, diw/dy).
     f32 duv4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -670,12 +673,13 @@ inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f
     const __m128 sq = _mm_mul_ps(d4, d4);
     const __m128 pairSum =
         _mm_add_ps(sq, _mm_shuffle_ps(sq, sq, _MM_SHUFFLE(2, 3, 0, 1)));
-    // 0.5 * log2(footprint^2 * 4096) in 16.16 fixed point straight from the
-    // IEEE bits: ((bits - (127-12)*2^23) >> 8) + bias. No float conversion:
-    // the 64^2 texel scale is folded into the exponent offset.
+    // 0.5 * log2(footprint^2 * texelSize^2) in 16.16 fixed point straight from
+    // the IEEE bits: ((bits - offset) >> 8) + bias. No float conversion: the
+    // texture size is folded into the exponent offset.
     const __m128i lodFixV = _mm_add_epi32(
         _mm_srai_epi32(
-            _mm_sub_epi32(_mm_castps_si128(pairSum), _mm_set1_epi32(115 << 23)), 8),
+            _mm_sub_epi32(_mm_castps_si128(pairSum), _mm_set1_epi32(s.lodOffsetBits)),
+            8),
         _mm_set1_epi32(s.mipBiasFix));
     const i32 lodA = _mm_cvtsi128_si32(lodFixV);
     const i32 lodB =
@@ -685,11 +689,11 @@ inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f
     const f32 dvdx = (s.dvX - uvV * s.diwX) * viewDepth;
     const f32 dudy = (s.duY - uvU * s.diwY) * viewDepth;
     const f32 dvdy = (s.dvY - uvV * s.diwY) * viewDepth;
-    const f32 axS = dudx * 64.0f;
-    const f32 ayS = dvdx * 64.0f;
-    const f32 bxS = dudy * 64.0f;
-    const f32 byS = dvdy * 64.0f;
-    const f32 maxLodF = static_cast<f32>(renderer::kAtlasMipCount - 1u);
+    const f32 axS = dudx * s.texelSize;
+    const f32 ayS = dvdx * s.texelSize;
+    const f32 bxS = dudy * s.texelSize;
+    const f32 byS = dvdy * s.texelSize;
+    const f32 maxLodF = static_cast<f32>(s.mipCount > 0u ? s.mipCount - 1u : 0u);
     f32 lodMajor = 0.5f * fastLog2(axS * axS + ayS * ayS) + s.mipBias;
     f32 lodMinor = 0.5f * fastLog2(bxS * bxS + byS * byS) + s.mipBias;
     lodMajor = lodMajor < 0.0f ? 0.0f : (lodMajor > maxLodF ? maxLodF : lodMajor);
@@ -697,7 +701,7 @@ inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f
     const i32 lodA = static_cast<i32>(lodMajor * 65536.0f);
     const i32 lodB = static_cast<i32>(lodMinor * 65536.0f);
 #endif
-    constexpr i32 kMaxLodFix = static_cast<i32>(renderer::kAtlasMipCount - 1u) << 16;
+    const i32 kMaxLodFix = static_cast<i32>(s.mipCount > 0u ? s.mipCount - 1u : 0u) << 16;
     const i32 lodAc = lodA < 0 ? 0 : (lodA > kMaxLodFix ? kMaxLodFix : lodA);
     const i32 lodBc = lodB < 0 ? 0 : (lodB > kMaxLodFix ? kMaxLodFix : lodB);
     const i32 lodMajFix = lodAc > lodBc ? lodAc : lodBc;
@@ -712,7 +716,7 @@ inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f
         const f32 frac = static_cast<f32>(lodMajFix & 0xFFFF) * (1.0f / 65536.0f);
 #if defined(__SSE2__)
         __m128 tex;
-        if (frac < 0.02f || l0 + 1u >= renderer::kAtlasMipCount) {
+        if (frac < 0.02f || l0 + 1u >= s.mipCount) {
             tex = sampleBilinear(mips[l0], uvU, uvV);
         } else {
             const __m128 lo = sampleBilinear(mips[l0], uvU, uvV);
@@ -723,7 +727,7 @@ inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f
         tg = _mm_cvtss_f32(_mm_shuffle_ps(tex, tex, _MM_SHUFFLE(1, 1, 1, 1)));
         tb = _mm_cvtss_f32(_mm_shuffle_ps(tex, tex, _MM_SHUFFLE(2, 2, 2, 2)));
 #else
-        if (frac < 0.02f || l0 + 1u >= renderer::kAtlasMipCount) {
+        if (frac < 0.02f || l0 + 1u >= s.mipCount) {
             sampleBilinear(mips[l0], uvU, uvV, tr, tg, tb);
         } else {
             f32 r0, g0, b0, r1, g1, b1;
@@ -955,7 +959,7 @@ inline void sampleMipChainQuad(const Span &s, const MipLevel *mips, const Vec4f 
     const Vec4f dudy4 = (Vec4f::set1(s.duY) - uvU4 * Vec4f::set1(s.diwY)) * viewDepth;
     const Vec4f dvdy4 = (Vec4f::set1(s.dvY) - uvV4 * Vec4f::set1(s.diwY)) * viewDepth;
 
-    constexpr i32 kMaxLodFix = static_cast<i32>(renderer::kAtlasMipCount - 1u) << 16;
+    const i32 kMaxLodFix = static_cast<i32>(s.mipCount > 0u ? s.mipCount - 1u : 0u) << 16;
     QuadLodLane lanes[4];
     bool allIso = true;
     bool allAniso = true;
@@ -980,7 +984,7 @@ inline void sampleMipChainQuad(const Span &s, const MipLevel *mips, const Vec4f 
         const __m128i over = _mm_cmpgt_epi32(lo, maxLodI);
         return _mm_or_si128(_mm_and_si128(over, maxLodI), _mm_andnot_si128(over, lo));
     };
-    const __m128i biasI = _mm_set1_epi32(115 << 23);
+    const __m128i biasI = _mm_set1_epi32(s.lodOffsetBits);
     const __m128i mipBiasI = _mm_set1_epi32(s.mipBiasFix);
     const __m128 pairX = _mm_add_ps(_mm_mul_ps(dudx4.m, dudx4.m),
                                     _mm_mul_ps(dvdx4.m, dvdx4.m));
@@ -1062,8 +1066,8 @@ inline void sampleMipChainQuad(const Span &s, const MipLevel *mips, const Vec4f 
     for (u32 k = 0; k < 4u; ++k) {
         const f32 pairX = dudxA[k] * dudxA[k] + dvdxA[k] * dvdxA[k];
         const f32 pairY = dudyA[k] * dudyA[k] + dvdyA[k] * dvdyA[k];
-        const i32 lodFixA = ((std::bit_cast<i32>(pairX) - (115 << 23)) >> 8) + s.mipBiasFix;
-        const i32 lodFixB = ((std::bit_cast<i32>(pairY) - (115 << 23)) >> 8) + s.mipBiasFix;
+        const i32 lodFixA = ((std::bit_cast<i32>(pairX) - s.lodOffsetBits) >> 8) + s.mipBiasFix;
+        const i32 lodFixB = ((std::bit_cast<i32>(pairY) - s.lodOffsetBits) >> 8) + s.mipBiasFix;
         const i32 lodAc = lodFixA < 0 ? 0 : (lodFixA > kMaxLodFix ? kMaxLodFix : lodFixA);
         const i32 lodBc = lodFixB < 0 ? 0 : (lodFixB > kMaxLodFix ? kMaxLodFix : lodFixB);
         const i32 lodMajFix = lodAc > lodBc ? lodAc : lodBc;
@@ -1115,7 +1119,7 @@ inline void sampleMipChainQuad(const Span &s, const MipLevel *mips, const Vec4f 
         alignas(16) f32 fracA[4];
         bool allSingle = true;
         for (u32 k = 0; k < 4u; ++k) {
-            if (lanes[k].frac < 0.02f || l0 + 1u >= renderer::kAtlasMipCount) {
+            if (lanes[k].frac < 0.02f || l0 + 1u >= s.mipCount) {
                 fracA[k] = 0.0f;
             } else {
                 fracA[k] = lanes[k].frac;
@@ -3501,7 +3505,8 @@ void CpuRaster::worker(u32 index) noexcept
 void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 *target,
                         const renderer::Geometry &geometry, const renderer::LinearAtlas *atlas,
                         const renderer::LightBuffer &lights, Vec3 skyColor,
-                        const ViewInfo &view) noexcept
+                        const ViewInfo &view,
+                        const renderer::RuntimeTextureTable *textures) noexcept
 {
     const Vec3 cameraPosition = view.position;
     f32 nearPlane = view.nearPlane;
@@ -3551,6 +3556,7 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
     job.farPlane = farPlane;
     job.geometry = &geometry;
     job.atlas = atlas;
+    job.textures = textures;
     job.lights = &lights;
     job.sky = skyColor;
     job.camera = cameraPosition;
@@ -4399,52 +4405,93 @@ void CpuRaster::prepareDraw(const Job &job, const renderer::RenderCommand &comma
     surface.emissive = Vec3(command.emissiveR, command.emissiveG, command.emissiveB);
     surface.roughness = command.roughness;
     surface.metallic = command.metallic;
-    const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
+    const bool imported = (command.flags & renderer::kRenderImportedMesh) != 0u;
+    const bool runtimeRequested = (command.flags & renderer::kRenderRuntimeTexture) != 0u;
+    const u32 builtinTex = command.texture < renderer::kTextureCount ? command.texture : 0u;
+    const renderer::TextureId texId = static_cast<renderer::TextureId>(builtinTex);
     // APEX_NORMALMAP=0 turns tangent-space normal mapping off for comparison.
     static const bool normalMapsEnabled = [] {
         const char *value = std::getenv("APEX_NORMALMAP");
         return value == nullptr || std::atoi(value) != 0;
     }();
-    surface.normalStrength = normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
+    surface.normalStrength =
+        (!imported && normalMapsEnabled) ? renderer::materialNormalStrength(texId) : 0.0f;
     surface.uvMeters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
-    surface.mipBias = renderer::materialMipBias(texId);
+    surface.mipBias = imported ? 0.0f : renderer::materialMipBias(texId);
     // Per-material polygon offset, carried by the command. APEX_NOBIAS=1 turns
     // it off to compare a coplanar test scene with and without the offset.
     static const bool offsetEnabled = std::getenv("APEX_NOBIAS") == nullptr;
     surface.polygonOffsetFactor = offsetEnabled ? command.polygonOffsetFactor : 0.0f;
     surface.polygonOffsetUnits = offsetEnabled ? command.polygonOffsetUnits : 0.0f;
 
-    // A baked closed mesh starts at vertex 0; a cached patch points at its own
-    // slice and must stay two-sided. APEX_NOCULL turns the cull off: a scene that
-    // loses faces with it on has a winding problem, not a culling problem.
+    // A baked closed mesh starts at vertex 0; a cached patch or an imported
+    // primitive points at its own slice. Imported single-sided materials cull
+    // back faces, imported double-sided materials keep both sides. APEX_NOCULL
+    // turns the cull off: a scene that loses faces with it on has a winding
+    // problem, not a culling problem.
     static const bool cullEnabled = std::getenv("APEX_NOCULL") == nullptr;
-    draw.cull = cullEnabled && command.firstVertex == 0u &&
-                closedSolid(static_cast<renderer::MeshId>(command.mesh));
+    if (imported) {
+        draw.cull = cullEnabled && (command.flags & renderer::kRenderDoubleSided) == 0u;
+    } else {
+        draw.cull = cullEnabled && command.firstVertex == 0u &&
+                    closedSolid(static_cast<renderer::MeshId>(command.mesh));
+    }
     const Mat4 &model = *reinterpret_cast<const Mat4 *>(command.model);
     draw.affine = model.m[3] == 0.0f && model.m[7] == 0.0f && model.m[11] == 0.0f &&
                   model.m[15] == 1.0f;
     draw.texture = command.texture;
-    draw.normalMap = surface.normalStrength > 0.0f && job.atlas->normalPixels != nullptr;
-    const u32 texture = command.texture;
-    for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
-        const u32 levelAtlasSize = renderer::kAtlasSize >> level;
-        const u32 levelTileSize = renderer::kTileSize >> level;
-        const usize tileBase = static_cast<usize>((texture / 4u) * levelTileSize) *
-                                   levelAtlasSize +
-                               (texture % 4u) * levelTileSize;
-        MipLevel &mip = draw.mips[level];
-        mip.base = job.atlas->pixels +
-                   (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
-        mip.rowStride = levelAtlasSize * 4u;
-        mip.mask = levelTileSize - 1u;
-        mip.ts = static_cast<f32>(levelTileSize);
-        if (draw.normalMap) {
-            MipLevel &nmip = draw.normalMips[level];
-            nmip.base = job.atlas->normalPixels +
-                        (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
-            nmip.rowStride = levelAtlasSize * 4u;
-            nmip.mask = levelTileSize - 1u;
-            nmip.ts = static_cast<f32>(levelTileSize);
+    draw.mipCount = renderer::kAtlasMipCount;
+    draw.texelSize = 64.0f;
+    draw.lodOffsetBits = 115 << 23;
+    draw.normalMap = false;
+
+    bool runtimeResolved = false;
+    if (runtimeRequested && command.texture >= renderer::kRuntimeTextureBase &&
+        job.textures != nullptr) {
+        const u32 slot = command.texture - renderer::kRuntimeTextureBase;
+        if (slot < job.textures->count && job.textures->items != nullptr) {
+            const renderer::RuntimeTexture &rt = job.textures->items[slot];
+            if (rt.pixels != nullptr && rt.mipCount > 0u) {
+                const u32 count = rt.mipCount < renderer::kMaxRuntimeMips
+                                      ? rt.mipCount
+                                      : renderer::kMaxRuntimeMips;
+                for (u32 level = 0; level < count; ++level) {
+                    MipLevel &mip = draw.mips[level];
+                    mip.base = rt.pixels + static_cast<usize>(rt.mipOffset[level]) * 4u;
+                    mip.rowStride = rt.mipSize[level] * 4u;
+                    mip.mask = rt.mipSize[level] - 1u;
+                    mip.ts = static_cast<f32>(rt.mipSize[level]);
+                }
+                draw.mipCount = count;
+                draw.texelSize = rt.texelSize;
+                draw.lodOffsetBits = rt.lodOffsetBits;
+                runtimeResolved = true;
+            }
+        }
+    }
+
+    if (!runtimeResolved && job.atlas != nullptr) {
+        draw.normalMap = surface.normalStrength > 0.0f && job.atlas->normalPixels != nullptr;
+        for (u32 level = 0; level < renderer::kAtlasMipCount; ++level) {
+            const u32 levelAtlasSize = renderer::kAtlasSize >> level;
+            const u32 levelTileSize = renderer::kTileSize >> level;
+            const usize tileBase = static_cast<usize>((builtinTex / 4u) * levelTileSize) *
+                                       levelAtlasSize +
+                                   (builtinTex % 4u) * levelTileSize;
+            MipLevel &mip = draw.mips[level];
+            mip.base = job.atlas->pixels +
+                       (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
+            mip.rowStride = levelAtlasSize * 4u;
+            mip.mask = levelTileSize - 1u;
+            mip.ts = static_cast<f32>(levelTileSize);
+            if (draw.normalMap) {
+                MipLevel &nmip = draw.normalMips[level];
+                nmip.base = job.atlas->normalPixels +
+                            (static_cast<usize>(job.atlas->levelOffset[level]) + tileBase) * 4u;
+                nmip.rowStride = levelAtlasSize * 4u;
+                nmip.mask = levelTileSize - 1u;
+                nmip.ts = static_cast<f32>(levelTileSize);
+            }
         }
     }
 }
@@ -4550,7 +4597,8 @@ void CpuRaster::emitCommandTriangles(const Job &job, const renderer::RenderComma
                            input[0].nz * input[1].nz;
         const f32 same02 = input[0].nx * input[2].nx + input[0].ny * input[2].ny +
                            input[0].nz * input[2].nz;
-        if (same01 > 0.9999f && same02 > 0.9999f) {
+        if ((command.flags & renderer::kRenderKeepUv) == 0u && same01 > 0.9999f &&
+            same02 > 0.9999f) {
             const f32 meters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
             const f32 invMeters = 1.0f / meters;
             const f32 ax = std::fabs(input[0].nx);
@@ -4707,6 +4755,11 @@ bool CpuRaster::buildTileBins(Job &job) noexcept
             hasDraw = true;
             PreparedDraw &draw = preparedDraws_[ci];
             if (job.culledDraws != nullptr && job.culledDraws[ci] != 0u) {
+                draw.triStart = totalTris;
+                draw.triEnd = totalTris;
+                break;
+            }
+            if (command.mesh >= renderer::kMeshCount) {
                 draw.triStart = totalTris;
                 draw.triEnd = totalTris;
                 break;
@@ -5822,6 +5875,9 @@ void CpuRaster::msaaResolveBand(const Job &job, u32 top, u32 bottom) noexcept
 void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &command,
                             u32 bandTop, u32 bandBottom, u32 band) noexcept
 {
+    if (command.mesh >= renderer::kMeshCount) {
+        return;
+    }
     const renderer::MeshRange &range = job.geometry->meshes[command.mesh];
     if (range.indexCount == 0) {
         return;
@@ -5908,7 +5964,8 @@ void CpuRaster::drawIndexed(const Job &job, const renderer::RenderCommand &comma
                            input[0].nz * input[1].nz;
         const f32 same02 = input[0].nx * input[2].nx + input[0].ny * input[2].ny +
                            input[0].nz * input[2].nz;
-        if (same01 > 0.9999f && same02 > 0.9999f) {
+        if ((command.flags & renderer::kRenderKeepUv) == 0u && same01 > 0.9999f &&
+            same02 > 0.9999f) {
             // Texture coordinates from the object position (rotated and scaled
             // to metres, without the translation): the texture stays glued to
             // the surface when the object drives or turns. Triplanar, per vertex.
@@ -6300,6 +6357,9 @@ u64 CpuRaster::rasterizeTriangle(const ScreenVertex in[3], const PreparedDraw &d
     span.mips = draw.mips;
     span.normalMips = draw.normalMips;
     span.normalMap = draw.normalMap;
+    span.mipCount = draw.mipCount;
+    span.texelSize = draw.texelSize;
+    span.lodOffsetBits = draw.lodOffsetBits;
 
     const i32 sampleX = pxMin * kSubPixelScale + sampleOffset;
     const i32 sampleY = pyMin * kSubPixelScale + sampleOffset;
