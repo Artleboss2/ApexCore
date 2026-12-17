@@ -92,9 +92,22 @@ void skinMeshScalar(const Skeleton &skeleton, const Pose &pose, const SkinnedMes
 void skinMeshCPU(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &mesh,
                  const Mat4 &model, SkinningOutput &out) noexcept
 {
-#if APEX_ANIM_SSE2
     std::vector<Mat4> palette;
     skeleton.computeSkinPalette(pose, model, palette);
+    skinMeshCPU(mesh, palette, out);
+}
+
+void skinMeshCPU(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &mesh,
+                 const Mat4 &model, SkinningOutput &out,
+                 std::vector<Mat4> &paletteScratch) noexcept
+{
+    skeleton.computeSkinPalette(pose, model, paletteScratch);
+    skinMeshCPU(mesh, paletteScratch, out);
+}
+
+void skinMeshCPU(const SkinnedMesh &mesh, const std::vector<Mat4> &palette,
+                 SkinningOutput &out) noexcept
+{
     const usize count = mesh.vertices.size();
     out.positions.resize(count);
     out.normals.resize(count);
@@ -105,6 +118,7 @@ void skinMeshCPU(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &
         }
         return;
     }
+#if APEX_ANIM_SSE2
     usize i = 0;
     for (; i + 4u <= count; i += 4u) {
         const SkinVertex &v0 = mesh.vertices[i];
@@ -202,7 +216,9 @@ void skinMeshCPU(const Skeleton &skeleton, const Pose &pose, const SkinnedMesh &
         skinVertexScalar(mesh.vertices[i], palette, out.positions[i], out.normals[i]);
     }
 #else
-    skinMeshScalar(skeleton, pose, mesh, model, out);
+    for (usize i = 0; i < count; ++i) {
+        skinVertexScalar(mesh.vertices[i], palette, out.positions[i], out.normals[i]);
+    }
 #endif
 }
 
