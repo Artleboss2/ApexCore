@@ -19,6 +19,19 @@
 
 namespace apex::platform {
 
+namespace wayland_backend {
+bool create(Window *owner, const char *title, u32 width, u32 height) noexcept;
+void destroy() noexcept;
+bool isActive() noexcept;
+void *handle() noexcept;
+u32 width() noexcept;
+u32 height() noexcept;
+bool pump() noexcept;
+void setTitle(const char *title) noexcept;
+void captureMouse(bool captured) noexcept;
+void present(const u32 *pixels, u32 bufferWidth, u32 bufferHeight) noexcept;
+} // namespace wayland_backend
+
 namespace {
 
 // 6x10 monospace glyphs for ASCII 32..126, one byte per row, bit 5 is the
@@ -894,6 +907,31 @@ void handleEvent(Window *owner, void *eventBuffer) noexcept
     }
 }
 
+bool wantsWayland() noexcept
+{
+    if (const char *backend = std::getenv("APEX_WINDOW_BACKEND")) {
+        if (std::strcmp(backend, "wayland") == 0) {
+            return true;
+        }
+        if (std::strcmp(backend, "x11") == 0) {
+            return false;
+        }
+    }
+    if (const char *wayland = std::getenv("APEX_WAYLAND")) {
+        return std::atoi(wayland) != 0;
+    }
+    const char *display = std::getenv("WAYLAND_DISPLAY");
+    if (display != nullptr && display[0] != '\0') {
+        return true;
+    }
+    const char *socket = std::getenv("WAYLAND_SOCKET");
+    if (socket != nullptr && socket[0] != '\0') {
+        return true;
+    }
+    const char *session = std::getenv("XDG_SESSION_TYPE");
+    return session != nullptr && std::strcmp(session, "wayland") == 0;
+}
+
 bool drainX11Events(Window *owner) noexcept
 {
     if (!g_x11.created || g_x11.display == nullptr) {
@@ -1126,6 +1164,18 @@ void *x11ActiveDisplay() noexcept
     return g_x11.created ? g_x11.display : nullptr;
 }
 
+bool waylandActive() noexcept
+{
+    return wayland_backend::isActive();
+}
+
+void presentNativeWindow(void *window) noexcept
+{
+    if (window != nullptr) {
+        static_cast<Window *>(window)->present();
+    }
+}
+
 bool x11Pump() noexcept
 {
     if (!g_x11.created || g_x11.display == nullptr) {
@@ -1151,6 +1201,15 @@ bool Window::create(const char *title, u32 width, u32 height) noexcept
         height_ = height > 0 ? height : 1;
         return true;
     }
+    if (wantsWayland()) {
+        if (wayland_backend::create(this, title, width, height)) {
+            handle_ = wayland_backend::handle();
+            width_ = wayland_backend::width();
+            height_ = wayland_backend::height();
+            return true;
+        }
+        std::fprintf(stderr, "[Renderbud] Wayland window unavailable, trying X11.\n");
+    }
     if (x11CreateWindow(title, width, height)) {
         g_x11.owner = this;
         handle_ = reinterpret_cast<void *>(g_x11.window);
@@ -1175,7 +1234,11 @@ void Window::destroy() noexcept
     if (g_x11.owner == this) {
         g_x11.owner = nullptr;
     }
-    x11DestroyWindow();
+    if (wayland_backend::isActive()) {
+        wayland_backend::destroy();
+    } else {
+        x11DestroyWindow();
+    }
     if (bits_ != nullptr) {
         std::free(bits_);
         bits_ = nullptr;
@@ -1209,6 +1272,13 @@ bool Window::pump() noexcept
     }
     mouseDeltaX_ = 0.0f;
     mouseDeltaY_ = 0.0f;
+    if (wayland_backend::isActive()) {
+        if (!wayland_backend::pump()) {
+            closeRequested_ = true;
+            return false;
+        }
+        return !closeRequested_;
+    }
     if (!drainX11Events(this)) {
         closeRequested_ = true;
         return false;
@@ -1277,6 +1347,10 @@ void Window::setTitle(const char *title) noexcept
     if (title == nullptr) {
         return;
     }
+    if (wayland_backend::isActive()) {
+        wayland_backend::setTitle(title);
+        return;
+    }
     if (g_x11.created && g_x11.window != 0 && g_x11.storeName != nullptr) {
         g_x11.storeName(g_x11.display, g_x11.window, title);
         if (g_x11.flush != nullptr) {
@@ -1298,6 +1372,10 @@ void Window::captureMouse(bool captured) noexcept
     mouseDeltaY_ = 0.0f;
     g_x11.hasLastRoot = false;
     if (handle_ == nullptr || !changed) {
+        return;
+    }
+    if (wayland_backend::isActive()) {
+        wayland_backend::captureMouse(captured);
         return;
     }
     if (!g_x11.created || g_x11.display == nullptr || g_x11.window == 0) {
@@ -1487,7 +1565,14 @@ char Window::nextChar() noexcept
 void Window::present() noexcept
 {
     if (offscreen_ || handle_ == nullptr || bits_ == nullptr || bufferWidth_ == 0 ||
-        bufferHeight_ == 0 || !g_x11.created) {
+        bufferHeight_ == 0) {
+        return;
+    }
+    if (wayland_backend::isActive()) {
+        wayland_backend::present(bits_, bufferWidth_, bufferHeight_);
+        return;
+    }
+    if (!g_x11.created) {
         return;
     }
     const u32 dstW = width_ > 0 ? width_ : 1;
