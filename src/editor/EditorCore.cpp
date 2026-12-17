@@ -12,6 +12,10 @@
 #include <dirent.h>
 #endif
 
+#include "animation/gltf_anim.h"
+#include "animation/rig_asset.h"
+#include "assets/cooked.h"
+#include "assets/io.h"
 #include "audio/audio.h"
 #include "scene/scene_format.h"
 #include "ui/ui.h"
@@ -67,6 +71,160 @@ scene::SceneError localError(u32 line, u32 column, const char *message) noexcept
     return error;
 }
 
+void appendQuoted(std::string &out, const char *text) noexcept
+{
+    out.push_back('"');
+    if (text != nullptr) {
+        for (const char *p = text; *p != '\0'; ++p) {
+            if (*p == '"' || *p == '\\') {
+                out.push_back('\\');
+            }
+            out.push_back(*p);
+        }
+    }
+    out.push_back('"');
+}
+
+std::string rigSidecarPath(const std::string &scenePath)
+{
+    return scenePath + ".rig";
+}
+
+bool saveRigSidecarFor(const EditorScene &scene, const std::string &scenePath)
+{
+    const std::string sidecar = rigSidecarPath(scenePath);
+    bool any = false;
+    std::string out = "apexrigscene 1\n";
+    for (const SceneNode &node : scene.nodes()) {
+        if (!node.hasRig) {
+            continue;
+        }
+        any = true;
+        out += "node ";
+        appendQuoted(out, node.name.c_str());
+        out.push_back('\n');
+        std::string rigText;
+        if (animation::saveRigAssetText(node.rig, rigText)) {
+            out += rigText;
+        }
+        out += "endnode\n";
+    }
+    if (!any) {
+        (void)std::remove(sidecar.c_str());
+        return true;
+    }
+    return assets::writeFile(sidecar.c_str(), reinterpret_cast<const u8 *>(out.data()),
+                             out.size());
+}
+
+bool parseSidecarNodeName(const char *line, std::string &name)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (std::strncmp(p, "node", 4) != 0) {
+        return false;
+    }
+    p += 4;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    ++p;
+    name.clear();
+    while (*p != '\0' && *p != '"') {
+        if (*p == '\\' && p[1] != '\0') {
+            ++p;
+        }
+        name.push_back(*p);
+        ++p;
+    }
+    return *p == '"';
+}
+
+void loadRigSidecarFor(EditorScene &scene, const std::string &scenePath)
+{
+    std::string text;
+    if (!readTextFile(rigSidecarPath(scenePath), text)) {
+        return;
+    }
+    usize position = 0u;
+    while (position < text.size()) {
+        const usize lineStart = position;
+        while (position < text.size() && text[position] != '\n') {
+            ++position;
+        }
+        const usize lineEnd = position;
+        if (position < text.size()) {
+            ++position;
+        }
+        std::string line = text.substr(lineStart, lineEnd - lineStart);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        std::string nodeName;
+        if (!parseSidecarNodeName(line.c_str(), nodeName)) {
+            continue;
+        }
+        const usize blockStart = position;
+        usize blockEnd = text.size();
+        while (position < text.size()) {
+            const usize start = position;
+            while (position < text.size() && text[position] != '\n') {
+                ++position;
+            }
+            const usize end = position;
+            if (position < text.size()) {
+                ++position;
+            }
+            if (end - start >= 7u && std::strncmp(text.c_str() + start, "endnode", 7) == 0) {
+                blockEnd = start;
+                break;
+            }
+        }
+        animation::RigAsset rig;
+        animation::RigError rigError;
+        if (!animation::parseRigAssetText(text.c_str() + blockStart, blockEnd - blockStart, rig,
+                                          &rigError)) {
+            continue;
+        }
+        for (SceneNode &node : scene.nodes()) {
+            if (node.name == nodeName) {
+                node.rig = rig;
+                node.hasRig = true;
+                break;
+            }
+        }
+    }
+}
+
+u32 rigTrackComponents(animation::TrackPath path) noexcept
+{
+    return path == animation::TrackPath::Rotation ? 4u : 3u;
+}
+
+u32 rigTrackStride(const animation::Track &track) noexcept
+{
+    return rigTrackComponents(track.path) *
+           (track.interpolation == animation::Interpolation::CubicSpline ? 3u : 1u);
+}
+
+bool finiteValues(const f32 *values, u32 count) noexcept
+{
+    if (values == nullptr) {
+        return false;
+    }
+    for (u32 i = 0u; i < count; ++i) {
+        if (!std::isfinite(values[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 EditorCore::EditorCore()
@@ -102,6 +260,9 @@ void EditorCore::pruneSelection() noexcept
     if (active_ == kNoNode && !selection_.empty()) {
         active_ = selection_.back();
     }
+    if (terrainSelected_ && !scene_.hasTerrain) {
+        terrainSelected_ = false;
+    }
 }
 
 // ---------------------------------------------------------------- scene files
@@ -115,6 +276,7 @@ void EditorCore::newScene()
     commands_.clear();
     selection_.clear();
     active_ = kNoNode;
+    terrainSelected_ = false;
     drag_ = GizmoDragState{};
     dirty_ = false;
     scenePath_.clear();
@@ -154,9 +316,11 @@ bool EditorCore::loadSceneFile(const char *path, scene::SceneError *error)
         return false;
     }
     scene_.loadFromWorld(ioWorld_);
+    loadRigSidecarFor(scene_, path);
     commands_.clear();
     selection_.clear();
     active_ = kNoNode;
+    terrainSelected_ = false;
     drag_ = GizmoDragState{};
     dirty_ = false;
     scenePath_ = path;
@@ -202,6 +366,13 @@ bool EditorCore::saveSceneFile(const char *path, const char *sceneName,
             *error = local;
         }
         setMessage(local.message[0] != '\0' ? local.message : "scene save failed");
+        return false;
+    }
+    if (!saveRigSidecarFor(scene_, path)) {
+        if (error != nullptr) {
+            *error = localError(0, 0, "rig sidecar write failed");
+        }
+        setMessage("rig sidecar write failed");
         return false;
     }
     scenePath_ = path;
@@ -294,6 +465,7 @@ EditorCore::SceneReload EditorCore::pollSceneHotReload(scene::SceneError *error)
     }
     EditorScene loaded;
     loaded.loadFromWorld(ioWorld_);
+    loadRigSidecarFor(loaded, sceneWatchPath_);
     auto command = std::make_unique<ReplaceSceneCommand>(scene_, loaded);
     if (!executeCommand(std::move(command))) {
         if (error != nullptr) {
@@ -312,6 +484,7 @@ EditorCore::SceneReload EditorCore::pollSceneHotReload(scene::SceneError *error)
 
 void EditorCore::select(NodeId id, bool additive)
 {
+    terrainSelected_ = false;
     if (scene_.find(id) == nullptr) {
         if (!additive) {
             clearSelection();
@@ -354,6 +527,18 @@ void EditorCore::clearSelection()
 {
     selection_.clear();
     active_ = kNoNode;
+    terrainSelected_ = false;
+}
+
+bool EditorCore::selectTerrain()
+{
+    if (!scene_.hasTerrain || playing()) {
+        return false;
+    }
+    selection_.clear();
+    active_ = kNoNode;
+    terrainSelected_ = true;
+    return true;
 }
 
 bool EditorCore::isSelected(NodeId id) const noexcept
@@ -791,6 +976,224 @@ bool EditorCore::cancelGizmoDrag()
     return true;
 }
 
+// ------------------------------------------------------------ project assets
+
+bool EditorCore::rescanAssets() noexcept
+{
+    std::vector<assets::ScannedAsset> scanned;
+    if (!cooker_.scanAssets(scanned)) {
+        return false;
+    }
+    assets_.swap(scanned);
+    return true;
+}
+
+bool EditorCore::openProject(const char *root, const char *assetSubdir)
+{
+    std::string projectRoot = root != nullptr && root[0] != '\0' ? root : ".";
+    if (!assets::directoryExists(projectRoot.c_str())) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "projet introuvable: " + projectRoot;
+        setMessage(lastAssetError_);
+        return false;
+    }
+    std::string source = projectRoot;
+    if (assetSubdir != nullptr && assetSubdir[0] != '\0') {
+        const std::string candidate = assets::joinPath(projectRoot.c_str(), assetSubdir);
+        if (assets::directoryExists(candidate.c_str())) {
+            source = candidate;
+        }
+    }
+    projectRoot_ = projectRoot;
+    assetSourceDir_ = source;
+    assetCacheDir_ = assets::joinPath(projectRoot.c_str(), ".apex-cache");
+    assets::CookOptions options;
+    options.cacheDir = assetCacheDir_;
+    if (!cooker_.init(assetSourceDir_.c_str(), options)) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "initialisation du cooker impossible";
+        setMessage(lastAssetError_);
+        return false;
+    }
+    lastAssetError_.clear();
+    lastAssetOk_ = false;
+    lastCooked_ = 0u;
+    lastFailed_ = 0u;
+    if (!rescanAssets()) {
+        lastAssetError_ = "scan des assets impossible: " + assetSourceDir_;
+        setMessage(lastAssetError_);
+        return false;
+    }
+    setMessage("projet ouvert: " + projectRoot_ + " (" + std::to_string(assets_.size()) +
+               " assets)");
+    return true;
+}
+
+bool EditorCore::refreshAssets()
+{
+    if (!rescanAssets()) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "scan des assets impossible";
+        setMessage(lastAssetError_);
+        return false;
+    }
+    lastAssetError_.clear();
+    return true;
+}
+
+const assets::ScannedAsset *EditorCore::asset(u32 index) const noexcept
+{
+    return index < assets_.size() ? &assets_[index] : nullptr;
+}
+
+bool EditorCore::cookAsset(u32 index)
+{
+    if (playing()) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "cuisson impossible en mode play";
+        return false;
+    }
+    if (index >= assets_.size()) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "aucun asset selectionne";
+        return false;
+    }
+    const std::string source = assets_[index].source;
+    assets::CookFileResult result;
+    const bool ok = cooker_.cookFile(source.c_str(), result);
+    (void)rescanAssets();
+    lastCooked_ = ok ? 1u : 0u;
+    lastFailed_ = ok ? 0u : 1u;
+    if (!ok) {
+        lastAssetOk_ = false;
+        std::string detail = result.error.message[0] != '\0' ? result.error.message
+                                                             : "cuisson echouee";
+        lastAssetError_ = std::string(baseName(source)) + ": " + detail;
+        setMessage("cuisson echouee: " + lastAssetError_);
+        return false;
+    }
+    lastAssetOk_ = true;
+    lastAssetError_.clear();
+    setMessage(std::string("asset cuit: ") + baseName(source) +
+               (result.skipped ? " (deja a jour)" : ""));
+    return true;
+}
+
+bool EditorCore::cookAllAssets()
+{
+    if (playing()) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "cuisson impossible en mode play";
+        return false;
+    }
+    const assets::CookReport report = cooker_.cookDirectory();
+    (void)rescanAssets();
+    lastCooked_ = report.cooked;
+    lastFailed_ = report.failed;
+    if (report.total == 0u) {
+        lastAssetOk_ = false;
+        lastAssetError_ = "aucun asset a cuire dans " + assetSourceDir_;
+        setMessage(lastAssetError_);
+        return false;
+    }
+    if (report.failed > 0u) {
+        lastAssetOk_ = false;
+        lastAssetError_.clear();
+        for (const assets::CookFileResult &file : report.files) {
+            if (!file.ok) {
+                std::string detail = file.error.message[0] != '\0' ? file.error.message
+                                                                     : "cuisson echouee";
+                lastAssetError_ = std::string(baseName(file.source)) + ": " + detail;
+                break;
+            }
+        }
+        if (lastAssetError_.empty()) {
+            lastAssetError_ = "cuisson du dossier echouee";
+        }
+        setMessage("cuisson dossier: " + std::to_string(report.failed) + " echec(s)");
+        return false;
+    }
+    lastAssetOk_ = true;
+    lastAssetError_.clear();
+    setMessage("dossier cuit: " + std::to_string(report.cooked) + " asset(s), " +
+               std::to_string(report.skipped) + " deja a jour");
+    return true;
+}
+
+NodeId EditorCore::placeModelAsset(const char *assetPath, Vec3 position, const char *name)
+{
+    if (!canEdit() || assetPath == nullptr || assetPath[0] == '\0') {
+        return kNoNode;
+    }
+    const usize length = std::strlen(assetPath);
+    if (length >= scene::kMaxAssetPath || assets::lowerExtension(assetPath) != ".apxb") {
+        return kNoNode;
+    }
+    std::string nodeName;
+    if (name != nullptr && name[0] != '\0') {
+        nodeName = name;
+    } else {
+        std::string derived = baseName(assetPath);
+        const usize dot = derived.find_last_of('.');
+        if (dot != std::string::npos) {
+            derived.resize(dot);
+        }
+        if (derived.empty()) {
+            derived = "modele";
+        }
+        if (derived.size() > 47u) {
+            derived.resize(47u);
+        }
+        nodeName = derived;
+    }
+    SceneNode node = scene_.makeNode(kNoNode, nodeName.c_str(), renderer::MeshId::Box,
+                                     renderer::TextureId::White, position,
+                                     Vec3(1.0f, 1.0f, 1.0f));
+    node.hasRender = true;
+    std::snprintf(node.render.assetPath, sizeof(node.render.assetPath), "%s", assetPath);
+    node.render.assetToken = 0u;
+    const NodeId id = node.id;
+    const u32 index = scene_.size();
+    auto command = std::make_unique<PlaceAssetCommand>(NodeEntry{index, node});
+    if (!executeCommand(std::move(command))) {
+        return kNoNode;
+    }
+    selection_.clear();
+    selection_.push_back(id);
+    active_ = id;
+    setMessage("modele place: " + nodeName);
+    return id;
+}
+
+bool EditorCore::replaceNodeAsset(NodeId id, const char *assetPath)
+{
+    if (!canEdit() || assetPath == nullptr || assetPath[0] == '\0') {
+        return false;
+    }
+    const usize length = std::strlen(assetPath);
+    if (length >= scene::kMaxAssetPath || assets::lowerExtension(assetPath) != ".apxb") {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->hasRender && std::strcmp(node->render.assetPath, assetPath) == 0) {
+        return false;
+    }
+    scene::RenderComponent before = node->render;
+    const bool beforeHasRender = node->hasRender;
+    scene::RenderComponent after = before;
+    std::snprintf(after.assetPath, sizeof(after.assetPath), "%s", assetPath);
+    after.assetToken = 0u;
+    auto command = std::make_unique<ReplaceAssetCommand>(id, before, beforeHasRender, after);
+    if (!executeCommand(std::move(command))) {
+        return false;
+    }
+    setMessage("asset remplace: " + node->name);
+    return true;
+}
+
 void EditorCore::syncWorld(World &world) const
 {
     scene_.syncToWorld(world);
@@ -801,6 +1204,88 @@ void EditorCore::syncWorld(World &world) const
 void EditorCore::setScriptPath(const char *path)
 {
     scriptPath_ = path != nullptr ? path : "";
+}
+
+bool EditorCore::createTerrain(const terrain::TerrainDesc &desc)
+{
+    if (!canEdit() || scene_.hasTerrain) {
+        return false;
+    }
+    terrain::Terrain created;
+    if (!created.init(desc)) {
+        return false;
+    }
+    const bool beforeHas = scene_.hasTerrain;
+    terrain::Terrain before = scene_.terrain;
+    auto command = std::make_unique<TerrainCommand>(beforeHas, std::move(before), true,
+                                                    std::move(created), "Creer terrain");
+    if (!executeCommand(std::move(command))) {
+        return false;
+    }
+    (void)selectTerrain();
+    setMessage("terrain cree");
+    return true;
+}
+
+bool EditorCore::applyTerrainBrush(f32 worldX, f32 worldZ, f32 radius, f32 strength,
+                                   terrain::BrushMode mode, u32 layer)
+{
+    if (!canEdit() || !scene_.hasTerrain) {
+        return false;
+    }
+    terrain::Terrain before = scene_.terrain;
+    terrain::Terrain after = before;
+    bool changed = false;
+    if (mode == terrain::BrushMode::Paint) {
+        changed = after.paint(worldX, worldZ, radius, layer, strength);
+    } else {
+        changed = after.sculpt(worldX, worldZ, radius, strength, mode);
+    }
+    if (!changed) {
+        return false;
+    }
+    const char *label = "Sculpter";
+    if (mode == terrain::BrushMode::Lower) {
+        label = "Baisser terrain";
+    } else if (mode == terrain::BrushMode::Smooth) {
+        label = "Lisser terrain";
+    } else if (mode == terrain::BrushMode::Paint) {
+        label = "Peindre terrain";
+    }
+    auto command = std::make_unique<TerrainCommand>(true, std::move(before), true,
+                                                    std::move(after), label);
+    if (!executeCommand(std::move(command))) {
+        return false;
+    }
+    setMessage(label);
+    return true;
+}
+
+bool EditorCore::applyTerrainTool(f32 worldX, f32 worldZ)
+{
+    if (terrainTool_ == terrain::BrushMode::Paint) {
+        return applyTerrainBrush(worldX, worldZ, terrainBrushRadius_, terrainBrushStrength_,
+                                 terrain::BrushMode::Paint, terrainPaintLayer_);
+    }
+    return applyTerrainBrush(worldX, worldZ, terrainBrushRadius_, terrainBrushStrength_,
+                             terrainTool_, 0u);
+}
+
+bool EditorCore::setTerrainMaterial(renderer::TextureId material)
+{
+    if (!canEdit() || !scene_.hasTerrain || scene_.terrain.material() == material) {
+        return false;
+    }
+    terrain::Terrain before = scene_.terrain;
+    terrain::Terrain after = before;
+    after.setMaterial(material);
+    auto command = std::make_unique<TerrainCommand>(true, std::move(before), true,
+                                                    std::move(after), "Materiau terrain");
+    if (!executeCommand(std::move(command))) {
+        return false;
+    }
+    setMessage("materiau terrain modifie");
+    return true;
 }
 
 bool EditorCore::play(World &world, const char *scriptPath, audio::Audio *audio,
@@ -1232,6 +1717,781 @@ bool EditorCore::stopAnimationPreview()
     previewNode_ = kNoNode;
     previewTime_ = 0.0f;
     return true;
+}
+
+// ------------------------------------------------------------- skeletal rig
+
+bool EditorCore::commitRig(NodeId id, const animation::RigAsset &before, bool beforeHas,
+                           animation::RigAsset after, const char *label)
+{
+    if (!canEdit() || scene_.find(id) == nullptr) {
+        return false;
+    }
+    auto command = std::make_unique<RigNodeCommand>(id, beforeHas, before, true, std::move(after),
+                                                    label);
+    if (!executeCommand(std::move(command))) {
+        return false;
+    }
+    if (rigPreviewActive_ && rigPreviewNode_ == id) {
+        (void)stopRigPreview();
+    }
+    return true;
+}
+
+bool EditorCore::setNodeRig(NodeId id, const animation::RigAsset &rig, const char *label)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->hasRig && animation::rigAssetsEqual(node->rig, rig)) {
+        return false;
+    }
+    animation::RigAsset before;
+    const bool beforeHas = node->hasRig;
+    if (beforeHas) {
+        before = node->rig;
+    }
+    const std::string nodeName = node->name;
+    if (!commitRig(id, before, beforeHas, rig, label)) {
+        return false;
+    }
+    setMessage(std::string(label != nullptr ? label : "Rig") + ": " + nodeName);
+    return true;
+}
+
+bool EditorCore::importRigForNode(NodeId id, const char *rigPath)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr) {
+        return false;
+    }
+    if (!node->hasRender || node->render.assetPath[0] == '\0') {
+        setMessage("rig: entite sans modele importe");
+        return false;
+    }
+    assets::ModelData model;
+    assets::AssetError assetError;
+    if (!assets::loadCookedModel(node->render.assetPath, model, &assetError)) {
+        setMessage(std::string("rig: modele illisible: ") + assetError.message);
+        return false;
+    }
+    animation::ImportedAnimation imported;
+    if (!animation::importGltfAnimation(model, imported)) {
+        setMessage("rig: modele sans skin importable");
+        return false;
+    }
+    animation::RigAsset rig;
+    if (!animation::buildRigFromImported(imported, rig)) {
+        setMessage("rig: import impossible");
+        return false;
+    }
+    if (rigPath != nullptr && rigPath[0] != '\0') {
+        animation::RigError rigError;
+        if (!animation::saveRigAsset(rig, rigPath, &rigError)) {
+            setMessage(std::string("rig: sauvegarde impossible: ") + rigError.message);
+            return false;
+        }
+    }
+    const std::string nodeName = node->name;
+    if (!setNodeRig(id, rig, "Importer rig")) {
+        return false;
+    }
+    setMessage("rig importe: " + nodeName);
+    return true;
+}
+
+bool EditorCore::saveNodeRig(NodeId id, const char *path)
+{
+    const SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    animation::RigError rigError;
+    if (!animation::saveRigAsset(node->rig, path, &rigError)) {
+        setMessage(std::string("rig: sauvegarde impossible: ") + rigError.message);
+        return false;
+    }
+    setMessage(std::string("rig sauve: ") + path);
+    return true;
+}
+
+bool EditorCore::loadNodeRig(NodeId id, const char *path)
+{
+    if (!canEdit() || path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    animation::RigAsset rig;
+    animation::RigError rigError;
+    if (!animation::loadRigAsset(path, rig, &rigError)) {
+        setMessage(std::string("rig: chargement impossible: ") + rigError.message);
+        return false;
+    }
+    return setNodeRig(id, rig, "Charger rig");
+}
+
+bool EditorCore::addRigTrack(NodeId id, u32 clip, u32 joint, animation::TrackPath path)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size() ||
+        joint >= node->rig.skeleton.joints.size()) {
+        return false;
+    }
+    const u32 pathValue = static_cast<u32>(path);
+    if (pathValue > static_cast<u32>(animation::TrackPath::Scale)) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::AnimationClip &target = before.clips[clip];
+    for (const animation::Track &track : target.tracks) {
+        if (track.joint == joint && track.path == path) {
+            return false;
+        }
+    }
+    animation::Track track;
+    track.joint = joint;
+    track.path = path;
+    track.interpolation = animation::Interpolation::Linear;
+    target.tracks.push_back(track);
+    if (!commitRig(id, node->rig, true, std::move(before), "Ajouter piste")) {
+        return false;
+    }
+    setMessage("piste ajoutee");
+    return true;
+}
+
+bool EditorCore::removeRigTrack(NodeId id, u32 clip, u32 track)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size() ||
+        track >= node->rig.clips[clip].tracks.size()) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::AnimationClip &target = before.clips[clip];
+    target.tracks.erase(target.tracks.begin() + static_cast<std::ptrdiff_t>(track));
+    if (!commitRig(id, node->rig, true, std::move(before), "Supprimer piste")) {
+        return false;
+    }
+    setMessage("piste supprimee");
+    return true;
+}
+
+bool EditorCore::addRigKey(NodeId id, u32 clip, u32 track, f32 time, const f32 *values,
+                           u32 valueCount)
+{
+    if (!canEdit() || !std::isfinite(time) || time < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size()) {
+        return false;
+    }
+    animation::AnimationClip &sourceClip = node->rig.clips[clip];
+    if (track >= sourceClip.tracks.size()) {
+        return false;
+    }
+    const animation::Track &sourceTrack = sourceClip.tracks[track];
+    const u32 comps = rigTrackComponents(sourceTrack.path);
+    if (valueCount != comps || !finiteValues(values, comps)) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::AnimationClip &targetClip = before.clips[clip];
+    animation::Track &target = targetClip.tracks[track];
+    const u32 stride = rigTrackStride(target);
+    std::vector<f32> keyValues(static_cast<usize>(stride), 0.0f);
+    if (target.interpolation == animation::Interpolation::CubicSpline) {
+        for (u32 c = 0u; c < comps; ++c) {
+            keyValues[c] = values[c];
+            keyValues[comps + c] = values[c];
+            keyValues[2u * comps + c] = values[c];
+        }
+    } else {
+        for (u32 c = 0u; c < comps; ++c) {
+            keyValues[c] = values[c];
+        }
+    }
+    usize insertAt = target.times.size();
+    while (insertAt > 0u && target.times[insertAt - 1u] > time) {
+        --insertAt;
+    }
+    target.times.insert(target.times.begin() + static_cast<std::ptrdiff_t>(insertAt), time);
+    target.values.insert(target.values.begin() + static_cast<std::ptrdiff_t>(insertAt * stride),
+                         keyValues.begin(), keyValues.end());
+    if (time > targetClip.duration) {
+        targetClip.duration = time;
+    }
+    if (!commitRig(id, node->rig, true, std::move(before), "Ajouter cle")) {
+        return false;
+    }
+    setMessage("cle ajoutee");
+    return true;
+}
+
+bool EditorCore::removeRigKey(NodeId id, u32 clip, u32 track, u32 key)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size()) {
+        return false;
+    }
+    if (track >= node->rig.clips[clip].tracks.size() ||
+        key >= node->rig.clips[clip].tracks[track].times.size()) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::Track &target = before.clips[clip].tracks[track];
+    const u32 stride = rigTrackStride(target);
+    target.times.erase(target.times.begin() + static_cast<std::ptrdiff_t>(key));
+    target.values.erase(target.values.begin() + static_cast<std::ptrdiff_t>(key * stride),
+                        target.values.begin() + static_cast<std::ptrdiff_t>((key + 1u) * stride));
+    if (!commitRig(id, node->rig, true, std::move(before), "Supprimer cle")) {
+        return false;
+    }
+    setMessage("cle supprimee");
+    return true;
+}
+
+bool EditorCore::moveRigKey(NodeId id, u32 clip, u32 track, u32 key, f32 time)
+{
+    if (!canEdit() || !std::isfinite(time) || time < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size()) {
+        return false;
+    }
+    if (track >= node->rig.clips[clip].tracks.size() ||
+        key >= node->rig.clips[clip].tracks[track].times.size()) {
+        return false;
+    }
+    if (node->rig.clips[clip].tracks[track].times[key] == time) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::AnimationClip &targetClip = before.clips[clip];
+    animation::Track &target = targetClip.tracks[track];
+    const u32 stride = rigTrackStride(target);
+    const usize count = target.times.size();
+    target.times[key] = time;
+    std::vector<u32> order(count);
+    for (usize i = 0u; i < count; ++i) {
+        order[i] = static_cast<u32>(i);
+    }
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
+        if (target.times[a] != target.times[b]) {
+            return target.times[a] < target.times[b];
+        }
+        return a < b;
+    });
+    std::vector<f32> newTimes;
+    std::vector<f32> newValues;
+    newTimes.reserve(count);
+    newValues.reserve(target.values.size());
+    for (u32 index : order) {
+        newTimes.push_back(target.times[index]);
+        for (u32 c = 0u; c < stride; ++c) {
+            newValues.push_back(target.values[static_cast<usize>(index) * stride + c]);
+        }
+    }
+    target.times.swap(newTimes);
+    target.values.swap(newValues);
+    if (time > targetClip.duration) {
+        targetClip.duration = time;
+    }
+    if (!commitRig(id, node->rig, true, std::move(before), "Deplacer cle")) {
+        return false;
+    }
+    setMessage("cle deplacee");
+    return true;
+}
+
+bool EditorCore::setRigKeyValue(NodeId id, u32 clip, u32 track, u32 key, const f32 *values,
+                                u32 valueCount)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size()) {
+        return false;
+    }
+    if (track >= node->rig.clips[clip].tracks.size() ||
+        key >= node->rig.clips[clip].tracks[track].times.size()) {
+        return false;
+    }
+    const animation::Track &sourceTrack = node->rig.clips[clip].tracks[track];
+    const u32 comps = rigTrackComponents(sourceTrack.path);
+    if (valueCount != comps || !finiteValues(values, comps)) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::Track &target = before.clips[clip].tracks[track];
+    const u32 stride = rigTrackStride(target);
+    const usize base = static_cast<usize>(key) * stride +
+                       (target.interpolation == animation::Interpolation::CubicSpline ? comps : 0u);
+    if (base + comps > target.values.size()) {
+        return false;
+    }
+    bool changed = false;
+    for (u32 c = 0u; c < comps; ++c) {
+        if (target.values[base + c] != values[c]) {
+            changed = true;
+        }
+        target.values[base + c] = values[c];
+    }
+    if (!changed) {
+        return false;
+    }
+    if (!commitRig(id, node->rig, true, std::move(before), "Valeur cle")) {
+        return false;
+    }
+    setMessage("valeur de cle modifiee");
+    return true;
+}
+
+bool EditorCore::setRigClipLoop(NodeId id, u32 clip, bool loop)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size() ||
+        node->rig.clips[clip].loop == loop) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    before.clips[clip].loop = loop;
+    if (!commitRig(id, node->rig, true, std::move(before), "Boucle clip")) {
+        return false;
+    }
+    setMessage(loop ? "clip en boucle" : "clip sans boucle");
+    return true;
+}
+
+bool EditorCore::addRigState(NodeId id, const char *name, u32 clip)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size()) {
+        return false;
+    }
+    char stateName[32];
+    if (name != nullptr && name[0] != '\0') {
+        if (std::strlen(name) >= sizeof(stateName)) {
+            return false;
+        }
+        std::snprintf(stateName, sizeof(stateName), "%s", name);
+    } else {
+        std::snprintf(stateName, sizeof(stateName), "State %u",
+                      static_cast<unsigned>(node->rig.states.size() + 1u));
+    }
+    animation::RigAsset before = node->rig;
+    animation::StateDef state;
+    std::snprintf(state.name, sizeof(state.name), "%s", stateName);
+    state.clip = clip;
+    state.loop = before.clips[clip].loop;
+    state.speed = 1.0f;
+    before.states.push_back(state);
+    if (!commitRig(id, node->rig, true, std::move(before), "Ajouter etat")) {
+        return false;
+    }
+    setMessage("etat ajoute");
+    return true;
+}
+
+bool EditorCore::removeRigState(NodeId id, u32 state)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || state >= node->rig.states.size()) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    before.states.erase(before.states.begin() + static_cast<std::ptrdiff_t>(state));
+    std::vector<animation::TransitionDef> kept;
+    for (animation::TransitionDef transition : before.transitions) {
+        if (transition.from == state || transition.to == state) {
+            continue;
+        }
+        if (transition.from != animation::kAnyState && transition.from > state) {
+            --transition.from;
+        }
+        if (transition.to > state) {
+            --transition.to;
+        }
+        kept.push_back(transition);
+    }
+    before.transitions.swap(kept);
+    if (before.states.empty()) {
+        before.initialState = 0u;
+    } else if (before.initialState == state) {
+        before.initialState = 0u;
+    } else if (before.initialState > state) {
+        --before.initialState;
+    }
+    if (!commitRig(id, node->rig, true, std::move(before), "Supprimer etat")) {
+        return false;
+    }
+    setMessage("etat supprime");
+    return true;
+}
+
+bool EditorCore::setRigState(NodeId id, u32 state, const char *name, u32 clip, bool loop,
+                             f32 speed)
+{
+    if (!canEdit() || name == nullptr || name[0] == '\0' || std::strlen(name) >= 32u ||
+        !std::isfinite(speed) || speed < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || state >= node->rig.states.size() ||
+        clip >= node->rig.clips.size()) {
+        return false;
+    }
+    const animation::StateDef &current = node->rig.states[state];
+    if (std::strcmp(current.name, name) == 0 && current.clip == clip && current.loop == loop &&
+        current.speed == speed) {
+        return false;
+    }
+    char nameCopy[32];
+    std::snprintf(nameCopy, sizeof(nameCopy), "%s", name);
+    animation::RigAsset before = node->rig;
+    animation::StateDef &target = before.states[state];
+    std::snprintf(target.name, sizeof(target.name), "%s", nameCopy);
+    target.clip = clip;
+    target.loop = loop;
+    target.speed = speed;
+    if (!commitRig(id, node->rig, true, std::move(before), "Modifier etat")) {
+        return false;
+    }
+    setMessage("etat modifie");
+    return true;
+}
+
+bool EditorCore::addRigTransition(NodeId id, u32 from, u32 to, f32 duration, const char *trigger)
+{
+    if (!canEdit() || !std::isfinite(duration) || duration < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || node->rig.states.empty() ||
+        to >= node->rig.states.size() ||
+        (from != animation::kAnyState && from >= node->rig.states.size())) {
+        return false;
+    }
+    const char *triggerText = trigger != nullptr ? trigger : "";
+    if (std::strlen(triggerText) >= 32u) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    animation::TransitionDef transition;
+    transition.from = from;
+    transition.to = to;
+    transition.duration = duration;
+    transition.hasExitTime = false;
+    transition.exitTime = 0.0f;
+    std::snprintf(transition.trigger, sizeof(transition.trigger), "%s", triggerText);
+    before.transitions.push_back(transition);
+    if (!commitRig(id, node->rig, true, std::move(before), "Ajouter transition")) {
+        return false;
+    }
+    setMessage("transition ajoutee");
+    return true;
+}
+
+bool EditorCore::removeRigTransition(NodeId id, u32 transition)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || transition >= node->rig.transitions.size()) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    before.transitions.erase(before.transitions.begin() + static_cast<std::ptrdiff_t>(transition));
+    if (!commitRig(id, node->rig, true, std::move(before), "Supprimer transition")) {
+        return false;
+    }
+    setMessage("transition supprimee");
+    return true;
+}
+
+bool EditorCore::setRigTransition(NodeId id, u32 transition, u32 from, u32 to, f32 duration,
+                                  const char *trigger)
+{
+    if (!canEdit() || !std::isfinite(duration) || duration < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || transition >= node->rig.transitions.size() ||
+        node->rig.states.empty() || to >= node->rig.states.size() ||
+        (from != animation::kAnyState && from >= node->rig.states.size())) {
+        return false;
+    }
+    const char *triggerText = trigger != nullptr ? trigger : "";
+    if (std::strlen(triggerText) >= 32u) {
+        return false;
+    }
+    const animation::TransitionDef &current = node->rig.transitions[transition];
+    if (current.from == from && current.to == to && current.duration == duration &&
+        std::strcmp(current.trigger, triggerText) == 0) {
+        return false;
+    }
+    char triggerCopy[32];
+    std::snprintf(triggerCopy, sizeof(triggerCopy), "%s", triggerText);
+    animation::RigAsset before = node->rig;
+    animation::TransitionDef &target = before.transitions[transition];
+    target.from = from;
+    target.to = to;
+    target.duration = duration;
+    std::snprintf(target.trigger, sizeof(target.trigger), "%s", triggerCopy);
+    if (!commitRig(id, node->rig, true, std::move(before), "Modifier transition")) {
+        return false;
+    }
+    setMessage("transition modifiee");
+    return true;
+}
+
+bool EditorCore::setRigInitialState(NodeId id, u32 state)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || state >= node->rig.states.size() ||
+        node->rig.initialState == state) {
+        return false;
+    }
+    animation::RigAsset before = node->rig;
+    before.initialState = state;
+    if (!commitRig(id, node->rig, true, std::move(before), "Etat initial")) {
+        return false;
+    }
+    setMessage("etat initial modifie");
+    return true;
+}
+
+void EditorCore::sampleRigPreview() noexcept
+{
+    if (!rigPreviewActive_ || rigPreviewMachineActive_) {
+        return;
+    }
+    if (rigPreviewClip_ >= rigPreviewRig_.clips.size()) {
+        rigPreviewPose_.joints.clear();
+        return;
+    }
+    const animation::AnimationClip &clip = rigPreviewRig_.clips[rigPreviewClip_];
+    animation::sampleClip(clip, rigPreviewRig_.skeleton, rigPreviewTime_, clip.loop,
+                          rigPreviewPose_);
+}
+
+bool EditorCore::startRigPreview(NodeId id, u32 clip)
+{
+    if (playing()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || clip >= node->rig.clips.size()) {
+        return false;
+    }
+    if (rigPreviewActive_) {
+        (void)stopRigPreview();
+    }
+    rigPreviewRig_ = node->rig;
+    rigPreviewNode_ = id;
+    rigPreviewClip_ = clip;
+    rigPreviewTime_ = 0.0f;
+    rigPreviewPlaying_ = true;
+    rigPreviewActive_ = true;
+    rigPreviewMachineActive_ = false;
+    sampleRigPreview();
+    return true;
+}
+
+bool EditorCore::startRigMachinePreview(NodeId id)
+{
+    if (playing()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasRig || !node->rig.hasStateMachine()) {
+        return false;
+    }
+    if (rigPreviewActive_) {
+        (void)stopRigPreview();
+    }
+    rigPreviewRig_ = node->rig;
+    rigPreviewNode_ = id;
+    rigPreviewClip_ = 0u;
+    rigPreviewTime_ = 0.0f;
+    rigPreviewPlaying_ = true;
+    rigPreviewActive_ = true;
+    rigPreviewMachineActive_ = true;
+    rigPreviewRoot_ = animation::RootMotion{};
+    if (!rigPreviewMachine_.init(&rigPreviewRig_.skeleton, &rigPreviewRig_.clips,
+                                 rigPreviewRig_.states, rigPreviewRig_.transitions,
+                                 rigPreviewRig_.initialState)) {
+        rigPreviewActive_ = false;
+        rigPreviewPlaying_ = false;
+        rigPreviewMachineActive_ = false;
+        rigPreviewRig_ = animation::RigAsset{};
+        rigPreviewNode_ = kNoNode;
+        return false;
+    }
+    rigPreviewMachine_.setRootMotionEnabled(false);
+    rigPreviewMachine_.update(0.0f, rigPreviewPose_, rigPreviewRoot_);
+    return true;
+}
+
+bool EditorCore::setRigPreviewPlaying(bool playing)
+{
+    if (!rigPreviewActive_) {
+        return false;
+    }
+    rigPreviewPlaying_ = playing;
+    return true;
+}
+
+bool EditorCore::setRigPreviewTime(f32 time, World *world)
+{
+    (void)world;
+    if (!rigPreviewActive_ || !std::isfinite(time) || rigPreviewMachineActive_) {
+        return false;
+    }
+    if (rigPreviewClip_ >= rigPreviewRig_.clips.size()) {
+        return false;
+    }
+    const animation::AnimationClip &clip = rigPreviewRig_.clips[rigPreviewClip_];
+    const f32 duration = clip.duration > 0.0f ? clip.duration : 0.0f;
+    f32 local = time;
+    if (duration > 0.0f) {
+        if (clip.loop) {
+            local = std::fmod(local, duration);
+            if (local < 0.0f) {
+                local += duration;
+            }
+        } else {
+            local = clampf(local, 0.0f, duration);
+        }
+    } else {
+        local = 0.0f;
+    }
+    rigPreviewTime_ = local;
+    sampleRigPreview();
+    return true;
+}
+
+bool EditorCore::tickRigPreview(f32 dt, World *world)
+{
+    (void)world;
+    if (!rigPreviewActive_ || !rigPreviewPlaying_ || dt <= 0.0f) {
+        return false;
+    }
+    if (rigPreviewMachineActive_) {
+        rigPreviewMachine_.update(dt, rigPreviewPose_, rigPreviewRoot_);
+        rigPreviewTime_ = rigPreviewMachine_.currentTime();
+        return true;
+    }
+    if (rigPreviewClip_ >= rigPreviewRig_.clips.size()) {
+        return false;
+    }
+    const animation::AnimationClip &clip = rigPreviewRig_.clips[rigPreviewClip_];
+    const f32 duration = clip.duration > 0.0f ? clip.duration : 0.0f;
+    f32 next = rigPreviewTime_ + dt;
+    if (duration > 0.0f) {
+        if (clip.loop) {
+            next = std::fmod(next, duration);
+            if (next < 0.0f) {
+                next += duration;
+            }
+        } else if (next >= duration) {
+            next = duration;
+            rigPreviewPlaying_ = false;
+        }
+    } else {
+        next = 0.0f;
+    }
+    rigPreviewTime_ = next;
+    sampleRigPreview();
+    return true;
+}
+
+bool EditorCore::triggerRigPreview(const char *trigger)
+{
+    if (!rigPreviewActive_ || !rigPreviewMachineActive_) {
+        return false;
+    }
+    rigPreviewMachine_.setTrigger(trigger != nullptr ? trigger : "");
+    return true;
+}
+
+bool EditorCore::setRigPreviewState(u32 state, f32 fade)
+{
+    if (!rigPreviewActive_ || !rigPreviewMachineActive_ || state >= rigPreviewRig_.states.size()) {
+        return false;
+    }
+    rigPreviewMachine_.setState(state, fade);
+    return true;
+}
+
+bool EditorCore::stopRigPreview()
+{
+    if (!rigPreviewActive_) {
+        return false;
+    }
+    rigPreviewActive_ = false;
+    rigPreviewPlaying_ = false;
+    rigPreviewMachineActive_ = false;
+    rigPreviewNode_ = kNoNode;
+    rigPreviewClip_ = 0u;
+    rigPreviewTime_ = 0.0f;
+    rigPreviewPose_.joints.clear();
+    rigPreviewRig_ = animation::RigAsset{};
+    rigPreviewMachine_ = animation::StateMachine{};
+    rigPreviewRoot_ = animation::RootMotion{};
+    return true;
+}
+
+u32 EditorCore::rigPreviewState() const noexcept
+{
+    if (!rigPreviewActive_ || !rigPreviewMachineActive_) {
+        return 0u;
+    }
+    return rigPreviewMachine_.currentState();
+}
+
+bool EditorCore::rigPreviewTransitioning() const noexcept
+{
+    return rigPreviewActive_ && rigPreviewMachineActive_ && rigPreviewMachine_.inTransition();
+}
+
+f32 EditorCore::rigPreviewTransitionProgress() const noexcept
+{
+    if (!rigPreviewActive_ || !rigPreviewMachineActive_) {
+        return 1.0f;
+    }
+    return rigPreviewMachine_.transitionProgress();
 }
 
 // ----------------------------------------------------------------------- code
