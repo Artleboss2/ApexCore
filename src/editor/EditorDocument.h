@@ -7,9 +7,11 @@
 #include <string>
 #include <vector>
 
+#include "animation/rig_asset.h"
 #include "core/types.h"
 #include "core/world.h"
 #include "scene/components.h"
+#include "terrain/terrain.h"
 
 namespace apex::editor {
 
@@ -30,6 +32,10 @@ struct SceneNode {
     std::string script;
     bool hasAnimation = false;
     scene::AnimationComponent animation{};
+    // Skeletal rig asset (skeleton, clips, events, state machine). Edited by
+    // the Animation panel and saved in the scene sidecar rig file.
+    bool hasRig = false;
+    animation::RigAsset rig{};
 };
 
 struct HierarchyRow {
@@ -64,6 +70,10 @@ public:
     [[nodiscard]] std::vector<NodeId> childrenOf(NodeId parent) const;
     [[nodiscard]] bool isDescendant(NodeId child, NodeId ancestor) const noexcept;
     void collectSubtree(NodeId root, std::vector<NodeId> &out) const;
+
+    // Scene-level heightmap terrain (one per scene).
+    bool hasTerrain = false;
+    terrain::Terrain terrain{};
     void flatHierarchy(std::vector<HierarchyRow> &out) const;
 
     // Converts the document to a World (spawns every node, hierarchy and
