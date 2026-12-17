@@ -151,8 +151,11 @@ void testComponentsAndCommands() noexcept
     check(near(world.localPosition(a).x, 1.0f) && near(world.localPosition(b).x, 1.0f),
           "forEach mutates components");
 
-    // Command buffer: structural changes are deferred until flush.
-    scene::CommandBuffer commands;
+    // Command buffer: structural changes are deferred until flush. The buffer
+    // holds 8192 commands (about 2 MiB), too large for the default 1 MiB
+    // Windows stack, so keep it in static storage.
+    static scene::CommandBuffer commands;
+    commands.clear();
     check(commands.spawn(Mesh::Box, Vec3(3.0f, 4.0f, 5.0f), Vec3(1.0f)), "queue spawn");
     check(commands.addComponent(c, scene::kComponentCollider), "queue add collider");
     check(commands.removeComponent(b, scene::kComponentRender), "queue remove render");
