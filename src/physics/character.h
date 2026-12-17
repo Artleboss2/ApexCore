@@ -22,6 +22,9 @@ struct CharacterController {
     f32 gravity = 9.81f;
     f32 jumpSpeed = 5.0f;
     f32 skinWidth = 0.001f;
+    // Weight of the character in kg: a light crate is pushed, a one-tonne car
+    // blocks the character. Values above 4x the character weight never move.
+    f32 mass = 75.0f;
 
     void setBox(Vec3 halfExtents) noexcept { shape = Shape::box(halfExtents); }
     void setCapsule(f32 radius, f32 halfHeight) noexcept
