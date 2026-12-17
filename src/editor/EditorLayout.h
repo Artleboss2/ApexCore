@@ -15,6 +15,8 @@ enum class PanelId : u8 {
     Hierarchy = 0,
     Inspector,
     Console,
+    Code,
+    Animation,
     Count,
 };
 
