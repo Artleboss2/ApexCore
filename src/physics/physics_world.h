@@ -221,6 +221,10 @@ public:
                        u32 layerMask = 0xFFFFFFFFu) const noexcept;
     bool overlapStatic(const Shape &shape, Vec3 position, Quat rotation,
                        u32 layerMask = 0xFFFFFFFFu) const noexcept;
+    // Height queries over alive static heightfield colliders, in body id order.
+    // Returns the highest surface height at (x, z).
+    bool heightAt(f32 x, f32 z, f32 &height, Vec3 *normal = nullptr,
+                  BodyId *body = nullptr) const noexcept;
 
     void moveCharacter(CharacterController &controller, Vec3 displacement) noexcept;
 
