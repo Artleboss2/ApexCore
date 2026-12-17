@@ -161,6 +161,13 @@ private:
     void appendLog(const char *format, ...) noexcept;
     void syncCoreMessages() noexcept;
     void saveScene(Engine &engine) noexcept;
+    void buildCode(Engine &engine) noexcept;
+    void handleCodeKeys(Engine &engine) noexcept;
+    bool handleCodeClick(Engine &engine, const Vec2 &click) noexcept;
+    bool handleAnimationClick(Engine &engine, const Vec2 &click, bool leftDown,
+                              bool leftClicked) noexcept;
+    void drawCodeContent(Engine &engine, const ui::Rect &content) noexcept;
+    void drawAnimationContent(Engine &engine, const ui::Rect &content) noexcept;
     void togglePlay(Engine &engine) noexcept;
     void applyLayoutPreset(const char *name) noexcept;
     void saveLayoutFile() noexcept;
@@ -215,6 +222,11 @@ private:
     ui::Rect splitterLeft_{};
     ui::Rect splitterRight_{};
     ui::Rect splitterBottom_{};
+    i32 codeScrollLine_ = 0;
+    std::string codeClipboard_;
+    i32 animSelectedClip_ = 0;
+    i32 animSelectedKey_ = -1;
+    bool animScrubbing_ = false;
     TabHit tabHits_[12]{};
     u32 tabHitCount_ = 0;
     std::vector<HierarchyRow> hierarchyRows_;
@@ -383,6 +395,15 @@ void Editor::onStart(Engine &engine) noexcept
         }
     }
     core_.setScriptPath(scriptPath_.c_str());
+    if (const char *buildCmd = std::getenv("APEX_BUILD_CMD")) {
+        core_.setBuildCommand(buildCmd);
+    } else {
+        core_.setBuildCommand("cmake --build build");
+    }
+    core_.scanCodeFiles(".", 8u);
+    if (!scenePath_.empty()) {
+        (void)core_.openCodeFile(scenePath_.c_str());
+    }
     lastCoreMessage_ = core_.lastMessage();
     appendLog("editeur pret: %s%s", core_.sceneName().c_str(),
               core_.dirty() ? " *" : "");
@@ -394,6 +415,9 @@ void Editor::onStart(Engine &engine) noexcept
 void Editor::onFixedUpdate(Engine &engine, f32 fixedDelta) noexcept
 {
     if (!core_.playing()) {
+        if (core_.tickAnimationPreview(fixedDelta)) {
+            sceneNeedsSync_ = true;
+        }
         return;
     }
     script::ScriptError error;
@@ -720,6 +744,14 @@ void Editor::handleShortcuts(Engine &engine) noexcept
     const bool control = engine.isKeyDown(Key::Control);
     const bool textFocused = engine.ui().focusedId() == ui::hashId("editor.inspector.name");
 
+    // The active Code tab owns the keyboard: typing edits the file, F5 builds
+    // and Ctrl+S saves the code file. Other tabs keep the scene shortcuts.
+    ui::Rect codeContent;
+    if (!core_.playing() && !textFocused && activePanelRect(PanelId::Code, codeContent)) {
+        handleCodeKeys(engine);
+        return;
+    }
+
     if (pressed(engine, static_cast<int>(Key::F5))) {
         togglePlay(engine);
         return;
@@ -786,6 +818,10 @@ void Editor::handleRawInput(Engine &engine) noexcept
     const Vec2 click = engine.mouseClickPosition();
     const bool leftDown = engine.isMouseDown(MouseButton::Left);
     const bool leftClicked = engine.mouseClicked(MouseButton::Left);
+
+    if (handleAnimationClick(engine, click, leftDown, leftClicked)) {
+        return;
+    }
     const bool insideMenu = layoutMenuOpen_ &&
                             layoutMenuRect(screenWidth).contains(click) && leftClicked;
 
@@ -891,6 +927,10 @@ void Editor::handleRawInput(Engine &engine) noexcept
             }
             const bool additive = engine.isKeyDown(Key::Control) || engine.isKeyDown(Key::Shift);
             core_.select(row.id, additive);
+            return;
+        }
+        // Code panel: file tabs and text cursor.
+        if (handleCodeClick(engine, click)) {
             return;
         }
         // Gizmo handle hit in the viewport.
@@ -1139,6 +1179,595 @@ void Editor::drawConsoleContent(Engine &engine, const ui::Rect &content) noexcep
     }
 }
 
+void Editor::buildCode(Engine &engine) noexcept
+{
+    (void)engine;
+    const bool ok = core_.buildActiveCode();
+    const std::string &output = core_.lastBuildOutput();
+    usize start = 0;
+    while (start < output.size()) {
+        const usize end = output.find('\n', start);
+        std::string line = output.substr(
+            start, end == std::string::npos ? std::string::npos : end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            appendLog("%s", line.c_str());
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1u;
+    }
+    appendLog("build: %s (code %d)", ok ? "ok" : "echec", core_.lastBuildExit());
+    syncCoreMessages();
+}
+
+void Editor::handleCodeKeys(Engine &engine) noexcept
+{
+    const bool control = engine.isKeyDown(Key::Control);
+    const bool shift = engine.isKeyDown(Key::Shift);
+    CodeBuffer *buffer = core_.activeCodeFile();
+    if (pressed(engine, static_cast<int>(Key::F5))) {
+        buildCode(engine);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Escape))) {
+        if (buffer != nullptr) {
+            buffer->clearSelection();
+        }
+        return;
+    }
+    if (control && pressed(engine, static_cast<int>(Key::S))) {
+        (void)core_.saveActiveCodeFile();
+        syncCoreMessages();
+        return;
+    }
+    if (buffer == nullptr) {
+        return;
+    }
+    if (control && pressed(engine, static_cast<int>(Key::Z))) {
+        if (shift) {
+            (void)buffer->redo();
+        } else {
+            (void)buffer->undo();
+        }
+        return;
+    }
+    if (control && pressed(engine, static_cast<int>(Key::Y))) {
+        (void)buffer->redo();
+        return;
+    }
+    if (control && pressed(engine, static_cast<int>(Key::A))) {
+        buffer->selectAll();
+        return;
+    }
+    auto selectedText = [&buffer]() -> std::string {
+        if (!buffer->hasSelection()) {
+            return std::string();
+        }
+        return buffer->text().substr(buffer->selectionStart(),
+                                      buffer->selectionEnd() - buffer->selectionStart());
+    };
+    if (control && pressed(engine, 'C')) {
+        if (buffer->hasSelection()) {
+            codeClipboard_ = selectedText();
+        }
+        return;
+    }
+    if (control && pressed(engine, 'X')) {
+        if (buffer->hasSelection()) {
+            codeClipboard_ = selectedText();
+            (void)buffer->deleteSelection();
+        }
+        return;
+    }
+    if (control && pressed(engine, 'V')) {
+        if (!codeClipboard_.empty()) {
+            (void)buffer->insertText(codeClipboard_.c_str());
+        }
+        return;
+    }
+    if (pressed(engine, 0x08)) {
+        (void)buffer->backspace();
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Delete))) {
+        (void)buffer->deleteForward();
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Enter))) {
+        (void)buffer->insert('\n');
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Tab))) {
+        (void)buffer->insertText("    ");
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Left))) {
+        (void)buffer->moveHorizontal(-1, shift);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Right))) {
+        (void)buffer->moveHorizontal(1, shift);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Up))) {
+        (void)buffer->moveVertical(-1, shift);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Down))) {
+        (void)buffer->moveVertical(1, shift);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::Home))) {
+        (void)buffer->moveLineHome(shift);
+        return;
+    }
+    if (pressed(engine, static_cast<int>(Key::End))) {
+        (void)buffer->moveLineEnd(shift);
+        return;
+    }
+    char typed = engine.nextChar();
+    while (typed != '\0') {
+        if (static_cast<unsigned char>(typed) >= 0x20u) {
+            (void)buffer->insert(typed);
+        }
+        typed = engine.nextChar();
+    }
+}
+
+bool Editor::handleCodeClick(Engine &engine, const Vec2 &click) noexcept
+{
+    ui::Rect content;
+    if (core_.playing() || !activePanelRect(PanelId::Code, content)) {
+        return false;
+    }
+    const u32 count = core_.codeFileCount();
+    const u32 maxTabs = content.w > 8.0f ? static_cast<u32>((content.w - 8.0f) / 112.0f) : 0u;
+    if (click.y >= content.y && click.y <= content.y + 24.0f) {
+        for (u32 i = 0; i < count && i < maxTabs; ++i) {
+            const ui::Rect tab{content.x + 4.0f + static_cast<f32>(i) * 112.0f,
+                               content.y + 2.0f, 108.0f, 20.0f};
+            if (tab.contains(click)) {
+                (void)core_.setActiveCodeFile(i);
+                return true;
+            }
+        }
+        return true;
+    }
+    CodeBuffer *buffer = core_.activeCodeFile();
+    if (buffer == nullptr) {
+        return false;
+    }
+    const f32 textTop = content.y + 26.0f;
+    if (click.y < textTop) {
+        return false;
+    }
+    const i32 lineH = 15;
+    const i32 lineIdx = codeScrollLine_ +
+                        static_cast<i32>(click.y - textTop) / lineH;
+    const u32 lines = buffer->lineCount();
+    u32 line = 0;
+    if (lineIdx <= 0) {
+        line = 0;
+    } else if (static_cast<u32>(lineIdx) >= lines) {
+        line = lines - 1u;
+    } else {
+        line = static_cast<u32>(lineIdx);
+    }
+    const f32 textLeft = content.x + 48.0f;
+    const i32 col = click.x < textLeft ? 0 : static_cast<i32>((click.x - textLeft) / 7.0f);
+    const usize pos = buffer->positionAt(line, col < 0 ? 0u : static_cast<u32>(col));
+    buffer->setCursor(pos, engine.isKeyDown(Key::Shift));
+    return true;
+}
+
+bool Editor::handleAnimationClick(Engine &engine, const Vec2 &click, bool leftDown,
+                                  bool leftClicked) noexcept
+{
+    (void)engine;
+    if (animScrubbing_ && !leftDown) {
+        animScrubbing_ = false;
+    }
+    ui::Rect content;
+    if (core_.playing() || !activePanelRect(PanelId::Animation, content)) {
+        return false;
+    }
+    if (!leftClicked && !(animScrubbing_ && leftDown)) {
+        return false;
+    }
+    const NodeId active = core_.activeNode();
+    SceneNode *node = core_.node(active);
+    if (node == nullptr) {
+        return false;
+    }
+    const u32 clipCount = node->hasAnimation ? node->animation.clipCount : 0u;
+    u32 clip = 0;
+    if (clipCount > 0u) {
+        if (animSelectedClip_ < 0) {
+            animSelectedClip_ = 0;
+        }
+        if (static_cast<u32>(animSelectedClip_) >= clipCount) {
+            animSelectedClip_ = static_cast<i32>(clipCount) - 1;
+        }
+        clip = static_cast<u32>(animSelectedClip_);
+    }
+    const f32 rowY = content.y + 26.0f;
+    const f32 btnY = rowY + 24.0f;
+    if (leftClicked && click.y >= rowY && click.y <= rowY + 20.0f) {
+        for (u32 c = 0; c < clipCount; ++c) {
+            const ui::Rect tab{content.x + 6.0f + static_cast<f32>(c) * 100.0f, rowY, 96.0f,
+                               20.0f};
+            if (tab.contains(click)) {
+                animSelectedClip_ = static_cast<i32>(c);
+                animSelectedKey_ = -1;
+                return true;
+            }
+        }
+    }
+    const f32 timelineWidth = content.w - 108.0f > 40.0f ? content.w - 108.0f : 40.0f;
+    const ui::Rect timeline{content.x + 92.0f, btnY + 28.0f, timelineWidth, 18.0f};
+    auto buttonRect = [&](f32 offset, f32 width) {
+        return ui::Rect{content.x + 6.0f + offset, btnY, width, 18.0f};
+    };
+    auto nudgeKey = [&](f32 delta) {
+        if (clipCount == 0u || animSelectedKey_ < 0) {
+            return;
+        }
+        const scene::AnimationClip &target = node->animation.clips[clip];
+        if (static_cast<u32>(animSelectedKey_) >= target.keyCount) {
+            return;
+        }
+        f32 time = target.keys[animSelectedKey_].time + delta;
+        if (time < 0.0f) {
+            time = 0.0f;
+        }
+        if (core_.moveAnimationKey(active, clip, static_cast<u32>(animSelectedKey_), time)) {
+            sceneNeedsSync_ = true;
+            syncCoreMessages();
+        }
+    };
+    if (leftClicked) {
+        if (buttonRect(0.0f, 48.0f).contains(click)) {
+            if (core_.addAnimationClip(active, nullptr, 1.0f, true)) {
+                const SceneNode *fresh = core_.node(active);
+                animSelectedClip_ = fresh != nullptr ? static_cast<i32>(fresh->animation.clipCount) - 1 : 0;
+                animSelectedKey_ = -1;
+                sceneNeedsSync_ = true;
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(52.0f, 44.0f).contains(click)) {
+            if (clipCount > 0u && core_.removeAnimationClip(active, clip)) {
+                animSelectedKey_ = -1;
+                sceneNeedsSync_ = true;
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(100.0f, 50.0f).contains(click)) {
+            if (clipCount == 0u) {
+                return true;
+            }
+            if (core_.animationPreviewActive() && core_.animationPreviewNode() == active &&
+                core_.animationPreviewClip() == clip) {
+                (void)core_.setAnimationPreviewPlaying(!core_.animationPreviewPlaying());
+            } else if (core_.startAnimationPreview(active, clip)) {
+                sceneNeedsSync_ = true;
+            }
+            return true;
+        }
+        if (buttonRect(154.0f, 62.0f).contains(click)) {
+            if (clipCount > 0u) {
+                const bool loop = node->animation.clips[clip].loop;
+                if (core_.setAnimationClipLoop(active, clip, !loop)) {
+                    sceneNeedsSync_ = true;
+                    syncCoreMessages();
+                }
+            }
+            return true;
+        }
+        if (buttonRect(220.0f, 48.0f).contains(click)) {
+            if (clipCount > 0u) {
+                const bool previewHere = core_.animationPreviewActive() &&
+                                         core_.animationPreviewNode() == active &&
+                                         core_.animationPreviewClip() == clip;
+                const f32 time = previewHere ? core_.animationPreviewTime() : 0.0f;
+                if (core_.addAnimationKey(active, clip, time, node->transform)) {
+                    sceneNeedsSync_ = true;
+                    syncCoreMessages();
+                }
+            }
+            return true;
+        }
+        if (buttonRect(272.0f, 46.0f).contains(click)) {
+            if (clipCount > 0u && animSelectedKey_ >= 0 &&
+                core_.removeAnimationKey(active, clip, static_cast<u32>(animSelectedKey_))) {
+                animSelectedKey_ = -1;
+                sceneNeedsSync_ = true;
+                syncCoreMessages();
+            }
+            return true;
+        }
+        if (buttonRect(322.0f, 26.0f).contains(click)) {
+            nudgeKey(-0.1f);
+            return true;
+        }
+        if (buttonRect(352.0f, 26.0f).contains(click)) {
+            nudgeKey(0.1f);
+            return true;
+        }
+    }
+    if ((leftClicked && timeline.contains(click)) || (animScrubbing_ && leftDown)) {
+        if (clipCount == 0u) {
+            return true;
+        }
+        if (leftClicked) {
+            if (!(core_.animationPreviewActive() && core_.animationPreviewNode() == active &&
+                  core_.animationPreviewClip() == clip)) {
+                if (!core_.startAnimationPreview(active, clip)) {
+                    return true;
+                }
+            }
+            (void)core_.setAnimationPreviewPlaying(false);
+            animScrubbing_ = true;
+        }
+        const f32 denominator = timeline.w > 1.0f ? timeline.w : 1.0f;
+        const f32 fraction = clampf((click.x - timeline.x) / denominator, 0.0f, 1.0f);
+        const f32 duration = node->animation.clips[clip].duration > 0.0f
+                                 ? node->animation.clips[clip].duration
+                                 : 1.0f;
+        (void)core_.setAnimationPreviewTime(fraction * duration);
+        sceneNeedsSync_ = true;
+        return true;
+    }
+    if (leftClicked && click.y > timeline.y + timeline.h) {
+        const f32 keysTop = timeline.y + timeline.h + 6.0f;
+        if (clipCount > 0u) {
+            const u32 keyCount = node->animation.clips[clip].keyCount;
+            for (u32 k = 0; k < keyCount; ++k) {
+                const ui::Rect row{content.x + 6.0f, keysTop + static_cast<f32>(k) * 15.0f,
+                                   content.w - 12.0f, 14.0f};
+                if (row.contains(click)) {
+                    animSelectedKey_ = static_cast<i32>(k);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+void Editor::drawCodeContent(Engine &engine, const ui::Rect &content) noexcept
+{
+    const u32 count = core_.codeFileCount();
+    const u32 maxTabs = content.w > 8.0f ? static_cast<u32>((content.w - 8.0f) / 112.0f) : 0u;
+    for (u32 i = 0; i < count && i < maxTabs; ++i) {
+        const CodeBuffer *buffer = core_.codeFile(i);
+        if (buffer == nullptr) {
+            continue;
+        }
+        const bool active = i == core_.activeCodeIndex();
+        const i32 x = static_cast<i32>(content.x) + 4 + static_cast<i32>(i) * 112;
+        const i32 y = static_cast<i32>(content.y) + 2;
+        engine.fillRect(x, y, 106, 19, toColor(active ? 0x2F2F3D : 0x24242F));
+        if (active) {
+            engine.fillRect(x, y + 17, 106, 2, toColor(0x4FA3FF));
+        }
+        char title[40];
+        std::snprintf(title, sizeof(title), "%.13s%s", baseName(buffer->path().c_str()),
+                      buffer->dirty() ? "*" : "");
+        engine.drawText(x + 6, y + 3, toColor(active ? 0xE6E9F2 : 0x8E96AA), title, 11, active);
+    }
+    const CodeBuffer *buffer = core_.activeCodeFile();
+    if (buffer == nullptr) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(content.y) + 32,
+                        toColor(0x7A7A88), "Aucun fichier ouvert", 12, false);
+        return;
+    }
+    const i32 lineH = 15;
+    const i32 textTop = static_cast<i32>(content.y) + 26;
+    const i32 textLeft = static_cast<i32>(content.x) + 48;
+    i32 maxLines = static_cast<i32>(content.h - 28.0f) / lineH;
+    if (maxLines < 1) {
+        maxLines = 1;
+    }
+    u32 cursorLine = 0;
+    u32 cursorCol = 0;
+    buffer->lineCol(buffer->cursor(), cursorLine, cursorCol);
+    if (static_cast<i32>(cursorLine) < codeScrollLine_) {
+        codeScrollLine_ = static_cast<i32>(cursorLine);
+    }
+    if (static_cast<i32>(cursorLine) >= codeScrollLine_ + maxLines) {
+        codeScrollLine_ = static_cast<i32>(cursorLine) - maxLines + 1;
+    }
+    if (codeScrollLine_ < 0) {
+        codeScrollLine_ = 0;
+    }
+    i32 maxCols = static_cast<i32>(content.w - 56.0f) / 7;
+    if (maxCols < 1) {
+        maxCols = 1;
+    }
+    const bool hasSelection = buffer->hasSelection();
+    const usize selStart = hasSelection ? buffer->selectionStart() : 0u;
+    const usize selEnd = hasSelection ? buffer->selectionEnd() : 0u;
+    const u32 lineTotal = buffer->lineCount();
+    static const u32 kKindColors[6] = {0xD2D2DCu, 0x7FB4FFu, 0xE6B86Au,
+                                       0x6E8B6Eu, 0xB9E08Au, 0xC792EAu};
+    std::vector<u8> kinds;
+    for (i32 row = 0; row < maxLines; ++row) {
+        const i32 lineIndex = codeScrollLine_ + row;
+        if (lineIndex < 0 || static_cast<u32>(lineIndex) >= lineTotal) {
+            break;
+        }
+        const u32 line = static_cast<u32>(lineIndex);
+        const i32 y = textTop + row * lineH;
+        engine.drawText(static_cast<i32>(content.x) + 6, y + 1, toColor(0x5A6070),
+                        uiText("%u", static_cast<unsigned>(line + 1u)), 11, false);
+        const usize start = buffer->lineStart(line);
+        usize length = buffer->lineLength(line);
+        if (length > static_cast<usize>(maxCols)) {
+            length = static_cast<usize>(maxCols);
+        }
+        if (hasSelection && length > 0u) {
+            const usize lineEnd = start + length;
+            const usize from = selStart > start ? selStart : start;
+            const usize to = selEnd < lineEnd ? selEnd : lineEnd;
+            if (to > from) {
+                engine.fillRect(textLeft + static_cast<i32>(from - start) * 7, y,
+                                static_cast<i32>(to - from) * 7, lineH, toColor(0x2F4668));
+            }
+        }
+        const std::string clipped = buffer->text().substr(start, length);
+        CodeBuffer::classifyLine(buffer->language(), clipped, kinds);
+        usize col = 0;
+        while (col < clipped.size()) {
+            const u8 kind = col < kinds.size() ? kinds[col] : 0u;
+            char chunk[48];
+            usize used = 0;
+            while (col < clipped.size() && (col >= kinds.size() ? 0u : kinds[col]) == kind &&
+                   used + 1u < sizeof(chunk)) {
+                const char c = clipped[col];
+                chunk[used++] = c == '\t' ? ' ' : c;
+                ++col;
+            }
+            chunk[used] = '\0';
+            const u32 colorIndex = kind < 6u ? kind : 0u;
+            engine.drawText(textLeft + static_cast<i32>(col - used) * 7, y + 1,
+                            toColor(kKindColors[colorIndex]), chunk, 12, false);
+        }
+    }
+    if (static_cast<u32>(codeScrollLine_) <= cursorLine &&
+        cursorLine < static_cast<u32>(codeScrollLine_ + maxLines)) {
+        const i32 row = static_cast<i32>(cursorLine) - codeScrollLine_;
+        i32 col = static_cast<i32>(cursorCol);
+        if (col > maxCols) {
+            col = maxCols;
+        }
+        engine.fillRect(textLeft + col * 7, textTop + row * lineH + 1, 2, lineH - 2,
+                        toColor(0xF0F4FF));
+    }
+}
+
+void Editor::drawAnimationContent(Engine &engine, const ui::Rect &content) noexcept
+{
+    const NodeId active = core_.activeNode();
+    const SceneNode *node = core_.node(active);
+    if (node == nullptr) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(content.y) + 6,
+                        toColor(0x7A7A88), "Selectionnez une entite pour editer ses animations",
+                        12, false);
+        return;
+    }
+    engine.drawText(static_cast<i32>(content.x) + 6, static_cast<i32>(content.y) + 4,
+                    toColor(0xE6E9F2), uiText("Animation - %.32s", node->name.c_str()), 12,
+                    true);
+    const u32 clipCount = node->hasAnimation ? node->animation.clipCount : 0u;
+    u32 clip = 0;
+    if (clipCount > 0u) {
+        if (animSelectedClip_ < 0) {
+            animSelectedClip_ = 0;
+        }
+        if (static_cast<u32>(animSelectedClip_) >= clipCount) {
+            animSelectedClip_ = static_cast<i32>(clipCount) - 1;
+        }
+        clip = static_cast<u32>(animSelectedClip_);
+    }
+    const f32 rowY = content.y + 26.0f;
+    const i32 rowYI = static_cast<i32>(rowY);
+    for (u32 c = 0; c < clipCount; ++c) {
+        const bool selected = c == clip;
+        const i32 x = static_cast<i32>(content.x) + 6 + static_cast<i32>(c) * 100;
+        engine.fillRect(x, rowYI, 96, 20, toColor(selected ? 0x2F2F3D : 0x24242F));
+        if (selected) {
+            engine.fillRect(x, rowYI + 18, 96, 2, toColor(0x4FA3FF));
+        }
+        engine.drawText(x + 6, rowYI + 4, toColor(selected ? 0xE6E9F2 : 0x8E96AA),
+                        node->animation.clips[c].name, 11, selected);
+    }
+    const f32 btnY = rowY + 24.0f;
+    const i32 btnYI = static_cast<i32>(btnY);
+    auto button = [&](f32 offset, f32 width, const char *label, bool highlight) {
+        const i32 x = static_cast<i32>(content.x) + 6 + static_cast<i32>(offset);
+        engine.fillRect(x, btnYI, static_cast<i32>(width), 18,
+                        toColor(highlight ? 0x2F4668 : 0x2A2A36));
+        engine.drawText(x + 4, btnYI + 3, toColor(0xD2D2DC), label, 11, false);
+    };
+    const bool previewHere = clipCount > 0u && core_.animationPreviewActive() &&
+                             core_.animationPreviewNode() == active &&
+                             core_.animationPreviewClip() == clip;
+    button(0.0f, 48.0f, "+ Clip", false);
+    button(52.0f, 44.0f, "- Clip", false);
+    button(100.0f, 50.0f,
+           previewHere && core_.animationPreviewPlaying() ? "Pause" : "Play", previewHere);
+    button(154.0f, 62.0f,
+           clipCount > 0u && node->animation.clips[clip].loop ? "Loop: on" : "Loop: off",
+           clipCount > 0u && node->animation.clips[clip].loop);
+    button(220.0f, 48.0f, "+ Key", false);
+    button(272.0f, 46.0f, "- Key", false);
+    button(322.0f, 26.0f, "T-", false);
+    button(352.0f, 26.0f, "T+", false);
+    const f32 timelineWidth = content.w - 108.0f > 40.0f ? content.w - 108.0f : 40.0f;
+    const ui::Rect timeline{content.x + 92.0f, btnY + 28.0f, timelineWidth, 18.0f};
+    engine.drawText(static_cast<i32>(content.x) + 6, static_cast<i32>(timeline.y) + 3,
+                    toColor(0x8E96AA), "Timeline", 11, false);
+    if (clipCount == 0u) {
+        engine.drawText(static_cast<i32>(content.x) + 8, static_cast<i32>(timeline.y) + 26,
+                        toColor(0x7A7A88),
+                        "Aucune animation. Cliquez + Clip pour creer une clip de transformation.",
+                        12, false);
+        return;
+    }
+    const scene::AnimationClip &clipData = node->animation.clips[clip];
+    const f32 duration = clipData.duration > 0.0f ? clipData.duration : 1.0f;
+    engine.fillRect(static_cast<i32>(timeline.x), static_cast<i32>(timeline.y),
+                    static_cast<i32>(timeline.w), static_cast<i32>(timeline.h),
+                    toColor(0x1B1B24));
+    for (u32 k = 0; k < clipData.keyCount; ++k) {
+        const f32 fraction = clampf(clipData.keys[k].time / duration, 0.0f, 1.0f);
+        const i32 x = static_cast<i32>(timeline.x + fraction * timeline.w);
+        const bool selected = static_cast<i32>(k) == animSelectedKey_;
+        engine.fillRect(x - 1, static_cast<i32>(timeline.y) + 2, 3, 14,
+                        toColor(selected ? 0xFFFFFF : 0xFFD24A));
+    }
+    if (previewHere) {
+        const f32 fraction = clampf(core_.animationPreviewTime() / duration, 0.0f, 1.0f);
+        const i32 x = static_cast<i32>(timeline.x + fraction * timeline.w);
+        engine.fillRect(x - 1, static_cast<i32>(timeline.y) - 2, 2, 22, toColor(0xE05A5A));
+    }
+    const f32 keysTop = timeline.y + timeline.h + 6.0f;
+    for (u32 k = 0; k < clipData.keyCount; ++k) {
+        const f32 y = keysTop + static_cast<f32>(k) * 15.0f;
+        if (y + 14.0f > content.y + content.h) {
+            break;
+        }
+        const bool selected = static_cast<i32>(k) == animSelectedKey_;
+        if (selected) {
+            engine.fillRect(static_cast<i32>(content.x) + 6, static_cast<i32>(y),
+                            static_cast<i32>(content.w - 12.0f), 14, toColor(0x2F4668));
+        }
+        const scene::TransformComponent &t = clipData.keys[k].transform;
+        engine.drawText(static_cast<i32>(content.x) + 10, static_cast<i32>(y) + 1,
+                        toColor(selected ? 0xF0F4FF : 0xC8CCD8),
+                        uiText("t=%.2f pos %.2f %.2f %.2f rot %.2f %.2f %.2f scl %.2f %.2f %.2f",
+                               static_cast<double>(clipData.keys[k].time),
+                               static_cast<double>(t.position.x),
+                               static_cast<double>(t.position.y),
+                               static_cast<double>(t.position.z),
+                               static_cast<double>(t.rotation.x),
+                               static_cast<double>(t.rotation.y),
+                               static_cast<double>(t.rotation.z),
+                               static_cast<double>(t.scale.x),
+                               static_cast<double>(t.scale.y),
+                               static_cast<double>(t.scale.z)),
+                        11, selected);
+    }
+}
+
 void Editor::drawZone(Engine &engine, DockZone zone, const ui::Rect &rect) noexcept
 {
     if (rect.w <= 1.0f || rect.h <= 1.0f) {
@@ -1174,6 +1803,10 @@ void Editor::drawZone(Engine &engine, DockZone zone, const ui::Rect &rect) noexc
         drawHierarchyContent(engine, content);
     } else if (active == PanelId::Console) {
         drawConsoleContent(engine, content);
+    } else if (active == PanelId::Code) {
+        drawCodeContent(engine, content);
+    } else if (active == PanelId::Animation) {
+        drawAnimationContent(engine, content);
     }
 }
 
