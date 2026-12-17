@@ -1,5 +1,7 @@
 #include "physics/physics_world.h"
 
+#include "physics/deformation.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -851,6 +853,7 @@ BodyId PhysicsWorld::addBody(const BodyDesc &desc) noexcept
     body.gravityScale = desc.gravityScale;
     body.layer = desc.layer;
     body.mask = desc.mask;
+    body.hardness = std::fmax(0.05f, desc.hardness);
     body.trigger = desc.trigger;
     body.alive = true;
     body.force = Vec3(0.0f, 0.0f, 0.0f);
@@ -905,6 +908,9 @@ void PhysicsWorld::removeBody(BodyId id) noexcept
     if (b == nullptr) {
         return;
     }
+    if (deformation_ != nullptr) {
+        deformation_->removeBody(id);
+    }
     b->alive = false;
     b->invMass = 0.0f;
     b->invInertiaLocal = Vec3(0.0f, 0.0f, 0.0f);
@@ -917,6 +923,33 @@ void PhysicsWorld::removeBody(BodyId id) noexcept
         }
     }
     broadphaseValid_ = false;
+}
+
+f32 PhysicsWorld::bodyMass(BodyId id) const noexcept
+{
+    const Body *b = body(id);
+    return b != nullptr ? b->mass() : 0.0f;
+}
+
+bool PhysicsWorld::setBodyMass(BodyId id, f32 massKg) noexcept
+{
+    Body *b = body(id);
+    if (b == nullptr || b->type != BodyType::Dynamic || !(massKg > 0.0f)) {
+        return false;
+    }
+    f32 unitMass = 0.0f;
+    Vec3 unitInertia(0.0f, 0.0f, 0.0f);
+    b->shape.massProperties(1.0f, unitMass, unitInertia);
+    Vec3 inertia(massKg * 0.4f, massKg * 0.4f, massKg * 0.4f);
+    if (unitMass > 1.0e-8f) {
+        inertia = unitInertia * (massKg / unitMass);
+    }
+    b->invMass = 1.0f / massKg;
+    b->invInertiaLocal = Vec3(inertia.x > 1.0e-8f ? 1.0f / inertia.x : 0.0f,
+                              inertia.y > 1.0e-8f ? 1.0f / inertia.y : 0.0f,
+                              inertia.z > 1.0e-8f ? 1.0f / inertia.z : 0.0f);
+    updateBodyDerived(*b);
+    return true;
 }
 
 Body *PhysicsWorld::body(BodyId id) noexcept
@@ -1740,6 +1773,11 @@ void PhysicsWorld::step(f32 dt) noexcept
         integrate(h);
         detectContacts();
         solveContacts();
+        // Process impacts per substep: a hard contact resolved in an early
+        // substep is gone from the last substep's contact list.
+        if (deformation_ != nullptr) {
+            deformation_->processContacts(*this, contacts_);
+        }
     }
     updateTriggers();
     rebuildBroadphase();
@@ -1988,7 +2026,7 @@ bool PhysicsWorld::overlapsStatic(const Shape &shape, Vec3 position, Quat rotati
     }
     const Aabb box = shape.worldAabb(position, rotation);
     for (const Body &b : bodies_) {
-        if (!b.alive || b.trigger || b.invMass > 0.0f || &b == ignore) {
+        if (!b.alive || b.trigger || &b == ignore) {
             continue;
         }
         if (!b.aabb.overlaps(box)) {
@@ -2046,9 +2084,10 @@ bool PhysicsWorld::resolveCharacter(CharacterController &controller, Vec3 displa
                                bool &wallHit, Vec3 &wallNormal) {
         for (int iteration = 0; iteration < 8; ++iteration) {
             bool any = false;
-            for (const Body &b : bodies_) {
-                // Dynamic bodies block the character too, so a hero cannot
-                // walk through crates and ragdoll pieces.
+            for (Body &b : bodies_) {
+                // Dynamic bodies block the character too. A light body (crate,
+                // ragdoll piece) is pushed away according to the weight ratio;
+                // a body above 4x the character weight (a car) stays put.
                 if (!b.alive || b.trigger) {
                     continue;
                 }
@@ -2104,6 +2143,27 @@ bool PhysicsWorld::resolveCharacter(CharacterController &controller, Vec3 displa
                 }
                 if (!found || !best.hit || best.penetration <= 0.0f) {
                     continue;
+                }
+                if (b.type == BodyType::Dynamic && b.invMass > 0.0f && controller.mass > 0.0f) {
+                    const f32 bodyMass = b.mass();
+                    if (bodyMass <= controller.mass * 4.0f) {
+                        const f32 bodyShare = controller.mass / (controller.mass + bodyMass);
+                        b.position = b.position + best.normal * (best.penetration * bodyShare);
+                        const Vec3 horizontal(delta.x, 0.0f, delta.z);
+                        const f32 along = dot(horizontal, best.normal);
+                        if (along > 0.0f) {
+                            const Vec3 targetVelocity = best.normal * (along * 60.0f * bodyShare);
+                            if (length(b.linearVelocity) < length(targetVelocity)) {
+                                b.linearVelocity = targetVelocity;
+                            }
+                        }
+                        updateBodyDerived(b);
+                        position = position -
+                                   best.normal * (best.penetration * (1.0f - bodyShare) +
+                                                  controller.skinWidth);
+                        any = true;
+                        continue;
+                    }
                 }
                 position = position - best.normal * (best.penetration + controller.skinWidth);
                 any = true;
