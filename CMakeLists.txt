@@ -113,6 +113,7 @@ add_library(renderbud STATIC
   src/backend_gpu/gpu_backend.cpp
   src/ui/ui.cpp
   src/animation/skeleton.cpp
+  src/animation/ragdoll.cpp
   src/animation/clip.cpp
   src/animation/skin.cpp
   src/animation/blend.cpp
