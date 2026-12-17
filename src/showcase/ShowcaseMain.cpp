@@ -102,6 +102,10 @@ public:
         engine.world().setTerrain(terrain_);
 
         physicsOk_ = engine.enablePhysics(physics::PhysicsConfig{});
+        if (physicsOk_) {
+            deformation_.init();
+            engine.physics()->setDeformation(&deformation_);
+        }
         if (!physicsOk_) {
             std::fprintf(stderr, "[showcase] physics enable failed\n");
         } else {
@@ -164,7 +168,7 @@ public:
             collider.shape = scene::ColliderComponent::Shape::Box;
             collider.halfExtents = Vec3(0.4f, 0.4f, 0.4f);
             collider.motion = scene::ColliderMotion::Dynamic;
-            collider.mass = 4.0f;
+            collider.mass = physics::kMassCrateKg;
             collider.friction = 0.65f;
             collider.restitution = 0.15f;
             collider.layer = 1u;
@@ -278,41 +282,26 @@ public:
 
     void onOverlay(Engine &engine) noexcept override
     {
-        engine.fillRect(8, 8, 372, 110, Vec3(0.035f, 0.045f, 0.065f));
+        // Compact HUD: title, FPS and the four controls only. The stream, net,
+        // audio and navigation counters stay in the smoke test and stderr.
+        engine.fillRect(8, 8, 326, 66, Vec3(0.035f, 0.045f, 0.065f));
         engine.drawText(14, 12, Vec3(1.0f, 0.82f, 0.42f), "Renderbud Show", 14, true);
-        char line[160];
-        const scene::StreamingStats &ss = streaming_.stats();
-        std::snprintf(line, sizeof(line), "stream: %u loaded / %u active / %u loading | %u props | %u unloaded",
-                      static_cast<unsigned>(ss.loadedCells), static_cast<unsigned>(ss.activeCells),
-                      static_cast<unsigned>(ss.loadingCells),
-                      static_cast<unsigned>(ss.residentEntities),
-                      static_cast<unsigned>(ss.cellsUnloaded));
+        char line[80];
+        std::snprintf(line, sizeof(line), "FPS %u", static_cast<unsigned>(engine.fps()));
         engine.drawText(14, 32, Vec3(0.78f, 0.86f, 0.96f), line, 10);
-        const char *animName = !animOk_ ? "off" : (moving_ ? "walk" : "idle");
-        std::snprintf(line, sizeof(line), "anim: %s (%s) | physics: %u bodies | ragdoll: %u joints",
-                      animName, engine.animations().activeCount() > 0u ? "active" : "none",
-                      engine.physics() != nullptr ? static_cast<unsigned>(engine.physics()->bodyCount())
-                                                  : 0u,
-                      static_cast<unsigned>(ragdollJointCount_));
-        engine.drawText(14, 46, Vec3(0.78f, 0.86f, 0.96f), line, 10);
-        std::snprintf(line, sizeof(line), "nav: %u agents | audio: %s, %u voices | net: %s",
-                      static_cast<unsigned>(navOk_ ? nav_.agentCount() : 0u),
-                      engine.audio().isInitialized() ? engine.audio().backendName() : "off",
-                      static_cast<unsigned>(engine.audio().activeVoices()), netLabel());
-        engine.drawText(14, 60, Vec3(0.78f, 0.86f, 0.96f), line, 10);
-        std::snprintf(line, sizeof(line), "cells: %s | caps: %u/%u | fps: %u | render: %s",
-                      streamOk_ ? "async ok" : "off", static_cast<unsigned>(mirroredCount_),
-                      static_cast<unsigned>(kMaxMirrored), static_cast<unsigned>(engine.fps()),
-                      engine.renderMode());
-        engine.drawText(14, 74, Vec3(0.62f, 0.72f, 0.82f), line, 9);
-        engine.drawText(14, 98, Vec3(0.58f, 0.66f, 0.74f),
-                        "WASD move  Shift run  Space ragdoll  R reset crates", 9);
+        engine.drawText(68, 32, Vec3(0.78f, 0.86f, 0.96f),
+                        "ZQSD/WASD : bouger   Maj : courir", 9);
+        engine.drawText(14, 48, Vec3(0.58f, 0.66f, 0.74f),
+                        "Espace : ragdoll (le heros s'effondre)   R : caisses", 9);
     }
 
     void onShutdown(Engine &engine) noexcept override
     {
         if (smoke_) {
             evaluateSmoke(engine);
+        }
+        if (engine.physics() != nullptr) {
+            engine.physics()->setDeformation(nullptr);
         }
         if (musicVoice_ != audio::kInvalidVoice) {
             engine.audio().stopVoice(musicVoice_);
@@ -784,6 +773,7 @@ private:
     }
 
     terrain::Terrain terrain_{};
+    physics::DeformationSystem deformation_;
     bool physicsOk_ = false;
     physics::CharacterController heroController_{};
     bool collisionOk_ = false;
