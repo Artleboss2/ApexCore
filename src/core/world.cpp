@@ -48,6 +48,7 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
     lightComp_ = arena.allocateArray<scene::LightComponent>(capacity);
     script_ = arena.allocateArray<scene::ScriptComponent>(capacity);
     animation_ = arena.allocateArray<scene::AnimationComponent>(capacity);
+    skinnedAnimation_ = arena.allocateArray<scene::SkinnedAnimationComponent>(capacity);
     name_ = arena.allocateArray<scene::NameComponent>(capacity);
     mask_ = arena.allocateArray<u32>(capacity);
     generation_ = arena.allocateArray<u32>(capacity);
@@ -68,7 +69,7 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
 
     const bool ok = local_ != nullptr && previous_ != nullptr && render_ != nullptr &&
                     collider_ != nullptr && lightComp_ != nullptr && script_ != nullptr &&
-                    animation_ != nullptr &&
+                    animation_ != nullptr && skinnedAnimation_ != nullptr &&
                     name_ != nullptr && mask_ != nullptr && generation_ != nullptr &&
                     alive_ != nullptr && parent_ != nullptr && firstChild_ != nullptr &&
                     nextSibling_ != nullptr && prevSibling_ != nullptr &&
@@ -104,6 +105,7 @@ bool World::init(memory::ArenaAllocator &arena, u32 capacity) noexcept
         lightComp_[i] = scene::LightComponent{};
         script_[i] = scene::ScriptComponent{};
         animation_[i] = scene::AnimationComponent{};
+        skinnedAnimation_[i] = scene::SkinnedAnimationComponent{};
         name_[i] = scene::NameComponent{};
         world_[i] = Mat4::identity();
         renderWorld_[i] = Mat4::identity();
@@ -120,7 +122,7 @@ usize World::byteSize() const noexcept
     return n * (sizeof(scene::TransformComponent) * 2u + sizeof(scene::RenderComponent) +
                 sizeof(scene::ColliderComponent) + sizeof(scene::LightComponent) +
                 sizeof(scene::ScriptComponent) + sizeof(scene::AnimationComponent) +
-                sizeof(scene::NameComponent) +
+                sizeof(scene::SkinnedAnimationComponent) + sizeof(scene::NameComponent) +
                 sizeof(u32) * 11u + sizeof(u8) * 2u + sizeof(Mat4) * 2u) +
            static_cast<usize>(renderer::kMaxWorldLights) * sizeof(renderer::Light);
 }
@@ -145,6 +147,7 @@ void World::clear() noexcept
         lightComp_[i] = scene::LightComponent{};
         script_[i] = scene::ScriptComponent{};
         animation_[i] = scene::AnimationComponent{};
+        skinnedAnimation_[i] = scene::SkinnedAnimationComponent{};
         name_[i] = scene::NameComponent{};
         world_[i] = Mat4::identity();
         renderWorld_[i] = Mat4::identity();
@@ -183,6 +186,7 @@ Entity World::createEntity() noexcept
     lightComp_[slot] = scene::LightComponent{};
     script_[slot] = scene::ScriptComponent{};
     animation_[slot] = scene::AnimationComponent{};
+    skinnedAnimation_[slot] = scene::SkinnedAnimationComponent{};
     name_[slot] = scene::NameComponent{};
     parent_[slot] = kInvalidEntity;
     firstChild_[slot] = kInvalidEntity;
@@ -1020,6 +1024,43 @@ const scene::AnimationComponent *World::animationAt(Entity entity) const noexcep
         return nullptr;
     }
     return &animation_[entity.index];
+}
+
+void World::setSkinnedAnimation(Entity entity,
+                                const scene::SkinnedAnimationComponent &animation) noexcept
+{
+    if (!isValid(entity)) {
+        return;
+    }
+    mask_[entity.index] |= scene::kComponentSkinnedAnimation;
+    skinnedAnimation_[entity.index] = animation;
+}
+
+void World::setSkinnedAnimationRaw(Entity entity,
+                                   const scene::SkinnedAnimationComponent &animation) noexcept
+{
+    setSkinnedAnimation(entity, animation);
+}
+
+scene::SkinnedAnimationComponent *World::skinnedAnimationAt(Entity entity) noexcept
+{
+    if (!isValid(entity) || (mask_[entity.index] & scene::kComponentSkinnedAnimation) == 0u) {
+        return nullptr;
+    }
+    return &skinnedAnimation_[entity.index];
+}
+
+const scene::SkinnedAnimationComponent *World::skinnedAnimationAt(Entity entity) const noexcept
+{
+    if (!isValid(entity) || (mask_[entity.index] & scene::kComponentSkinnedAnimation) == 0u) {
+        return nullptr;
+    }
+    return &skinnedAnimation_[entity.index];
+}
+
+bool World::hasSkinnedAnimation(Entity entity) const noexcept
+{
+    return isValid(entity) && (mask_[entity.index] & scene::kComponentSkinnedAnimation) != 0u;
 }
 
 scene::LightComponent *World::lightComponentAt(Entity entity) noexcept
