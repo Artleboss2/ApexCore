@@ -165,6 +165,12 @@ public:
     void setAnimation(Entity entity, const scene::AnimationComponent &animation) noexcept;
     [[nodiscard]] scene::AnimationComponent *animationAt(Entity entity) noexcept;
     [[nodiscard]] const scene::AnimationComponent *animationAt(Entity entity) const noexcept;
+    void setSkinnedAnimation(Entity entity,
+                             const scene::SkinnedAnimationComponent &animation) noexcept;
+    [[nodiscard]] scene::SkinnedAnimationComponent *skinnedAnimationAt(Entity entity) noexcept;
+    [[nodiscard]] const scene::SkinnedAnimationComponent *skinnedAnimationAt(
+        Entity entity) const noexcept;
+    [[nodiscard]] bool hasSkinnedAnimation(Entity entity) const noexcept;
 
     // Raw setters used by prefab refresh and scene loading: they do not mark a
     // prefab override.
@@ -173,6 +179,8 @@ public:
     void setColliderRaw(Entity entity, const scene::ColliderComponent &collider) noexcept;
     void setLightRaw(Entity entity, const scene::LightComponent &light) noexcept;
     void setAnimationRaw(Entity entity, const scene::AnimationComponent &animation) noexcept;
+    void setSkinnedAnimationRaw(Entity entity,
+                                const scene::SkinnedAnimationComponent &animation) noexcept;
     void setNameRaw(Entity entity, const char *name) noexcept;
     void setScriptRaw(Entity entity, const char *name) noexcept;
 
@@ -194,6 +202,8 @@ public:
             return scene::kComponentName;
         } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
             return scene::kComponentAnimation;
+        } else if constexpr (std::is_same_v<T, scene::SkinnedAnimationComponent>) {
+            return scene::kComponentSkinnedAnimation;
         } else {
             return 0u;
         }
@@ -264,6 +274,12 @@ public:
             if ((mask_[slot] & scene::kComponentAnimation) == 0u) {
                 animation_[slot] = scene::AnimationComponent{};
                 mask_[slot] |= scene::kComponentAnimation;
+            }
+            return true;
+        } else if constexpr (std::is_same_v<T, scene::SkinnedAnimationComponent>) {
+            if ((mask_[slot] & scene::kComponentSkinnedAnimation) == 0u) {
+                skinnedAnimation_[slot] = scene::SkinnedAnimationComponent{};
+                mask_[slot] |= scene::kComponentSkinnedAnimation;
             }
             return true;
         } else {
@@ -364,6 +380,8 @@ private:
             return script_[slot];
         } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
             return animation_[slot];
+        } else if constexpr (std::is_same_v<T, scene::SkinnedAnimationComponent>) {
+            return skinnedAnimation_[slot];
         } else {
             return name_[slot];
         }
@@ -384,6 +402,8 @@ private:
             return script_[slot];
         } else if constexpr (std::is_same_v<T, scene::AnimationComponent>) {
             return animation_[slot];
+        } else if constexpr (std::is_same_v<T, scene::SkinnedAnimationComponent>) {
+            return skinnedAnimation_[slot];
         } else {
             return name_[slot];
         }
@@ -404,6 +424,7 @@ private:
     scene::LightComponent *lightComp_ = nullptr;
     scene::ScriptComponent *script_ = nullptr;
     scene::AnimationComponent *animation_ = nullptr;
+    scene::SkinnedAnimationComponent *skinnedAnimation_ = nullptr;
     scene::NameComponent *name_ = nullptr;
 
     u32 *mask_ = nullptr;
