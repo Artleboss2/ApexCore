@@ -80,4 +80,55 @@ struct LapTracker {
                               apex::f32 dt) noexcept;
 };
 
+// Crosshair geometry in pixels: four arms around a gap plus a centre dot.
+struct PixelRect {
+    apex::i32 x = 0;
+    apex::i32 y = 0;
+    apex::i32 w = 0;
+    apex::i32 h = 0;
+};
+
+struct CrosshairLayout {
+    PixelRect rects[5]{};
+    apex::u32 count = 5;
+};
+
+// Builds the crosshair centred on a frame of the given size. The same layout
+// draws the dark outline and the light fill, so the two always line up.
+[[nodiscard]] CrosshairLayout crosshairFor(apex::i32 width, apex::i32 height) noexcept;
+[[nodiscard]] bool pixelRectContains(const PixelRect &rect, apex::i32 x,
+                                     apex::i32 y) noexcept;
+
+// Ballistic metrics of a full jump (Space held): apex height, air time and
+// flat range at `moveSpeed`.
+struct JumpMetrics {
+    apex::f32 apex = 0.0f;
+    apex::f32 airTime = 0.0f;
+    apex::f32 range = 0.0f;
+};
+
+[[nodiscard]] JumpMetrics jumpMetrics(apex::f32 jumpSpeed, apex::f32 gravity,
+                                      apex::f32 moveSpeed) noexcept;
+// True when a jump reaches a platform `rise` metres higher across a `gap`
+// metres wide, keeping `margin` metres on both the height and the range.
+[[nodiscard]] bool canReachPlatform(apex::f32 jumpSpeed, apex::f32 gravity,
+                                    apex::f32 moveSpeed, apex::f32 rise, apex::f32 gap,
+                                    apex::f32 margin = 0.25f) noexcept;
+
+// Moves the oriented car box (1.8 x 1.0 x 4.0 m) against static bodies that
+// match `layerMask`, one axis at a time so the car slides along a wall. On a
+// hit the car keeps the free axis and loses speed; a full block stops it.
+struct CarMoveResult {
+    apex::f32 x = 0.0f;
+    apex::f32 z = 0.0f;
+    apex::f32 speed = 0.0f;
+    bool collided = false;
+};
+
+[[nodiscard]] CarMoveResult moveCarWithCollisions(apex::physics::PhysicsWorld &world,
+                                                  apex::f32 x, apex::f32 y, apex::f32 z,
+                                                  apex::f32 heading, apex::f32 speed,
+                                                  apex::f32 dt,
+                                                  apex::u32 layerMask = 0x2u) noexcept;
+
 } // namespace gamelogic
