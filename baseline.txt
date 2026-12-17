@@ -165,3 +165,47 @@ simples sans iteration ni navigation ; projectiles ponctuels sans balayage
 continu ; machines statiques indestructibles ; capacites fixes (50 000 unites,
 65 536 projectiles, 128 machines, 4 096 ordres par tick). Detail dans
 docs/simulation.md.
+
+9. Navigation deterministe (grille, A*, agents) (17/12/2026)
+-----------------------------------------------------------
+Commande : cmake --build build --target ApexNavCheck -j 4
+Resultat : code de sortie 0, 0 avertissement, 0 erreur.
+Test     : ApexNavCheck.exe : "[nav check] OK: 94 checks passed" (code 0)
+
+Grille couloir (24 x 24 cellules, cellSize 0,5) : 576 cellules, 156 bloquees
+(dont obstacle et murs), 0 pente, 1 composante navmesh ; pente douce :
+66 cellules Slope / 234 praticables ; pente raide : 20 cellules bloquees.
+
+Couloir avec obstacle : A* + lissage line-of-sight, chemin de 2 a 6 points
+suivant le cote de l'obstacle, segments valides, cible bloquee/hors grille
+rejetee, deux iles = 2 composantes sans chemin entre elles.
+
+File de demandes : capacite maxPendingRequests respectee, traitement FIFO par
+lots de maxRequestsPerStep, capacite maxAgents respectee, suppression d'agent
+avec compaction des demandes, cible inatteignable signalee (chemin vide).
+Zero allocation : 0 allocation sur requestPath + 120 pas (compteur global
+operator new).
+
+Foule 256 agents autour d'un obstacle (grille 40 x 40, cellSize 0,5,
+agentRadius de clearance 0,55, rayon agent 0,25, separationIterations 64,
+180 pas de 1/60 s) :
+  construction grille                : 0,779 ms (1600 cellules, 64 bloquees,
+                                       1 composante)
+  requetes A* (256, une par agent)   : moyenne 0,0367 ms | mediane 0,0322 ms |
+                                       pire 0,1226 ms
+  pas fixe (180 pas)                 : moyenne 5,2460 ms
+  chevauchements agents              : 0 (distance minimale entre paires
+                                       0,4964 pour un rayon 0,25)
+  agents dans une cellule bloquee    : 0
+  chevauchements obstacle            : 0
+  deplacement moyen par agent        : 3,200 unites
+  allocations dans les pas           : 0
+  determinisme                       : positions, vitesses et chemins
+                                       identiques bit a bit sur deux executions
+
+Limites : navigation mono-niveau (surfaces > maxSurfaceY bloquees), navmesh
+limite aux composantes connexes sans polygones/portails, clearance capsule au
+centre de cellule (petits colliders ou maillages : AABB), pas d'obstacles
+dynamiques dans la grille, separation O(N^2) avec iterations configurables,
+tampons A* non reentrants, chemin lisse limite a maxPathPoints. Detail dans
+docs/nav.md.
