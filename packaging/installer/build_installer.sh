@@ -11,11 +11,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BUILD="$ROOT/build"
+BUILD="${APEX_BUILD_DIR:-$ROOT/build}"
 CXX="${CXX:-g++}"
 WINDRES="${WINDRES:-windres}"
 
-APPS=(Renderbud ApexEditor ApexDrive ApexPlatformer ApexAimTrainer ApexSceneCheck)
+APPS=(Renderbud ApexEditor ApexDrive ApexPlatformer ApexAimTrainer ApexSceneCheck apex)
 
 for app in "${APPS[@]}"; do
   if [ ! -f "$BUILD/$app.exe" ]; then
