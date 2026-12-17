@@ -1954,6 +1954,8 @@ void x11DestroyWindow() noexcept;
 void *x11ActiveWindowHandle() noexcept;
 void *x11ActiveDisplay() noexcept;
 bool x11Pump() noexcept;
+bool waylandActive() noexcept;
+void presentNativeWindow(void *window) noexcept;
 }
 #endif
 
@@ -2138,6 +2140,7 @@ private:
     bool initialized_ = false;
     bool offscreen_ = false;
     bool ownsX11Window_ = false;
+    void *nativeWindow_ = nullptr;
     bool validation_ = false;
     bool anisotropy_ = false;
     f32 maxAnisotropy_ = 1.0f;
@@ -5485,10 +5488,10 @@ bool VulkanBackend::recreateDevice() noexcept
 
 bool VulkanBackend::create(void *nativeWindow, u32 width, u32 height) noexcept
 {
-    (void)nativeWindow;
     if (initialized_) {
         return true;
     }
+    nativeWindow_ = nativeWindow;
     if (const char *fail = std::getenv("APEX_GPU_FAIL")) {
         if (std::atoi(fail) != 0) {
             return false;
@@ -5591,6 +5594,7 @@ void VulkanBackend::destroy() noexcept
     initialized_ = false;
     offscreen_ = false;
     hwnd_ = nullptr;
+    nativeWindow_ = nullptr;
     lastTarget_ = nullptr;
     frameCounter_ = 0;
     lostFrame_ = 0;
@@ -5932,7 +5936,20 @@ bool VulkanBackend::execute(const GpuFrame &frame) noexcept
 
 bool VulkanBackend::present() noexcept
 {
-    if (!initialized_ || offscreen_ || swapchain_ == VK_NULL_HANDLE || lastTarget_ == nullptr) {
+    if (!initialized_) {
+        return true;
+    }
+    if (offscreen_) {
+#if defined(__linux__) && !defined(__APPLE__)
+        // Vulkan renders offscreen on Wayland; the native window still owns
+        // the SHM surface, so hand the finished back buffer to it.
+        if (platform::waylandActive() && nativeWindow_ != nullptr) {
+            platform::presentNativeWindow(nativeWindow_);
+        }
+#endif
+        return true;
+    }
+    if (swapchain_ == VK_NULL_HANDLE || lastTarget_ == nullptr) {
         return true;
     }
 #if !defined(_WIN32)
