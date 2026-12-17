@@ -33,6 +33,8 @@ for app in "${APPS[@]}"; do
   items+=("$app.exe=$BUILD/$app.exe")
 done
 items+=("README.md=$ROOT/README.md")
+items+=("Renderbud/__init__.py=$ROOT/Renderbud/__init__.py")
+items+=("Renderbud/deformation.py=$ROOT/Renderbud/deformation.py")
 items+=("assets/runtime_character.apxb=$ROOT/assets/runtime_character.apxb")
 items+=("assets/runtime_crate.apxb=$ROOT/assets/runtime_crate.apxb")
 "$BUILD/packer.exe" "$BUILD/payload.apxb" "${items[@]}"
