@@ -16,7 +16,10 @@ namespace {
 constexpr apex::u32 kEntityCapacity = 256;
 constexpr apex::f32 kGravity = 34.0f;
 constexpr apex::f32 kMoveSpeed = 8.5f;
-constexpr apex::f32 kJumpSpeed = 12.5f;
+// With gravity 34, jump speed 16.5 gives a 4.0 m apex and a 0.97 s air time:
+// every platform is reachable with margin, and the widest gap (5.5 m) is
+// crossed at full run speed (8.5 m/s -> 8.25 m range).
+constexpr apex::f32 kJumpSpeed = 16.5f;
 constexpr apex::f32 kHalfWidth = 0.45f;
 constexpr apex::f32 kHalfHeight = 0.75f;
 constexpr apex::f32 kStartX = 0.0f;
@@ -62,6 +65,7 @@ class Platformer final : public apex::Game {
 public:
     void onStart(apex::Engine &engine) noexcept override;
     void onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept override;
+    void onFrame(apex::Engine &engine, apex::f32 frameSeconds, apex::f32 alpha) noexcept override;
     void onOverlay(apex::Engine &engine) noexcept override;
 
 private:
@@ -72,6 +76,8 @@ private:
 
     apex::f32 x_ = kStartX;
     apex::f32 y_ = 1.2f;
+    apex::f32 prevX_ = kStartX;
+    apex::f32 prevY_ = 1.2f;
     apex::f32 velocityX_ = 0.0f;
     apex::f32 velocityY_ = 0.0f;
     apex::f32 cameraX_ = 0.0f;
@@ -301,6 +307,8 @@ void Platformer::restart(apex::Engine &engine) noexcept
 {
     x_ = kStartX;
     y_ = 1.2f;
+    prevX_ = x_;
+    prevY_ = y_;
     velocityX_ = 0.0f;
     velocityY_ = 0.0f;
     onGround_ = false;
@@ -330,8 +338,6 @@ void Platformer::updateCharacter(apex::Engine &engine) noexcept
 
     // Legs swing while running, arms follow: a cheap run cycle made of rotation.
     const apex::f32 swing = std::sin(runTime_ * 12.0f) * (onGround_ ? 0.55f : 0.15f);
-
-    world.setPosition(characterRoot_, apex::Vec3(x_, y_, 0.9f));
 
     world.setRotationX(armLeft_, swing);
     world.setRotationX(armRight_, -swing);
@@ -409,6 +415,22 @@ void Platformer::drawPauseMenu(apex::Engine &engine) noexcept
     ui.end();
 }
 
+void Platformer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
+                         apex::f32 alpha) noexcept
+{
+    apex::World &world = engine.world();
+    // Render the character and the camera between the two fixed states, so
+    // motion stays smooth at any render rate.
+    const apex::f32 rx = prevX_ + (x_ - prevX_) * alpha;
+    const apex::f32 ry = prevY_ + (y_ - prevY_) * alpha;
+    world.setPosition(characterRoot_, apex::Vec3(rx, ry, 0.9f));
+    const apex::f32 dt = frameSeconds > 0.0f ? frameSeconds : (1.0f / 60.0f);
+    const apex::f32 targetX = apex::clampf(rx, -2.0f, 76.0f);
+    cameraX_ += (targetX - cameraX_) * (1.0f - std::exp(-9.0f * dt));
+    engine.camera().lookFrom(apex::Vec3(cameraX_, 5.5f, 20.0f),
+                             apex::Vec3(cameraX_, 5.5f, 0.0f));
+}
+
 void Platformer::onOverlay(apex::Engine &engine) noexcept
 {
     apex::ui::Context &ui = engine.ui();
@@ -430,6 +452,8 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     if (engine.isKeyDown(apex::Key::R)) {
         restart(engine);
     }
+    prevX_ = x_;
+    prevY_ = y_;
 
     apex::f32 wanted = 0.0f;
     if (engine.isKeyDown(apex::Key::A) || engine.isKeyDown(apex::Key::Left)) {
@@ -492,11 +516,6 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     }
 
     updateCharacter(engine);
-
-    const apex::f32 targetX = apex::clampf(x_, -2.0f, 76.0f);
-    cameraX_ += (targetX - cameraX_) * (1.0f - std::exp(-9.0f * dt));
-    engine.camera().lookFrom(apex::Vec3(cameraX_, 5.5f, 20.0f),
-                             apex::Vec3(cameraX_, 5.5f, 0.0f));
 
     updateStatus(engine);
 }
