@@ -1,0 +1,4 @@
+apexproject 1
+name={{PROJECT_NAME}}
+template=2d
+scene=scene.apex
