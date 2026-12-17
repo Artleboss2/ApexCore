@@ -2522,6 +2522,31 @@ bool EditorCore::openCodeFile(const char *path)
     return true;
 }
 
+bool EditorCore::createCodeFile(const char *path, const char *text)
+{
+    if (path == nullptr || path[0] == '\0') {
+        setMessage("nom de fichier vide");
+        return false;
+    }
+    if (std::FILE *existing = std::fopen(path, "rb")) {
+        std::fclose(existing);
+        setMessage(std::string("fichier deja present: ") + path);
+        return false;
+    }
+    std::FILE *file = std::fopen(path, "wb");
+    if (file == nullptr) {
+        setMessage(std::string("creation impossible: ") + path);
+        return false;
+    }
+    const std::string content = text != nullptr ? text : "";
+    const bool written = std::fwrite(content.data(), 1, content.size(), file) == content.size();
+    if (std::fclose(file) != 0 || !written) {
+        setMessage(std::string("ecriture impossible: ") + path);
+        return false;
+    }
+    return openCodeFile(path);
+}
+
 void EditorCore::scanCodeFiles(const char *directory, u32 maxFiles)
 {
     if (directory == nullptr) {
