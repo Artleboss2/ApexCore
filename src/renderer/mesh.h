@@ -77,10 +77,20 @@ struct Geometry {
     u32 *indices = nullptr;
     u32 vertexCount = 0;  // baked geometry
     u32 indexCount = 0;
-    // Room left after the baked meshes: the Bezier patch cache tessellates in
-    // place there, so a patch rebuild allocates nothing.
+    // Total capacity of the shared arrays (uploaded once by the GPU backends).
+    // The baked meshes, the Bezier patch cache and the runtime imported assets
+    // each own a disjoint slice: patches grow after the baked meshes up to
+    // patchVertexCapacity, imported meshes live in the runtime region after it.
     u32 vertexCapacity = 0;
     u32 indexCapacity = 0;
+    u32 patchVertexCapacity = 0;
+    u32 patchIndexCapacity = 0;
+    u32 runtimeVertexBase = 0;
+    u32 runtimeVertexCapacity = 0;
+    u32 runtimeVertexCount = 0;
+    u32 runtimeIndexBase = 0;
+    u32 runtimeIndexCapacity = 0;
+    u32 runtimeIndexCount = 0;
     MeshRange meshes[kMeshCount]{};
     // Radius of the sphere around the origin that holds each mesh. The view
     // cull cannot use the entity scale alone: a baked mesh has its own size, and
