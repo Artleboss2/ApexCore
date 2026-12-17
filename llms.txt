@@ -10,7 +10,7 @@
 Project: https://github.com/Artleboss2/Renderbud
 Releases: https://github.com/Artleboss2/Renderbud/releases/latest
 Author: Artleboss2
-Version: 1.1.0
+Version: 1.2.0
 Language: C++20 (no exceptions, no RTTI)
 Build: CMake 3.20 or newer and a C++20 compiler. Nothing else.
 Licence: source published on GitHub.
@@ -70,6 +70,22 @@ Status: In developpement
 | `ApexDrive` | 3D driving simulator |
 | `ApexSceneCheck` | headless scene parser check |
 | `ApexGameCheck` | headless check of the game rules (build only) |
+| `apex` | CLI: new/build/run/cook/check/bench/shot/package (`--json`, exit 0/1/2) |
+| `ApexToolsCheck` | headless CLI check: parser, help, exit codes, JSON, templates (60 rules) |
+
+## CLI and templates
+
+- `apex new <name> --template 2d|3d|empty` copies `templates/<name>` and replaces
+  `{{PROJECT_NAME}}`. Templates contain CMakeLists.txt, main.cpp, scene.apex,
+  apex.project and README.md; their CMake takes `-DAPEX_ROOT=<repo>`.
+- `apex build [project]` cooks `assets/` when present, then configures and builds
+  with CMake into `<project>/build`; `apex run [project] -- args` launches it.
+- `apex check` validates `.apex` scenes, `assets/` and `.apexscript` files;
+  `apex bench` parses the `[bench]` line and compares `--baseline`;
+  `apex shot` writes BMP or dependency-free PNG; `apex cook` is the asset cooker.
+- `apex package` produces Windows ZIP + Renderbud-Setup.exe, Linux DEB + TGZ,
+  macOS ZIP + DMG. `packaging/test_cli.sh` runs new/build/run/check per template
+  and fails if one takes 5 minutes or more.
 
 ## Platform status
 
