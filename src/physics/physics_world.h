@@ -214,6 +214,14 @@ public:
     bool overlapBox(Vec3 center, Vec3 halfExtents, Quat rotation, std::vector<BodyId> &out,
                     u32 layerMask = 0xFFFFFFFFu, bool includeTriggers = false) noexcept;
 
+    // Read-only queries over alive static, non-trigger colliders only. They do
+    // not allocate and visit bodies in id order; navigation uses them to build
+    // its walkable grid without depending on dynamic bodies.
+    bool raycastStatic(Vec3 origin, Vec3 direction, f32 maxDistance, RaycastHit &hit,
+                       u32 layerMask = 0xFFFFFFFFu) const noexcept;
+    bool overlapStatic(const Shape &shape, Vec3 position, Quat rotation,
+                       u32 layerMask = 0xFFFFFFFFu) const noexcept;
+
     void moveCharacter(CharacterController &controller, Vec3 displacement) noexcept;
 
     // Precomputed fracture: templates hold cooked local pieces; a breakable
