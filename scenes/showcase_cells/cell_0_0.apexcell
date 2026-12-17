@@ -1,0 +1,15 @@
+cell "showcase_0_0" grid 0 0 bounds 0 0 24 24
+depends "runtime_crate.apxb"
+scene "showcase_0_0" version 2
+entity 1 "cell_pillar" parent 0
+  transform position 8.09039783 1.18506765 10.8774672 rotation 0 0 0 1 scale 0.850000024 2.4000001 0.850000024
+  mesh cylinder material metal color 0.458824 0.521569 0.580392 roughness 0.25 metallic 1 emissive 0 0 0 alpha opaque cutoff 0.5 opacity 1 emissiveIntensity 1 uvScale 1 1 preset default
+  collider box 0.5 1.20000005 0.5
+entity 2 "cell_crate" parent 0
+  transform position 14.7457609 0.225870609 12.0612659 rotation 0 0 0 1 scale 1.20000005 1.20000005 1.20000005
+  mesh box material wood color 0.658824 0.439216 0.239216 roughness 0.699999988 metallic 0 emissive 0 0 0 alpha opaque cutoff 0.5 opacity 1 emissiveIntensity 1 uvScale 1 1 preset default
+  collider box 0.600000024 0.600000024 0.600000024
+entity 3 "cell_wall" parent 0
+  transform position 11.8361588 0.301924467 18.4490128 rotation 0 0 0 1 scale 3.20000005 1.79999995 0.699999988
+  mesh box material brick color 0.549020 0.458824 0.400000 roughness 0.850000024 metallic 0 emissive 0 0 0 alpha opaque cutoff 0.5 opacity 1 emissiveIntensity 1 uvScale 1 1 preset default
+  collider box 1.60000002 0.899999976 0.349999994
