@@ -1,5 +1,6 @@
 #include "scene/scene_format.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -322,6 +323,23 @@ bool parseMeshLine(World &world, Entity entity, const Token *tokens, u32 count,
     render.roughness = renderer::materialRoughness(render.texture);
     render.metallic = renderer::materialMetallic(render.texture);
     render.emissive = Vec3(0.0f);
+    render.alphaMode = renderer::AlphaMode::Opaque;
+    render.alphaCutoff = 0.5f;
+    render.opacity = 1.0f;
+    render.doubleSided = false;
+    render.emissiveIntensity = 1.0f;
+    render.uvScale = Vec2(1.0f, 1.0f);
+    render.preset = renderer::MaterialPreset::DefaultPbr;
+    u32 explicitFields = 0u;
+    constexpr u32 kExpRoughness = 1u << 0;
+    constexpr u32 kExpMetallic = 1u << 1;
+    constexpr u32 kExpEmissive = 1u << 2;
+    constexpr u32 kExpAlpha = 1u << 3;
+    constexpr u32 kExpCutoff = 1u << 4;
+    constexpr u32 kExpOpacity = 1u << 5;
+    constexpr u32 kExpDoubleSided = 1u << 6;
+    constexpr u32 kExpEmissiveIntensity = 1u << 7;
+    constexpr u32 kExpUvScale = 1u << 8;
 
     u32 i = 4u;
     while (i < count) {
@@ -342,23 +360,92 @@ bool parseMeshLine(World &world, Entity entity, const Token *tokens, u32 count,
                 setError(error, lineNumber, tokens[i].column, "invalid roughness");
                 return false;
             }
+            explicitFields |= kExpRoughness;
             i += 2u;
         } else if (std::strcmp(tokens[i].text, "metallic") == 0) {
             if (i + 1u >= count || !parseFloat(tokens[i + 1u].text, render.metallic)) {
                 setError(error, lineNumber, tokens[i].column, "invalid metallic");
                 return false;
             }
+            explicitFields |= kExpMetallic;
             i += 2u;
         } else if (std::strcmp(tokens[i].text, "emissive") == 0) {
             if (i + 3u >= count || !parseVec3(tokens, i + 1u, render.emissive)) {
                 setError(error, lineNumber, tokens[i].column, "invalid emissive");
                 return false;
             }
+            explicitFields |= kExpEmissive;
             i += 4u;
+        } else if (std::strcmp(tokens[i].text, "alpha") == 0) {
+            if (i + 1u >= count ||
+                !renderer::parseAlphaMode(tokens[i + 1u].text, render.alphaMode)) {
+                setError(error, lineNumber, tokens[i].column, "invalid alpha mode");
+                return false;
+            }
+            explicitFields |= kExpAlpha;
+            i += 2u;
+        } else if (std::strcmp(tokens[i].text, "cutoff") == 0) {
+            if (i + 1u >= count || !parseFloat(tokens[i + 1u].text, render.alphaCutoff)) {
+                setError(error, lineNumber, tokens[i].column, "invalid alpha cutoff");
+                return false;
+            }
+            explicitFields |= kExpCutoff;
+            i += 2u;
+        } else if (std::strcmp(tokens[i].text, "opacity") == 0) {
+            if (i + 1u >= count || !parseFloat(tokens[i + 1u].text, render.opacity)) {
+                setError(error, lineNumber, tokens[i].column, "invalid opacity");
+                return false;
+            }
+            explicitFields |= kExpOpacity;
+            i += 2u;
+        } else if (std::strcmp(tokens[i].text, "doubleSided") == 0) {
+            render.doubleSided = true;
+            explicitFields |= kExpDoubleSided;
+            ++i;
+        } else if (std::strcmp(tokens[i].text, "emissiveIntensity") == 0) {
+            if (i + 1u >= count ||
+                !parseFloat(tokens[i + 1u].text, render.emissiveIntensity)) {
+                setError(error, lineNumber, tokens[i].column, "invalid emissive intensity");
+                return false;
+            }
+            explicitFields |= kExpEmissiveIntensity;
+            i += 2u;
+        } else if (std::strcmp(tokens[i].text, "uvScale") == 0) {
+            if (i + 2u >= count || !parseFloat(tokens[i + 1u].text, render.uvScale.x) ||
+                !parseFloat(tokens[i + 2u].text, render.uvScale.y)) {
+                setError(error, lineNumber, tokens[i].column, "invalid uv scale");
+                return false;
+            }
+            explicitFields |= kExpUvScale;
+            i += 3u;
+        } else if (std::strcmp(tokens[i].text, "preset") == 0) {
+            if (i + 1u >= count ||
+                !renderer::parseMaterialPreset(tokens[i + 1u].text, render.preset)) {
+                setError(error, lineNumber, tokens[i].column, "invalid material preset");
+                return false;
+            }
+            i += 2u;
         } else {
             setError(error, lineNumber, tokens[i].column, "unknown mesh property");
             return false;
         }
+    }
+    if (render.preset != renderer::MaterialPreset::DefaultPbr) {
+        const renderer::Material pm = renderer::materialPreset(render.preset);
+        if ((explicitFields & kExpRoughness) == 0u) render.roughness = pm.roughness;
+        if ((explicitFields & kExpMetallic) == 0u) render.metallic = pm.metallic;
+        if ((explicitFields & kExpEmissive) == 0u &&
+            (pm.emissive.x > 0.0f || pm.emissive.y > 0.0f || pm.emissive.z > 0.0f)) {
+            render.emissive = pm.emissive;
+        }
+        if ((explicitFields & kExpAlpha) == 0u) render.alphaMode = pm.alphaMode;
+        if ((explicitFields & kExpCutoff) == 0u) render.alphaCutoff = pm.alphaCutoff;
+        if ((explicitFields & kExpOpacity) == 0u) render.opacity = pm.opacity;
+        if ((explicitFields & kExpDoubleSided) == 0u) render.doubleSided = pm.doubleSided;
+        if ((explicitFields & kExpEmissiveIntensity) == 0u) {
+            render.emissiveIntensity = pm.emissiveIntensity;
+        }
+        if ((explicitFields & kExpUvScale) == 0u) render.uvScale = pm.uvScale;
     }
     world.setRenderRaw(entity, render);
     return true;
@@ -645,6 +732,91 @@ bool readWholeFile(const char *path, std::vector<char> &out, SceneError *error) 
     return true;
 }
 
+bool parseTerrainLine(const Token *tokens, u32 count, u32 lineNumber, terrain::Terrain &terrain,
+                      bool &started, std::vector<f32> &heights, std::vector<u8> &heightSet,
+                      std::vector<u8> &layers, std::vector<u8> &layerSet, u32 &layerCount,
+                      renderer::TextureId &material, SceneError *error) noexcept
+{
+    if (std::strcmp(tokens[1].text, "heights") == 0) {
+        if (!started || count < 5u || count > kMaxTokens) {
+            setError(error, lineNumber, tokens[0].column, "terrain heights need a terrain");
+            return false;
+        }
+        u32 start = 0u;
+        u32 amount = 0u;
+        if (!parseU32(tokens[2].text, start) || !parseU32(tokens[3].text, amount) ||
+            amount == 0u || count != 4u + amount || start >= heights.size() ||
+            start + amount > heights.size()) {
+            setError(error, lineNumber, tokens[2].column, "invalid terrain heights range");
+            return false;
+        }
+        for (u32 i = 0u; i < amount; ++i) {
+            f32 value = 0.0f;
+            if (!parseFloat(tokens[4u + i].text, value)) {
+                setError(error, lineNumber, tokens[4u + i].column, "invalid terrain height");
+                return false;
+            }
+            heights[start + i] = value;
+            heightSet[start + i] = 1u;
+        }
+        return true;
+    }
+    if (std::strcmp(tokens[1].text, "layer") == 0) {
+        if (!started || count < 6u || count > kMaxTokens) {
+            setError(error, lineNumber, tokens[0].column, "terrain layer needs a terrain");
+            return false;
+        }
+        u32 layer = 0u;
+        u32 start = 0u;
+        u32 amount = 0u;
+        if (!parseU32(tokens[2].text, layer) || !parseU32(tokens[3].text, start) ||
+            !parseU32(tokens[4].text, amount) || amount == 0u || count != 5u + amount ||
+            layer >= layerCount || start >= layers.size() / layerCount ||
+            start + amount > layers.size() / layerCount) {
+            setError(error, lineNumber, tokens[2].column, "invalid terrain layer range");
+            return false;
+        }
+        for (u32 i = 0u; i < amount; ++i) {
+            u32 value = 0u;
+            if (!parseU32(tokens[5u + i].text, value) || value > 255u) {
+                setError(error, lineNumber, tokens[5u + i].column, "invalid terrain layer weight");
+                return false;
+            }
+            const usize index = static_cast<usize>(start + i) * layerCount + layer;
+            layers[index] = static_cast<u8>(value);
+            layerSet[index] = 1u;
+        }
+        return true;
+    }
+    if (count < 13u || std::strcmp(tokens[1].text, "size") != 0 ||
+        std::strcmp(tokens[3].text, "resolution") != 0 || std::strcmp(tokens[5].text, "origin") != 0 ||
+        std::strcmp(tokens[9].text, "material") != 0 || std::strcmp(tokens[11].text, "layers") != 0) {
+        setError(error, lineNumber, tokens[0].column,
+                 "expected: terrain size <s> resolution <n> origin x y z material <m> layers <n>");
+        return false;
+    }
+    terrain::TerrainDesc desc;
+    if (!parseFloat(tokens[2].text, desc.size) || !parseU32(tokens[4].text, desc.resolution) ||
+        !parseVec3(tokens, 6u, desc.origin) || !parseTextureToken(tokens[10].text, desc.material) ||
+        !parseU32(tokens[12].text, desc.layerCount)) {
+        setError(error, lineNumber, tokens[2].column, "invalid terrain header");
+        return false;
+    }
+    if (!terrain.init(desc)) {
+        setError(error, lineNumber, tokens[0].column, "invalid terrain parameters");
+        return false;
+    }
+    started = true;
+    layerCount = desc.layerCount;
+    material = desc.material;
+    const usize total = static_cast<usize>(desc.resolution) * desc.resolution;
+    heights.assign(total, 0.0f);
+    heightSet.assign(total, 0u);
+    layers.assign(total * desc.layerCount, 0u);
+    layerSet.assign(total * desc.layerCount, 0u);
+    return true;
+}
+
 } // namespace
 
 bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
@@ -672,6 +844,14 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
     std::vector<u32> parentIds;
     std::vector<u32> parentLines;
     SceneInfo localInfo;
+    terrain::Terrain terrain;
+    bool terrainStarted = false;
+    std::vector<f32> terrainHeights;
+    std::vector<u8> terrainHeightSet;
+    std::vector<u8> terrainLayers;
+    std::vector<u8> terrainLayerSet;
+    u32 terrainLayerCount = 0u;
+    renderer::TextureId terrainMaterial = renderer::TextureId::Grass;
 
     auto fail = [&](u32 line, u32 column, const char *message) noexcept -> bool {
         setError(error, line, column, message);
@@ -732,6 +912,17 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
             copyText(localInfo.name, sizeof(localInfo.name), tokens[1].text);
             localInfo.version = 2u;
             headerSeen = true;
+            continue;
+        }
+
+        if (std::strcmp(tokens[0].text, "terrain") == 0) {
+            if (count < 2u ||
+                !parseTerrainLine(tokens, count, lineNumber, terrain, terrainStarted,
+                                  terrainHeights, terrainHeightSet, terrainLayers, terrainLayerSet,
+                                  terrainLayerCount, terrainMaterial, error)) {
+                world.clear();
+                return false;
+            }
             continue;
         }
 
@@ -889,6 +1080,36 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
         return fail(0, 0, "missing scene header");
     }
 
+    if (terrainStarted) {
+        for (u8 value : terrainHeightSet) {
+            if (value == 0u) {
+                return fail(0, 0, "missing terrain height samples");
+            }
+        }
+        bool anyLayer = false;
+        for (u8 value : terrainLayerSet) {
+            if (value != 0u) {
+                anyLayer = true;
+                break;
+            }
+        }
+        if (anyLayer) {
+            for (u8 value : terrainLayerSet) {
+                if (value == 0u) {
+                    return fail(0, 0, "incomplete terrain layer weights");
+                }
+            }
+            if (!terrain.setLayers(terrainLayers)) {
+                return fail(0, 0, "invalid terrain layer weights");
+            }
+        }
+        if (!terrain.setHeights(terrainHeights)) {
+            return fail(0, 0, "invalid terrain heights");
+        }
+        terrain.setMaterial(terrainMaterial);
+        world.setTerrain(terrain);
+    }
+
     if (v2) {
         for (u32 id = 1u; id < idMap.size(); ++id) {
             if (!idMap[id].valid()) {
@@ -929,6 +1150,41 @@ bool serializeSceneText(const World &world, const char *sceneName, std::vector<c
     const char version[] = " version 2\n";
     out.insert(out.end(), version, version + sizeof(version) - 1u);
 
+    if (world.hasTerrain()) {
+        const terrain::Terrain &t = world.terrain();
+        appendFmt(out,
+                  "terrain size %.9g resolution %u origin %.9g %.9g %.9g material %s layers %u\n",
+                  static_cast<double>(t.size()), static_cast<unsigned>(t.resolution()),
+                  static_cast<double>(t.origin().x), static_cast<double>(t.origin().y),
+                  static_cast<double>(t.origin().z), textureToken(t.material()),
+                  static_cast<unsigned>(t.layerCount()));
+        const std::vector<f32> &heights = t.heights();
+        for (usize start = 0; start < heights.size(); start += 16u) {
+            const u32 amount = static_cast<u32>(std::min<usize>(16u, heights.size() - start));
+            appendFmt(out, "terrain heights %u %u", static_cast<unsigned>(start),
+                      static_cast<unsigned>(amount));
+            for (u32 i = 0; i < amount; ++i) {
+                appendFmt(out, " %.9g", static_cast<double>(heights[start + i]));
+            }
+            out.push_back('\n');
+        }
+        const std::vector<u8> &layers = t.layers();
+        const u32 layerCount = t.layerCount();
+        const usize nodeCount = heights.size();
+        for (u32 layer = 0; layer < layerCount; ++layer) {
+            for (usize start = 0; start < nodeCount; start += 16u) {
+                const u32 amount = static_cast<u32>(std::min<usize>(16u, nodeCount - start));
+                appendFmt(out, "terrain layer %u %u %u", static_cast<unsigned>(layer),
+                          static_cast<unsigned>(start), static_cast<unsigned>(amount));
+                for (u32 i = 0; i < amount; ++i) {
+                    appendFmt(out, " %u",
+                              static_cast<unsigned>(layers[(start + i) * layerCount + layer]));
+                }
+                out.push_back('\n');
+            }
+        }
+    }
+
     std::vector<u32> fileIds(static_cast<usize>(world.count()) + 1u, 0u);
     u32 nextId = 1u;
     for (u32 slot = 0; slot < world.count(); ++slot) {
@@ -968,14 +1224,24 @@ bool serializeSceneText(const World &world, const char *sceneName, std::vector<c
                 const f32 cb = static_cast<f32>(render->color & 0xFFu) / 255.0f;
                 appendFmt(out,
                           "  mesh %s material %s color %.6f %.6f %.6f roughness %.9g "
-                          "metallic %.9g emissive %.9g %.9g %.9g\n",
+                          "metallic %.9g emissive %.9g %.9g %.9g alpha %s cutoff %.9g "
+                          "opacity %.9g%s emissiveIntensity %.9g uvScale %.9g %.9g "
+                          "preset %s\n",
                           meshToken(render->mesh), textureToken(render->texture),
                           static_cast<double>(cr), static_cast<double>(cg),
                           static_cast<double>(cb), static_cast<double>(render->roughness),
                           static_cast<double>(render->metallic),
                           static_cast<double>(render->emissive.x),
                           static_cast<double>(render->emissive.y),
-                          static_cast<double>(render->emissive.z));
+                          static_cast<double>(render->emissive.z),
+                          renderer::alphaModeName(render->alphaMode),
+                          static_cast<double>(render->alphaCutoff),
+                          static_cast<double>(render->opacity),
+                          render->doubleSided ? " doubleSided" : "",
+                          static_cast<double>(render->emissiveIntensity),
+                          static_cast<double>(render->uvScale.x),
+                          static_cast<double>(render->uvScale.y),
+                          renderer::materialPresetName(render->preset));
                 if (render->assetPath[0] != '\0') {
                     const char assetPrefix[] = "  asset ";
                     out.insert(out.end(), assetPrefix, assetPrefix + sizeof(assetPrefix) - 1u);
@@ -1212,6 +1478,23 @@ bool serializeSceneBinary(const World &world, const char *sceneName, std::vector
         }
     }
 
+    // Optional terrain trailer. Old readers ignore trailing bytes.
+    if (world.hasTerrain()) {
+        const terrain::Terrain &t = world.terrain();
+        appendBytes(out, "TERR", 4);
+        appendU32(out, t.resolution());
+        const f32 size = t.size();
+        const Vec3 origin = t.origin();
+        appendBytes(out, &size, sizeof(size));
+        appendBytes(out, &origin, sizeof(origin));
+        appendU32(out, t.layerCount());
+        appendU32(out, static_cast<u32>(t.material()));
+        const std::vector<f32> &heights = t.heights();
+        appendBytes(out, heights.data(), heights.size() * sizeof(f32));
+        const std::vector<u8> &layers = t.layers();
+        appendBytes(out, layers.data(), layers.size());
+    }
+
     return true;
 }
 
@@ -1383,6 +1666,59 @@ bool parseSceneBinary(World &world, const u8 *begin, usize size, SceneInfo *info
             world.setRenderRaw(idMap[id], render);
         }
     }
+    if (static_cast<usize>(end - cursor) >= 4u && std::memcmp(cursor, "TERR", 4) == 0) {
+        cursor += 4;
+        u32 resolution = 0u;
+        f32 size = 0.0f;
+        Vec3 origin{};
+        u32 layerCount = 0u;
+        u32 material = 0u;
+        if (!readU32From(cursor, end, resolution) ||
+            !readBytesFrom(cursor, end, &size, sizeof(size)) ||
+            !readBytesFrom(cursor, end, &origin, sizeof(origin)) ||
+            !readU32From(cursor, end, layerCount) || !readU32From(cursor, end, material)) {
+            world.clear();
+            setError(error, 0, 0, "truncated binary terrain header");
+            return false;
+        }
+        if (resolution < 2u || resolution > terrain::kMaxTerrainResolution ||
+            !(size > 0.0f) || layerCount == 0u || layerCount > terrain::kMaxTerrainLayers ||
+            material >= static_cast<u32>(renderer::TextureId::Count)) {
+            world.clear();
+            setError(error, 0, 0, "invalid binary terrain header");
+            return false;
+        }
+        const usize nodeCount = static_cast<usize>(resolution) * resolution;
+        const usize heightBytes = nodeCount * sizeof(f32);
+        const usize layerBytes = nodeCount * layerCount;
+        if (static_cast<usize>(end - cursor) < heightBytes + layerBytes) {
+            world.clear();
+            setError(error, 0, 0, "truncated binary terrain data");
+            return false;
+        }
+        std::vector<f32> heights(nodeCount);
+        std::vector<u8> layers(layerBytes);
+        if (!readBytesFrom(cursor, end, heights.data(), heightBytes) ||
+            !readBytesFrom(cursor, end, layers.data(), layerBytes)) {
+            world.clear();
+            setError(error, 0, 0, "truncated binary terrain data");
+            return false;
+        }
+        terrain::TerrainDesc desc;
+        desc.size = size;
+        desc.resolution = resolution;
+        desc.origin = origin;
+        desc.layerCount = layerCount;
+        desc.material = static_cast<renderer::TextureId>(material);
+        terrain::Terrain t;
+        if (!t.init(desc) || !t.setHeights(heights) || !t.setLayers(layers)) {
+            world.clear();
+            setError(error, 0, 0, "invalid binary terrain data");
+            return false;
+        }
+        world.setTerrain(t);
+    }
+
     for (u32 id = 1u; id <= entityCount; ++id) {
         if (!idMap[id].valid()) {
             continue;
