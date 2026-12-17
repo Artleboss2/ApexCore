@@ -6,6 +6,12 @@
 #include <cstring>
 #include <utility>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <dirent.h>
+#endif
+
 #include "audio/audio.h"
 #include "scene/scene_format.h"
 #include "ui/ui.h"
@@ -913,6 +919,476 @@ script::ScriptHotReload::PollResult EditorCore::pollScriptHotReload(script::Scri
         }
     }
     return result;
+}
+
+// ------------------------------------------------------------------ animation
+
+bool EditorCore::setNodeAnimation(NodeId id, const scene::AnimationComponent &animation)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->hasAnimation == (animation.clipCount > 0u) &&
+        EditorScene::sameAnimation(node->animation, animation)) {
+        return false;
+    }
+    auto command = std::make_unique<AnimationNodeCommand>(id, node->animation, animation);
+    if (!executeCommand(std::move(command))) {
+        return false;
+    }
+    setMessage("animation modifiee");
+    return true;
+}
+
+bool EditorCore::addAnimationClip(NodeId id, const char *name, f32 duration, bool loop)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    if (anim.clipCount >= scene::kMaxAnimationClips) {
+        setMessage("animations: nombre maximum de clips atteint");
+        return false;
+    }
+    scene::AnimationClip &clip = anim.clips[anim.clipCount];
+    clip = scene::AnimationClip{};
+    if (name != nullptr && name[0] != '\0') {
+        std::snprintf(clip.name, sizeof(clip.name), "%.31s", name);
+    } else {
+        std::snprintf(clip.name, sizeof(clip.name), "Clip %u",
+                      static_cast<unsigned>(anim.clipCount + 1u));
+    }
+    clip.duration = duration > 0.0f ? duration : 1.0f;
+    clip.loop = loop;
+    clip.keyCount = 0;
+    ++anim.clipCount;
+    return setNodeAnimation(id, anim);
+}
+
+bool EditorCore::removeAnimationClip(NodeId id, u32 clip)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || clip >= node->animation.clipCount) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    for (u32 c = clip + 1u; c < anim.clipCount; ++c) {
+        anim.clips[c - 1u] = anim.clips[c];
+    }
+    --anim.clipCount;
+    anim.clips[anim.clipCount] = scene::AnimationClip{};
+    if (previewActive_ && previewNode_ == id && previewClip_ == clip) {
+        (void)stopAnimationPreview();
+    }
+    return setNodeAnimation(id, anim);
+}
+
+bool EditorCore::addAnimationKey(NodeId id, u32 clip, f32 time,
+                                 const scene::TransformComponent &transform)
+{
+    if (!canEdit() || !std::isfinite(time) || time < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasAnimation || clip >= node->animation.clipCount) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    scene::AnimationClip &target = anim.clips[clip];
+    if (target.keyCount >= scene::kMaxAnimationKeys) {
+        setMessage("animation: nombre maximum de cles atteint");
+        return false;
+    }
+    u32 insertAt = target.keyCount;
+    while (insertAt > 0u && target.keys[insertAt - 1u].time > time) {
+        target.keys[insertAt] = target.keys[insertAt - 1u];
+        --insertAt;
+    }
+    target.keys[insertAt].time = time;
+    target.keys[insertAt].transform = transform;
+    ++target.keyCount;
+    return setNodeAnimation(id, anim);
+}
+
+bool EditorCore::removeAnimationKey(NodeId id, u32 clip, u32 key)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasAnimation || clip >= node->animation.clipCount) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    scene::AnimationClip &target = anim.clips[clip];
+    if (key >= target.keyCount) {
+        return false;
+    }
+    for (u32 k = key + 1u; k < target.keyCount; ++k) {
+        target.keys[k - 1u] = target.keys[k];
+    }
+    --target.keyCount;
+    target.keys[target.keyCount] = scene::AnimationKey{};
+    return setNodeAnimation(id, anim);
+}
+
+bool EditorCore::moveAnimationKey(NodeId id, u32 clip, u32 key, f32 time)
+{
+    if (!canEdit() || !std::isfinite(time) || time < 0.0f) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasAnimation || clip >= node->animation.clipCount) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    scene::AnimationClip &target = anim.clips[clip];
+    if (key >= target.keyCount || target.keys[key].time == time) {
+        return false;
+    }
+    target.keys[key].time = time;
+    // Keep the clip sorted by time after the move.
+    for (u32 k = 1u; k < target.keyCount; ++k) {
+        scene::AnimationKey carried = target.keys[k];
+        u32 j = k;
+        while (j > 0u && target.keys[j - 1u].time > carried.time) {
+            target.keys[j] = target.keys[j - 1u];
+            --j;
+        }
+        target.keys[j] = carried;
+    }
+    return setNodeAnimation(id, anim);
+}
+
+bool EditorCore::setAnimationKeyTransform(NodeId id, u32 clip, u32 key,
+                                          const scene::TransformComponent &transform)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasAnimation || clip >= node->animation.clipCount) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    scene::AnimationClip &target = anim.clips[clip];
+    if (key >= target.keyCount ||
+        EditorScene::sameTransform(target.keys[key].transform, transform)) {
+        return false;
+    }
+    target.keys[key].transform = transform;
+    return setNodeAnimation(id, anim);
+}
+
+bool EditorCore::setAnimationClipLoop(NodeId id, u32 clip, bool loop)
+{
+    if (!canEdit()) {
+        return false;
+    }
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasAnimation || clip >= node->animation.clipCount) {
+        return false;
+    }
+    if (node->animation.clips[clip].loop == loop) {
+        return false;
+    }
+    scene::AnimationComponent anim = node->animation;
+    anim.clips[clip].loop = loop;
+    return setNodeAnimation(id, anim);
+}
+
+void EditorCore::applyAnimationPreview() noexcept
+{
+    if (!previewActive_) {
+        return;
+    }
+    SceneNode *node = scene_.find(previewNode_);
+    if (node == nullptr || !node->hasAnimation || previewClip_ >= node->animation.clipCount) {
+        previewActive_ = false;
+        previewPlaying_ = false;
+        previewNode_ = kNoNode;
+        return;
+    }
+    scene::TransformComponent sampled;
+    if (sampleAnimationClip(node->animation.clips[previewClip_], previewTime_, sampled)) {
+        node->transform = sampled;
+    }
+}
+
+bool EditorCore::startAnimationPreview(NodeId id, u32 clip)
+{
+    SceneNode *node = scene_.find(id);
+    if (node == nullptr || !node->hasAnimation || clip >= node->animation.clipCount ||
+        node->animation.clips[clip].keyCount == 0u) {
+        return false;
+    }
+    if (previewActive_ && previewNode_ != id) {
+        (void)stopAnimationPreview();
+    }
+    if (!previewActive_) {
+        previewRest_ = node->transform;
+    }
+    previewNode_ = id;
+    previewClip_ = clip;
+    previewTime_ = 0.0f;
+    previewPlaying_ = true;
+    previewActive_ = true;
+    applyAnimationPreview();
+    return true;
+}
+
+bool EditorCore::setAnimationPreviewPlaying(bool playing)
+{
+    if (!previewActive_) {
+        return false;
+    }
+    previewPlaying_ = playing;
+    return true;
+}
+
+bool EditorCore::setAnimationPreviewTime(f32 time, World *world)
+{
+    if (!previewActive_ || !std::isfinite(time)) {
+        return false;
+    }
+    const SceneNode *node = scene_.find(previewNode_);
+    if (node == nullptr || !node->hasAnimation || previewClip_ >= node->animation.clipCount) {
+        return false;
+    }
+    const scene::AnimationClip &clip = node->animation.clips[previewClip_];
+    const f32 duration = clip.duration > 0.0f ? clip.duration : 0.0f;
+    f32 local = time;
+    if (duration > 0.0f) {
+        if (clip.loop) {
+            local = std::fmod(local, duration);
+            if (local < 0.0f) {
+                local += duration;
+            }
+        } else {
+            local = clampf(local, 0.0f, duration);
+        }
+    } else {
+        local = 0.0f;
+    }
+    previewTime_ = local;
+    applyAnimationPreview();
+    if (world != nullptr) {
+        syncWorld(*world);
+    }
+    return true;
+}
+
+bool EditorCore::tickAnimationPreview(f32 dt, World *world)
+{
+    if (!previewActive_ || !previewPlaying_ || dt <= 0.0f) {
+        return false;
+    }
+    const SceneNode *node = scene_.find(previewNode_);
+    if (node == nullptr || !node->hasAnimation || previewClip_ >= node->animation.clipCount) {
+        return false;
+    }
+    const scene::AnimationClip &clip = node->animation.clips[previewClip_];
+    const f32 duration = clip.duration > 0.0f ? clip.duration : 0.0f;
+    f32 next = previewTime_ + dt;
+    if (duration > 0.0f) {
+        if (clip.loop) {
+            next = std::fmod(next, duration);
+        } else if (next >= duration) {
+            next = duration;
+            previewPlaying_ = false;
+        }
+    } else {
+        next = 0.0f;
+    }
+    previewTime_ = next;
+    applyAnimationPreview();
+    if (world != nullptr) {
+        syncWorld(*world);
+    }
+    return true;
+}
+
+bool EditorCore::stopAnimationPreview()
+{
+    if (!previewActive_) {
+        return false;
+    }
+    if (SceneNode *node = scene_.find(previewNode_)) {
+        node->transform = previewRest_;
+    }
+    previewActive_ = false;
+    previewPlaying_ = false;
+    previewNode_ = kNoNode;
+    previewTime_ = 0.0f;
+    return true;
+}
+
+// ----------------------------------------------------------------------- code
+
+bool EditorCore::openCodeFile(const char *path)
+{
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    for (usize i = 0; i < codeFiles_.size(); ++i) {
+        if (codeFiles_[i].path() == path) {
+            activeCode_ = static_cast<u32>(i);
+            return true;
+        }
+    }
+    if (codeFiles_.size() >= 32u) {
+        setMessage("onglets de code pleins");
+        return false;
+    }
+    CodeBuffer buffer;
+    if (!buffer.loadFile(path)) {
+        setMessage(std::string("ouverture impossible: ") + path);
+        return false;
+    }
+    codeFiles_.push_back(std::move(buffer));
+    activeCode_ = static_cast<u32>(codeFiles_.size() - 1u);
+    setMessage(std::string("fichier ouvert: ") + path);
+    return true;
+}
+
+void EditorCore::scanCodeFiles(const char *directory, u32 maxFiles)
+{
+    if (directory == nullptr) {
+        return;
+    }
+    std::string dir = directory;
+    if (dir.empty()) {
+        dir = ".";
+    }
+    while (dir.size() > 1u && (dir.back() == '/' || dir.back() == '\\')) {
+        dir.pop_back();
+    }
+    std::vector<std::string> names;
+#ifdef _WIN32
+    struct _finddata_t data {};
+    const std::string pattern = dir + "/*";
+    const intptr_t handle = _findfirst(pattern.c_str(), &data);
+    if (handle != -1) {
+        do {
+            if ((data.attrib & _A_SUBDIR) == 0) {
+                names.push_back(data.name);
+            }
+        } while (_findnext(handle, &data) == 0);
+        _findclose(handle);
+    }
+#else
+    DIR *handle = opendir(dir.c_str());
+    if (handle != nullptr) {
+        while (struct dirent *entry = readdir(handle)) {
+            if (entry->d_name[0] != '.') {
+                names.push_back(entry->d_name);
+            }
+        }
+        closedir(handle);
+    }
+#endif
+    std::sort(names.begin(), names.end());
+    u32 opened = 0;
+    for (const std::string &name : names) {
+        if (opened >= maxFiles) {
+            break;
+        }
+        CodeBuffer::Language language = CodeBuffer::languageForPath(name.c_str());
+        if (language == CodeBuffer::Language::Plain) {
+            continue;
+        }
+        const std::string full = dir + "/" + name;
+        bool exists = false;
+        for (const CodeBuffer &buffer : codeFiles_) {
+            if (buffer.path() == full) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && openCodeFile(full.c_str())) {
+            ++opened;
+        }
+    }
+    if (opened > 0u) {
+        setMessage("fichiers du projet scannes");
+    }
+}
+
+CodeBuffer *EditorCore::codeFile(u32 index) noexcept
+{
+    return index < codeFiles_.size() ? &codeFiles_[index] : nullptr;
+}
+
+const CodeBuffer *EditorCore::codeFile(u32 index) const noexcept
+{
+    return index < codeFiles_.size() ? &codeFiles_[index] : nullptr;
+}
+
+CodeBuffer *EditorCore::activeCodeFile() noexcept
+{
+    return codeFile(activeCode_);
+}
+
+const CodeBuffer *EditorCore::activeCodeFile() const noexcept
+{
+    return codeFile(activeCode_);
+}
+
+bool EditorCore::setActiveCodeFile(u32 index) noexcept
+{
+    if (index >= codeFiles_.size()) {
+        return false;
+    }
+    activeCode_ = index;
+    return true;
+}
+
+bool EditorCore::saveActiveCodeFile()
+{
+    CodeBuffer *buffer = activeCodeFile();
+    if (buffer == nullptr) {
+        return false;
+    }
+    if (!buffer->saveFile()) {
+        setMessage("sauvegarde du code impossible");
+        return false;
+    }
+    setMessage(std::string("code sauve: ") + buffer->path());
+    return true;
+}
+
+void EditorCore::setBuildCommand(const char *command)
+{
+    buildCommand_ = command != nullptr ? command : "";
+}
+
+bool EditorCore::buildActiveCode()
+{
+    lastBuild_ = CodeBuildResult{};
+    if (buildCommand_.empty()) {
+        lastBuild_.output = "aucune commande de build (APEX_BUILD_CMD)";
+        setMessage(lastBuild_.output);
+        return false;
+    }
+    if (CodeBuffer *buffer = activeCodeFile()) {
+        if (buffer->dirty() && !buffer->path().empty()) {
+            (void)buffer->saveFile();
+        }
+    }
+    lastBuild_ = runShellCommand(buildCommand_.c_str());
+    setMessage(lastBuild_.ok ? "build ok" : "build en echec");
+    return lastBuild_.ok;
 }
 
 bool EditorCore::tickPlay(World &world, f32 dt, script::ScriptError *error)
