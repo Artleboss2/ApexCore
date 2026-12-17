@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(Renderbud LANGUAGES CXX)
 
+enable_testing()
+
 set(APEX_VERSION "1.2.0")
 
 if(APPLE)
@@ -17,7 +19,7 @@ endif()
 # Targets:
 #   renderbud      static library: engine + renderer + Win32 window
 #   Renderbud      demo scene
-#   ApexPlatformer / ApexAimTrainer / ApexDrive   the three games
+#   RenderbudPlatformer / RenderbudAimTrainer / RenderbudDrive   the three games
 # ---------------------------------------------------------------------------
 
 set(CMAKE_CXX_STANDARD 20)
@@ -109,6 +111,7 @@ add_library(renderbud STATIC
   src/renderer/mesh.cpp
   src/renderer/patch.cpp
   src/renderer/renderer.cpp
+  src/terrain/terrain.cpp
   src/backend_cpu/cpu_raster.cpp
   src/backend_gpu/gpu_backend.cpp
   src/ui/ui.cpp
@@ -119,6 +122,7 @@ add_library(renderbud STATIC
   src/animation/blend.cpp
   src/animation/state_machine.cpp
   src/animation/gltf_anim.cpp
+  src/animation/rig_asset.cpp
   src/animation/runtime_anim.cpp
   src/script/lexer.cpp
   src/script/compiler.cpp
@@ -133,6 +137,11 @@ add_library(renderbud STATIC
   src/physics/scene_bridge.cpp
   src/physics/character.cpp
   src/nav/navigation.cpp
+  src/net/transport.cpp
+  src/net/packet.cpp
+  src/net/snapshot.cpp
+  src/net/connection.cpp
+  src/net/server.cpp
   src/sim/simulation.cpp
   src/platform/gamepad.cpp
   src/audio/audio.cpp
@@ -151,7 +160,7 @@ target_include_directories(renderbud
 # Windows back buffer blit: GDI only, no GPU library, no OpenGL. ole32 is
 # used by the WASAPI backend.
 if(WIN32)
-  target_link_libraries(renderbud PUBLIC gdi32 user32 ole32)
+  target_link_libraries(renderbud PUBLIC gdi32 user32 ole32 ws2_32)
 endif()
 
 # Linux window layer: libX11, libwayland-client, libxkbcommon and
@@ -224,6 +233,7 @@ add_executable(ApexEditor
   src/editor/SceneParser.cpp
   ${APEX_ICON_SOURCE}
 )
+set_target_properties(ApexEditor PROPERTIES OUTPUT_NAME RenderbudEditor)
 if(WIN32)
   set_target_properties(ApexEditor PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
@@ -286,6 +296,26 @@ target_compile_options(ApexRuntimeAssetCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
+# Terrain check: heightmap generation, node heights, normals, chunk LOD with
+# hysteresis, heightfield raycast/contact, scene save/load and CPU capture.
+add_executable(ApexTerrainCheck
+  src/terrain/TerrainCheck.cpp
+)
+target_link_libraries(ApexTerrainCheck PRIVATE renderbud)
+target_compile_options(ApexTerrainCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Material check: runtime texture pages, alpha mask/blend, double-sided,
+# presets, scene/cooked material fields and CPU reference captures.
+add_executable(ApexMaterialCheck
+  src/renderer/MaterialCheck.cpp
+)
+target_link_libraries(ApexMaterialCheck PRIVATE renderbud)
+target_compile_options(ApexMaterialCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
 # Headless asset check: decoders, glTF animation, cooked formats, incremental
 # cache and manifest, hot reload and corrupt files.
 add_executable(ApexAssetCheck
@@ -332,6 +362,7 @@ set(APEX_GAMES
 
 foreach(game ${APEX_GAMES})
   add_executable(Apex${game} src/games/${game}.cpp src/games/game_logic.cpp ${APEX_ICON_SOURCE})
+  set_target_properties(Apex${game} PROPERTIES OUTPUT_NAME "Renderbud${game}")
   if(WIN32)
     set_target_properties(Apex${game} PROPERTIES WIN32_EXECUTABLE TRUE)
   endif()
@@ -430,6 +461,15 @@ target_compile_options(ApexNavCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
+# Headless network check: bounded packet codec, memory transport loss/reorder,
+# handshake/heartbeat/timeout, reliable ordered channel, snapshots/interpolation,
+# minimal prediction, UDP loopback and corrupted packet rejection.
+add_executable(ApexNetCheck src/net/NetCheck.cpp)
+target_link_libraries(ApexNetCheck PRIVATE renderbud)
+target_compile_options(ApexNetCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
 # Headless check of the game rules: jump aids, aim stats and lap counter, run
 # with scripted input. No window, no graphics, exit code 1 when a rule breaks.
 add_executable(ApexGameCheck
@@ -465,6 +505,80 @@ endif()
 target_link_libraries(ApexShadow PRIVATE renderbud)
 target_compile_options(ApexShadow PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# ApexStress: 50k-triangle stress scene with cooked model LODs, box culling,
+# instancing, 32 lights and a moving camera. Bench target for CPU and GPU.
+add_executable(ApexStress
+  src/tools/StressScene.cpp
+  ${APEX_ICON_SOURCE}
+)
+if(WIN32)
+  set_target_properties(ApexStress PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+target_link_libraries(ApexStress PRIVATE renderbud)
+target_compile_options(ApexStress PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# ApexShowcase: playable vertical slice. Streamed cells, cooked glTF character
+# with skeleton/clips/state machine, colliders + ragdoll physics, procedural
+# music and 3D effects, navigation agents and a loopback network demo.
+add_executable(ApexShowcase
+  src/showcase/ShowcaseMain.cpp
+  src/showcase/ShowcaseContent.cpp
+  ${APEX_ICON_SOURCE}
+)
+set_target_properties(ApexShowcase PROPERTIES OUTPUT_NAME RenderbudShow)
+if(WIN32)
+  set_target_properties(ApexShowcase PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+target_link_libraries(ApexShowcase PRIVATE renderbud)
+target_compile_options(ApexShowcase PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# ---------------------------------------------------------------------------
+# CTest: one test per headless checker plus the ApexShowcase smoke run.
+# Every test runs from the repository root so assets/ and scenes/ resolve.
+# ---------------------------------------------------------------------------
+set(APEX_CHECK_TESTS
+  ApexToolsCheck
+  ApexAssetCheck
+  ApexAnimationCheck
+  ApexPhysicsCheck
+  ApexScriptCheck
+  ApexUiCheck
+  ApexGameCheck
+  ApexSceneV2Check
+  ApexEditorCheck
+  ApexRuntimeAssetCheck
+  ApexRuntimeAnimCheck
+  ApexServicesCheck
+  ApexStreamCheck
+  ApexSimCheck
+  ApexNavCheck
+  ApexNetCheck
+  ApexMaterialCheck
+  ApexTerrainCheck
+)
+foreach(check ${APEX_CHECK_TESTS})
+  add_test(NAME ${check} COMMAND ${check})
+  set_tests_properties(${check} PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    TIMEOUT 180
+  )
+endforeach()
+add_test(NAME ApexSceneCheck COMMAND ApexSceneCheck scenes/courtyard.apex)
+set_tests_properties(ApexSceneCheck PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  TIMEOUT 60
+)
+add_test(NAME RenderbudShowSmoke COMMAND ApexShowcase)
+set_tests_properties(RenderbudShowSmoke PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  TIMEOUT 120
+  ENVIRONMENT "APEX_OFFSCREEN=1;APEX_BENCH=180;APEX_SHOWCASE_SMOKE=1;APEX_AUDIO=0;APEX_GPU=0"
 )
 
 # ---------------------------------------------------------------------------
