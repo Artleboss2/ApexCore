@@ -236,7 +236,7 @@ header the engine still builds, and the prop simply draws nothing. Details:
 ## Installers
 
 On Windows, `packaging/installer/build_installer.sh` builds
-`build/Renderbud-Setup.exe` (8.1 MB). It is an installer written by hand, without
+`build/Renderbud-Setup.exe` (12 MB, `apex` included). It is an installer written by hand, without
 Inno Setup or NSIS:
 
 - the programs travel **inside the executable**, compressed by a home-made LZ77
@@ -323,6 +323,83 @@ APEX_AA=msaa4 ./build/ApexDrive.exe                                             
 
 The engine renders 60 frames, writes `frame.bmp` (24 bits) and quits: no click
 and no keystroke needed.
+
+## CLI, templates and packaging
+
+`apex` is the engine command line tool (`./build/apex` on Linux and macOS,
+`build\apex.exe` on Windows). Every command accepts `--help` and `--json`. Exit
+codes: `0` success, `1` command failure, `2` usage error (unknown command or
+option, missing argument).
+
+| Command | Role |
+| --- | --- |
+| `apex new <name> [--template 2d\|3d\|empty]` | create a project from a template (2d by default) |
+| `apex build [project] [--release\|--debug] [--clean]` | cook assets when present and compile the project |
+| `apex run [project] -- [args]` | launch the built game |
+| `apex cook [dir]` | incremental asset cooking (PNG/TGA/QOI, WAV, glTF) |
+| `apex check [project] [--scenes\|--assets\|--scripts]` | validate scenes, assets and scripts without a window |
+| `apex bench [project] [--frames N] [--baseline file]` | measure offscreen frame time and compare a baseline |
+| `apex shot [project] <output.bmp\|png>` | capture a frame from the game or from a scene |
+| `apex package` | build the distribution packages of the host OS |
+
+Full path, measured on this Linux/WSL machine: `new`, `build` and `run` of one
+template take about 2 minutes, mostly compiling the engine (the limit is
+5 minutes).
+
+```sh
+./build/apex new mygame --template 2d
+./build/apex build mygame
+./build/apex run mygame
+./build/apex check mygame
+./build/apex shot mygame capture.png
+./build/apex bench mygame --frames 200
+```
+
+The three templates live in `templates/`; each contains `CMakeLists.txt`,
+`main.cpp`, `scene.apex`, `apex.project` and `README.md`:
+
+- **2d**: `.apex` v2 scene, player sprite, orthographic camera, A/D + Space
+  controls, collectible coin and HUD;
+- **3d**: `.apex` v2 scene with directional light, perspective camera, player
+  with simple gravity/jump, collectible pickup and HUD;
+- **empty**: the loop, the window and a spinning cube.
+
+`apex new --verify` compiles the project right after copying. The template pulls
+the engine in with `add_subdirectory`; `apex build` passes `-DAPEX_ROOT=<repo>`.
+Manual build:
+
+```sh
+cmake -S mygame -B mygame/build -G Ninja -DAPEX_ROOT="$PWD" -DCMAKE_BUILD_TYPE=Release
+cmake --build mygame/build
+```
+
+`apex shot <scene.apex> <output.png>` renders one scene with the built-in scene
+player; `apex shot [project] <output.png>` captures the project game. `.png`
+images are written with no dependency (stored zlib stream) and `.bmp` directly
+by the engine. `apex bench` runs the game offscreen with `APEX_BENCH`, reads the
+`[bench]` line and accepts a baseline file (number in ms, `[bench]` line or JSON
+`totalMs`); a slowdown beyond `--tolerance` (20 % by default) exits with code 1.
+`apex build` cooks the project `assets/` folder automatically when it exists.
+
+`apex package` builds the host packages from the CMake build:
+
+| OS | Packages | Detail |
+| --- | --- | --- |
+| Windows | ZIP + `Renderbud-Setup.exe` | `cpack -G ZIP` then `packaging/installer/build_installer.sh` (Git Bash/MSYS2 required) |
+| Linux | DEB + TGZ | `cpack -G DEB` and `cpack -G TGZ` |
+| macOS | ZIP + DMG | `cpack -G ZIP`, `cmake --install` then `hdiutil create` |
+
+Options: `--build-dir`, `--out`, `--no-build`, `--zip`, `--installer`, `--deb`,
+`--tgz`, `--dmg`. With no selector, every package of the host OS is built after
+compiling. The install tree contains `bin/apex` and
+`share/Renderbud/templates`; the Windows installer also packs `apex.exe`.
+
+Tests: `ApexToolsCheck` covers the argument parser, help, exit codes, `--json`,
+templates and `apex new`/`apex check` (60 rules).
+`packaging/test_cli.sh [path/to/apex] [templates...]` runs
+`new` → `build` → offscreen `run` → `check` on the requested templates and
+checks each run stays under 5 minutes; it works on Linux, macOS and Windows
+(Git Bash/MSYS2).
 
 ## The home-made renderer
 
