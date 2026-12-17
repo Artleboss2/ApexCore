@@ -284,7 +284,7 @@ bool saveCookedModel(const ModelData &model, const char *path, AssetError *error
     clearAssetError(error);
     std::vector<u8> out;
     appendBytes(out, "APXB", 4);
-    appendU32(out, kCookedFormatVersion);
+    appendU32(out, kCookedModelVersion);
     appendU32(out, static_cast<u32>(model.meshes.size()));
     appendU32(out, static_cast<u32>(model.materials.size()));
     appendU32(out, static_cast<u32>(model.textures.size()));
@@ -312,6 +312,12 @@ bool saveCookedModel(const ModelData &model, const char *path, AssetError *error
                 appendF32(out, vertex.tangent.y);
                 appendF32(out, vertex.tangent.z);
                 appendF32(out, vertex.tangentSign);
+                for (u32 k = 0; k < 4u; ++k) {
+                    appendU32(out, vertex.joints[k]);
+                }
+                for (u32 k = 0; k < 4u; ++k) {
+                    appendF32(out, vertex.weights[k]);
+                }
             }
             for (u32 index : primitive.indices) {
                 appendU32(out, index);
@@ -344,6 +350,7 @@ bool saveCookedModel(const ModelData &model, const char *path, AssetError *error
         appendName(out, node.name);
         appendI32(out, node.parent);
         appendI32(out, node.mesh);
+        appendI32(out, node.skin);
         appendF32(out, node.local.position.x);
         appendF32(out, node.local.position.y);
         appendF32(out, node.local.position.z);
@@ -381,6 +388,24 @@ bool saveCookedModel(const ModelData &model, const char *path, AssetError *error
     for (u32 root : model.sceneRoots) {
         appendU32(out, root);
     }
+
+    // v2: skins after the scene roots. Inverse bind matrices are stored in
+    // column-major order, exactly as Mat4 uses them.
+    appendU32(out, static_cast<u32>(model.skins.size()));
+    for (const Skin &skin : model.skins) {
+        appendName(out, skin.name);
+        appendU32(out, static_cast<u32>(skin.joints.size()));
+        for (u32 joint : skin.joints) {
+            appendU32(out, joint);
+        }
+        appendU32(out, static_cast<u32>(skin.inverseBindMatrices.size()));
+        for (const Mat4 &matrix : skin.inverseBindMatrices) {
+            for (u32 i = 0; i < 16u; ++i) {
+                appendF32(out, matrix.m[i]);
+            }
+        }
+        appendI32(out, skin.skeletonRoot);
+    }
     return writeProduct(out, path, error);
 }
 
@@ -394,8 +419,17 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
     }
     Reader reader{bytes.data(), bytes.size(), 0};
     u32 version = 0;
-    if (!readHeader(reader, "APXB", version, error, path)) {
-        return false;
+    {
+        char magic[4]{};
+        if (!reader.readBytes(magic, 4) || std::memcmp(magic, "APXB", 4) != 0) {
+            return fail(error, path, "cooked: bad magic");
+        }
+        if (!reader.readU32(version)) {
+            return fail(error, path, "cooked: truncated header");
+        }
+        if (version != 1u && version != kCookedModelVersion) {
+            return fail(error, path, "cooked: unsupported version");
+        }
     }
     u32 meshCount = 0;
     u32 materialCount = 0;
@@ -433,7 +467,8 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
             if (vertexCount > 16u * 1024u * 1024u || indexCount > 64u * 1024u * 1024u) {
                 return fail(error, path, "model: primitive too large");
             }
-            if (static_cast<u64>(vertexCount) * 48u > reader.size - reader.at ||
+            const u64 vertexBytes = version >= 2u ? 80u : 48u;
+            if (static_cast<u64>(vertexCount) * vertexBytes > reader.size - reader.at ||
                 static_cast<u64>(indexCount) * 4u > reader.size - reader.at) {
                 return fail(error, path, "model: truncated primitive data");
             }
@@ -450,6 +485,18 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
                 vertex.uv = Vec2(values[6], values[7]);
                 vertex.tangent = Vec3(values[8], values[9], values[10]);
                 vertex.tangentSign = values[11];
+                if (version >= 2u) {
+                    for (u32 k = 0; k < 4u; ++k) {
+                        if (!reader.readU32(vertex.joints[k])) {
+                            return fail(error, path, "model: truncated vertex joints");
+                        }
+                    }
+                    for (u32 k = 0; k < 4u; ++k) {
+                        if (!reader.readF32(vertex.weights[k])) {
+                            return fail(error, path, "model: truncated vertex weights");
+                        }
+                    }
+                }
             }
             primitive.indices.resize(indexCount);
             for (u32 &index : primitive.indices) {
@@ -512,6 +559,9 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
         if (!reader.readName(node.name) || !reader.readI32(node.parent) ||
             !reader.readI32(node.mesh)) {
             return fail(error, path, "model: truncated node");
+        }
+        if (version >= 2u && !reader.readI32(node.skin)) {
+            return fail(error, path, "model: truncated node skin");
         }
         f32 values[9]{};
         for (f32 &value : values) {
@@ -582,6 +632,55 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
     for (u32 &root : out.sceneRoots) {
         if (!reader.readU32(root) || root >= nodeCount) {
             return fail(error, path, "model: scene root out of range");
+        }
+    }
+    if (version >= 2u) {
+        u32 skinCount = 0;
+        if (!reader.readU32(skinCount) || skinCount > 65536u) {
+            return fail(error, path, "model: invalid skin count");
+        }
+        out.skins.resize(skinCount);
+        for (Skin &skin : out.skins) {
+            if (!reader.readName(skin.name)) {
+                return fail(error, path, "model: truncated skin name");
+            }
+            u32 jointCount = 0;
+            if (!reader.readU32(jointCount) || jointCount > 65536u ||
+                static_cast<u64>(jointCount) * 4u > reader.size - reader.at) {
+                return fail(error, path, "model: invalid skin joint count");
+            }
+            skin.joints.resize(jointCount);
+            for (u32 &joint : skin.joints) {
+                if (!reader.readU32(joint) || joint >= nodeCount) {
+                    return fail(error, path, "model: skin joint out of range");
+                }
+            }
+            u32 matrixCount = 0;
+            if (!reader.readU32(matrixCount) || matrixCount > 65536u ||
+                static_cast<u64>(matrixCount) * 64u > reader.size - reader.at) {
+                return fail(error, path, "model: invalid inverse bind count");
+            }
+            skin.inverseBindMatrices.resize(matrixCount);
+            for (Mat4 &matrix : skin.inverseBindMatrices) {
+                for (u32 i = 0; i < 16u; ++i) {
+                    if (!reader.readF32(matrix.m[i])) {
+                        return fail(error, path, "model: truncated inverse bind matrix");
+                    }
+                }
+            }
+            if (!reader.readI32(skin.skeletonRoot)) {
+                return fail(error, path, "model: truncated skin root");
+            }
+            if (skin.skeletonRoot < -1 ||
+                (skin.skeletonRoot >= 0 &&
+                 static_cast<u32>(skin.skeletonRoot) >= nodeCount)) {
+                return fail(error, path, "model: skin root out of range");
+            }
+        }
+        for (const Node &node : out.nodes) {
+            if (node.skin >= 0 && static_cast<u32>(node.skin) >= out.skins.size()) {
+                return fail(error, path, "model: node skin out of range");
+            }
         }
     }
     if (reader.at != reader.size) {
