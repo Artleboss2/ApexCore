@@ -123,10 +123,12 @@ add_library(renderbud STATIC
   src/script/vm.cpp
   src/script/bindings.cpp
   src/script/hot_reload.cpp
+  src/script/host.cpp
   src/physics/shape.cpp
   src/physics/gjk.cpp
   src/physics/broadphase.cpp
   src/physics/physics_world.cpp
+  src/physics/scene_bridge.cpp
   src/physics/character.cpp
   src/platform/gamepad.cpp
   src/audio/audio.cpp
@@ -376,6 +378,15 @@ target_compile_options(ApexAnimationCheck PRIVATE
 add_executable(ApexScriptCheck src/script/ScriptCheck.cpp)
 target_link_libraries(ApexScriptCheck PRIVATE renderbud)
 target_compile_options(ApexScriptCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless engine services check: fixed-step order, scene/physics bridge,
+# script host, trigger delivery, script/asset hot reload, clean shutdown,
+# optional accessors and a zero-allocation fixed step.
+add_executable(ApexServicesCheck src/core/ServicesCheck.cpp)
+target_link_libraries(ApexServicesCheck PRIVATE renderbud)
+target_compile_options(ApexServicesCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
