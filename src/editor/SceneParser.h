@@ -3,9 +3,10 @@
 // Scene text parser.
 //
 // Shared by the editor and by ApexSceneCheck, so the grammar is tested without
-// a window, a keyboard or a human. One entity per line:
+// a window, a keyboard or a human. It accepts the version 2 format (see
+// scene/scene_format.h) and the legacy one-line format:
 //   <mesh> <x> <y> <z> <sizeX> <sizeY> <sizeZ> <texture> [r g b]
-//   mesh    : box | sphere | cylinder | quad | car | canopy | crate
+//   mesh    : box | sphere | cylinder | quad | car | canopy | track | crate
 //   texture : white | checker | brick | grass | asphalt | metal | target | wood
 //   colour  : three 0..1 values, optional (white by default)
 // '#' starts a comment, blank lines are skipped.
