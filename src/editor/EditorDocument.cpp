@@ -14,6 +14,8 @@ void EditorScene::clear() noexcept
 {
     nodes_.clear();
     nextId_ = 1;
+    hasTerrain = false;
+    terrain.clear();
 }
 
 const SceneNode *EditorScene::find(NodeId id) const noexcept
@@ -243,7 +245,9 @@ bool EditorScene::sameRender(const scene::RenderComponent &a,
            std::fabs(a.metallic - b.metallic) <= eps &&
            std::fabs(a.emissive.x - b.emissive.x) <= eps &&
            std::fabs(a.emissive.y - b.emissive.y) <= eps &&
-           std::fabs(a.emissive.z - b.emissive.z) <= eps;
+           std::fabs(a.emissive.z - b.emissive.z) <= eps &&
+           a.assetToken == b.assetToken &&
+           std::strcmp(a.assetPath, b.assetPath) == 0;
 }
 
 bool EditorScene::sameAnimation(const scene::AnimationComponent &a,
@@ -364,12 +368,19 @@ void EditorScene::syncToWorld(World &world) const
             (void)world.setParent(childEntity, parentEntity);
         }
     }
+    if (hasTerrain && terrain.valid()) {
+        world.setTerrain(terrain);
+    }
     world.updateTransforms();
 }
 
 void EditorScene::loadFromWorld(const World &world)
 {
     clear();
+    if (world.hasTerrain()) {
+        hasTerrain = true;
+        terrain = world.terrain();
+    }
     std::vector<NodeId> slotToNode(static_cast<usize>(world.count()) + 1u, kNoNode);
     for (u32 slot = 0; slot < world.count(); ++slot) {
         if (!world.isAlive(slot)) {
