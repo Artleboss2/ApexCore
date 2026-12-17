@@ -20,6 +20,7 @@ enum class ComponentType : u32 {
     Light,
     Script,
     Name,
+    Animation,
     Count,
 };
 
@@ -29,12 +30,15 @@ inline constexpr u32 kComponentCollider = 1u << 2;
 inline constexpr u32 kComponentLight = 1u << 3;
 inline constexpr u32 kComponentScript = 1u << 4;
 inline constexpr u32 kComponentName = 1u << 5;
+inline constexpr u32 kComponentAnimation = 1u << 6;
 
 struct TransformComponent {
     Vec3 position{0.0f, 0.0f, 0.0f};
     Vec3 rotation{0.0f, 0.0f, 0.0f}; // Euler YXZ, radians
     Vec3 scale{1.0f, 1.0f, 1.0f};
 };
+
+inline constexpr u32 kMaxAssetPath = 96u;
 
 struct RenderComponent {
     renderer::MeshId mesh = renderer::MeshId::Box;
@@ -43,6 +47,11 @@ struct RenderComponent {
     f32 roughness = 0.65f;
     f32 metallic = 0.0f;
     Vec3 emissive{0.0f, 0.0f, 0.0f};
+    // Cooked model reference. assetToken is the runtime registry handle token
+    // (0 until the engine resolves assetPath; 0 with an empty path is a
+    // built-in mesh entity). assetPath persists in the scene text and binary.
+    u32 assetToken = 0;
+    char assetPath[kMaxAssetPath]{};
 };
 
 struct ColliderComponent {
@@ -74,6 +83,30 @@ struct ScriptComponent {
 
 struct NameComponent {
     char name[48]{};
+};
+
+// Node transform animation: a small fixed number of clips per node, each with
+// a fixed number of position/rotation/scale keys. The editor timeline edits
+// these clips; skeletal glTF editing stays in the standalone animation module.
+inline constexpr u32 kMaxAnimationClips = 2;
+inline constexpr u32 kMaxAnimationKeys = 8;
+
+struct AnimationKey {
+    f32 time = 0.0f;
+    TransformComponent transform{};
+};
+
+struct AnimationClip {
+    char name[32]{};
+    f32 duration = 1.0f;
+    bool loop = true;
+    u32 keyCount = 0;
+    AnimationKey keys[kMaxAnimationKeys]{};
+};
+
+struct AnimationComponent {
+    u32 clipCount = 0;
+    AnimationClip clips[kMaxAnimationClips]{};
 };
 
 // Prefab override bits. A setter on an instantiated entity marks the field it
