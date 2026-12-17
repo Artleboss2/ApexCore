@@ -72,6 +72,16 @@ struct Vec4 {
     constexpr Vec4(f32 ax, f32 ay, f32 az, f32 aw) : x(ax), y(ay), z(az), w(aw) {}
 };
 
+struct Quat {
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+    f32 z = 0.0f;
+    f32 w = 1.0f;
+
+    constexpr Quat() = default;
+    constexpr Quat(f32 ax, f32 ay, f32 az, f32 aw) : x(ax), y(ay), z(az), w(aw) {}
+};
+
 struct Mat4 {
     f32 m[16]{};
 
@@ -82,6 +92,15 @@ struct Mat4 {
     [[nodiscard]] static Mat4 rotationY(f32 radians) noexcept;
     [[nodiscard]] static Mat4 rotationZ(f32 radians) noexcept;
 };
+
+[[nodiscard]] Quat quatIdentity() noexcept;
+[[nodiscard]] Quat quatFromAxisAngle(Vec3 axis, f32 radians) noexcept;
+[[nodiscard]] Quat quatMultiply(Quat a, Quat b) noexcept;
+[[nodiscard]] Quat quatNormalize(Quat q) noexcept;
+// Matches the engine's local rotation order: rotationY * rotationX * rotationZ.
+[[nodiscard]] Quat quatFromEulerYXZ(Vec3 euler) noexcept;
+[[nodiscard]] Vec3 eulerYXZFromQuat(Quat q) noexcept;
+[[nodiscard]] Mat4 quatToMat4(Quat q) noexcept;
 
 [[nodiscard]] Mat4 operator*(const Mat4 &a, const Mat4 &b) noexcept;
 [[nodiscard]] Vec4 transform(const Mat4 &m, Vec4 v) noexcept;
