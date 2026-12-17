@@ -96,6 +96,28 @@ bool AnimationNodeCommand::undo(EditorScene &scene)
     return true;
 }
 
+bool RigNodeCommand::execute(EditorScene &scene)
+{
+    SceneNode *node = scene.find(id_);
+    if (node == nullptr) {
+        return false;
+    }
+    node->rig = after_;
+    node->hasRig = afterHas_;
+    return true;
+}
+
+bool RigNodeCommand::undo(EditorScene &scene)
+{
+    SceneNode *node = scene.find(id_);
+    if (node == nullptr) {
+        return false;
+    }
+    node->rig = before_;
+    node->hasRig = beforeHas_;
+    return true;
+}
+
 bool ParentNodeCommand::execute(EditorScene &scene)
 {
     SceneNode *node = scene.find(child_);
@@ -173,6 +195,52 @@ bool ReplaceSceneCommand::execute(EditorScene &scene)
 bool ReplaceSceneCommand::undo(EditorScene &scene)
 {
     scene = before_;
+    return true;
+}
+
+bool PlaceAssetCommand::execute(EditorScene &scene)
+{
+    return scene.insertNodeAt(entry_.node, entry_.index);
+}
+
+bool PlaceAssetCommand::undo(EditorScene &scene)
+{
+    return scene.eraseNode(entry_.node.id);
+}
+
+bool ReplaceAssetCommand::execute(EditorScene &scene)
+{
+    SceneNode *node = scene.find(id_);
+    if (node == nullptr) {
+        return false;
+    }
+    node->render = after_;
+    node->hasRender = true;
+    return true;
+}
+
+bool ReplaceAssetCommand::undo(EditorScene &scene)
+{
+    SceneNode *node = scene.find(id_);
+    if (node == nullptr) {
+        return false;
+    }
+    node->render = before_;
+    node->hasRender = beforeHasRender_;
+    return true;
+}
+
+bool TerrainCommand::execute(EditorScene &scene)
+{
+    scene.terrain = after_;
+    scene.hasTerrain = afterHas_;
+    return true;
+}
+
+bool TerrainCommand::undo(EditorScene &scene)
+{
+    scene.terrain = before_;
+    scene.hasTerrain = beforeHas_;
     return true;
 }
 
