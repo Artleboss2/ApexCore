@@ -93,6 +93,30 @@ private:
     std::string label_;
 };
 
+// Replaces the skeletal rig asset of a node (skeleton, clips, events and
+// state machine). Every rig edit uses this command so undo/redo restores the
+// complete rig state.
+class RigNodeCommand final : public Command {
+public:
+    RigNodeCommand(NodeId id, bool beforeHas, animation::RigAsset before, bool afterHas,
+                   animation::RigAsset after, const char *label = "Rig")
+        : id_(id), beforeHas_(beforeHas), before_(std::move(before)), afterHas_(afterHas),
+          after_(std::move(after)), label_(label != nullptr ? label : "Rig")
+    {
+    }
+    [[nodiscard]] const char *name() const noexcept override { return label_.c_str(); }
+    [[nodiscard]] bool execute(EditorScene &scene) override;
+    [[nodiscard]] bool undo(EditorScene &scene) override;
+
+private:
+    NodeId id_ = kNoNode;
+    bool beforeHas_ = false;
+    animation::RigAsset before_{};
+    bool afterHas_ = false;
+    animation::RigAsset after_{};
+    std::string label_;
+};
+
 class ParentNodeCommand final : public Command {
 public:
     ParentNodeCommand(NodeId child, NodeId before, NodeId after)
@@ -162,6 +186,62 @@ public:
 private:
     EditorScene before_;
     EditorScene after_;
+};
+
+// Places a cooked model entity with an asset reference; select and history are
+// handled by EditorCore. Undo removes the node and redo restores it.
+class PlaceAssetCommand final : public Command {
+public:
+    explicit PlaceAssetCommand(NodeEntry entry) : entry_(std::move(entry)) {}
+    [[nodiscard]] const char *name() const noexcept override { return "Placer un modele"; }
+    [[nodiscard]] bool execute(EditorScene &scene) override;
+    [[nodiscard]] bool undo(EditorScene &scene) override;
+    [[nodiscard]] const NodeEntry &entry() const noexcept { return entry_; }
+
+private:
+    NodeEntry entry_{};
+};
+
+// Replaces the asset reference of an existing entity (keeps its transform and
+// other components); undo restores the previous render component exactly.
+class ReplaceAssetCommand final : public Command {
+public:
+    ReplaceAssetCommand(NodeId id, scene::RenderComponent before, bool beforeHasRender,
+                        scene::RenderComponent after)
+        : id_(id), before_(before), beforeHasRender_(beforeHasRender), after_(after)
+    {
+    }
+    [[nodiscard]] const char *name() const noexcept override { return "Remplacer asset"; }
+    [[nodiscard]] bool execute(EditorScene &scene) override;
+    [[nodiscard]] bool undo(EditorScene &scene) override;
+
+private:
+    NodeId id_ = kNoNode;
+    scene::RenderComponent before_{};
+    bool beforeHasRender_ = false;
+    scene::RenderComponent after_{};
+};
+
+// Replaces the scene terrain (create, sculpt, paint, material). The complete
+// terrain data is stored before/after so undo/redo is exact.
+class TerrainCommand final : public Command {
+public:
+    TerrainCommand(bool beforeHas, terrain::Terrain before, bool afterHas,
+                   terrain::Terrain after, const char *label = "Terrain")
+        : beforeHas_(beforeHas), before_(std::move(before)), afterHas_(afterHas),
+          after_(std::move(after)), label_(label != nullptr ? label : "Terrain")
+    {
+    }
+    [[nodiscard]] const char *name() const noexcept override { return label_.c_str(); }
+    [[nodiscard]] bool execute(EditorScene &scene) override;
+    [[nodiscard]] bool undo(EditorScene &scene) override;
+
+private:
+    bool beforeHas_ = false;
+    terrain::Terrain before_{};
+    bool afterHas_ = false;
+    terrain::Terrain after_{};
+    std::string label_;
 };
 
 class CommandStack {
