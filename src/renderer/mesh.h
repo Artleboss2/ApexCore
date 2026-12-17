@@ -91,6 +91,13 @@ struct Geometry {
     u32 runtimeIndexBase = 0;
     u32 runtimeIndexCapacity = 0;
     u32 runtimeIndexCount = 0;
+    // Terrain chunk mesh region (built once per edit, uploaded by the engine).
+    u32 terrainVertexBase = 0;
+    u32 terrainVertexCapacity = 0;
+    u32 terrainVertexCount = 0;
+    u32 terrainIndexBase = 0;
+    u32 terrainIndexCapacity = 0;
+    u32 terrainIndexCount = 0;
     // Dynamic region rewritten each frame by the runtime skeletal animator.
     u32 skinnedVertexBase = 0;
     u32 skinnedVertexCapacity = 0;
@@ -101,6 +108,9 @@ struct Geometry {
     // cull cannot use the entity scale alone: a baked mesh has its own size, and
     // the track is 55 m across with a scale of 1.
     f32 meshRadius[kMeshCount]{};
+    // Local-space bounding box of each baked mesh, for box culling.
+    Vec3 meshBoundsMin[kMeshCount]{};
+    Vec3 meshBoundsMax[kMeshCount]{};
 };
 
 // Builds the box, sphere, cylinder, ground quad, car shell and canopy, and
