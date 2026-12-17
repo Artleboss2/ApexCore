@@ -204,11 +204,13 @@ bool PatchScene::init(memory::ArenaAllocator &arena, Geometry &geometry) noexcep
     vertices_ = geometry.vertices;
     vertexBase_ = geometry.vertexCount;
     vertexCount_ = geometry.vertexCount;
-    vertexCapacity_ = geometry.vertexCapacity;
+    vertexCapacity_ = geometry.patchVertexCapacity != 0u ? geometry.patchVertexCapacity
+                                                        : geometry.vertexCapacity;
     indices_ = geometry.indices;
     indexBase_ = geometry.indexCount;
     indexCount_ = geometry.indexCount;
-    indexCapacity_ = geometry.indexCapacity;
+    indexCapacity_ = geometry.patchIndexCapacity != 0u ? geometry.patchIndexCapacity
+                                                      : geometry.indexCapacity;
     count_ = 0;
     rangeCount_ = 0;
     stats_ = PatchStats{};
