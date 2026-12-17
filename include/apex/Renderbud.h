@@ -21,6 +21,7 @@
 #include "assets/gltf.h"
 #include "assets/hot_reload.h"
 #include "assets/image.h"
+#include "assets/runtime.h"
 #include "assets/wav.h"
 #include "animation/animation.h"
 #include "audio/audio.h"
@@ -136,6 +137,15 @@ public:
 
     virtual void onStart(Engine &) noexcept {}
     virtual void onFixedUpdate(Engine &, f32) noexcept = 0;
+    // Called once per drawn frame after the fixed steps and before the 3D
+    // build: move camera, look and weapon smoothing here so they run at the
+    // render rate. alpha is the interpolation factor between the last two
+    // fixed steps, frameSeconds is the wall-clock time of this frame.
+    virtual void onFrame(Engine &, f32 frameSeconds, f32 alpha) noexcept
+    {
+        (void)frameSeconds;
+        (void)alpha;
+    }
     // Called after the 3D frame and before the window blit: draw the HUD here.
     virtual void onOverlay(Engine &) noexcept {}
     virtual void onShutdown(Engine &) noexcept {}
@@ -180,6 +190,16 @@ public:
     // Smooth surfaces: Bezier patches are tessellated once, cached, and drawn
     // with the same triangle path as the meshes. Add patches in onStart().
     [[nodiscard]] renderer::PatchScene &patches() noexcept;
+    // Runtime registry of cooked models (.apxb) and textures (.apxt).
+    [[nodiscard]] assets::RuntimeAssets &assets() noexcept;
+    // Loads a cooked model and spawns it at position with scale. Returns an
+    // invalid entity and fills error on failure; the handle stays alive as long
+    // as the entity reference exists.
+    [[nodiscard]] Entity spawnModel(const char *path, Vec3 position,
+                                    Vec3 scale = Vec3(1.0f),
+                                    assets::AssetError *error = nullptr) noexcept;
+    [[nodiscard]] Entity spawnModel(assets::RuntimeModelHandle handle, Vec3 position,
+                                    Vec3 scale = Vec3(1.0f)) noexcept;
 
     void setClearColor(Vec3 rgb) noexcept;
     // Exposure of the linear HDR pipeline, applied before ACES tone mapping.
