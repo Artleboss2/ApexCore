@@ -19,6 +19,10 @@ namespace apex::physics {
 
 using BodyId = u32;
 inline constexpr BodyId kInvalidBody = 0xFFFFFFFFu;
+// Common weights in kilograms: a wooden crate is 10 kg, a car is one tonne.
+inline constexpr f32 kMassCrateKg = 10.0f;
+inline constexpr f32 kMassCarKg = 1000.0f;
+inline constexpr f32 kMassCharacterKg = 75.0f;
 using ConstraintId = u32;
 inline constexpr ConstraintId kInvalidConstraint = 0xFFFFFFFFu;
 
@@ -35,8 +39,9 @@ struct BodyDesc {
     Quat rotation{0.0f, 0.0f, 0.0f, 1.0f};
     Vec3 linearVelocity{0.0f, 0.0f, 0.0f};
     Vec3 angularVelocity{0.0f, 0.0f, 0.0f};
-    f32 mass = 0.0f; // 0 = derive from density and shape volume
+    f32 mass = 0.0f; // weight in kg; 0 = derive from density and shape volume
     f32 density = 1.0f;
+    f32 hardness = 1.0f; // surface hardness for deformation (1 = steel reference)
     f32 friction = 0.5f;
     f32 restitution = 0.0f;
     f32 linearDamping = 0.0f;
@@ -57,6 +62,7 @@ struct Body {
     Vec3 angularVelocity{0.0f, 0.0f, 0.0f};
     Vec3 force{0.0f, 0.0f, 0.0f};
     f32 invMass = 0.0f;
+    f32 hardness = 1.0f;
     Vec3 invInertiaLocal{0.0f, 0.0f, 0.0f};
     Mat3 invInertiaWorld{};
     f32 friction = 0.5f;
@@ -69,6 +75,9 @@ struct Body {
     bool trigger = false;
     bool alive = false;
     Aabb aabb{};
+
+    // Weight in kg (0 for a static or kinematic body).
+    [[nodiscard]] f32 mass() const noexcept { return invMass > 0.0f ? 1.0f / invMass : 0.0f; }
 };
 
 struct Contact {
@@ -162,6 +171,7 @@ struct PhysicsConfig {
 };
 
 struct CharacterController;
+class DeformationSystem;
 
 class PhysicsWorld {
 public:
@@ -186,6 +196,13 @@ public:
     [[nodiscard]] Body *body(BodyId id) noexcept;
     [[nodiscard]] const Body *body(BodyId id) const noexcept;
     [[nodiscard]] u32 bodyCount() const noexcept { return aliveCount_; }
+    [[nodiscard]] f32 bodyMass(BodyId id) const noexcept;
+    bool setBodyMass(BodyId id, f32 massKg) noexcept;
+
+    // Optional deformation sink: every solved step feeds its contacts to the
+    // system, which records scratches, bumps and dents per body.
+    void setDeformation(DeformationSystem *system) noexcept { deformation_ = system; }
+    [[nodiscard]] DeformationSystem *deformation() const noexcept { return deformation_; }
 
     bool setBodyPosition(BodyId id, Vec3 position) noexcept;
     bool setBodyRotation(BodyId id, Quat rotation) noexcept;
@@ -286,6 +303,7 @@ private:
     };
     std::vector<BreakableState> breakables_;
     Broadphase broadphase_;
+    DeformationSystem *deformation_ = nullptr;
     bool broadphaseValid_ = false;
     u32 aliveCount_ = 0;
 };
