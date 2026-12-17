@@ -55,6 +55,12 @@ struct RenderComponent {
     char assetPath[kMaxAssetPath]{};
 };
 
+enum class ColliderMotion : u32 {
+    Static = 0,
+    Dynamic = 1,
+    Kinematic = 2,
+};
+
 struct ColliderComponent {
     enum class Shape : u32 {
         Box = 0,
@@ -67,6 +73,17 @@ struct ColliderComponent {
     f32 radius = 0.5f;
     f32 height = 1.0f;
     bool trigger = false;
+
+    // Runtime physics-bridge settings. A Static collider follows the entity
+    // transform; Dynamic and Kinematic colliders are driven by PhysicsWorld.
+    // physicsBody is filled by the bridge (invalid until the body exists).
+    ColliderMotion motion = ColliderMotion::Static;
+    f32 mass = 0.0f; // 0 derives the mass from the shape volume
+    f32 friction = 0.5f;
+    f32 restitution = 0.0f;
+    u32 layer = 1u;
+    u32 mask = 0xFFFFFFFFu;
+    u32 physicsBody = 0xFFFFFFFFu;
 };
 
 struct LightComponent {
