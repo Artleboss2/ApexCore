@@ -1335,7 +1335,23 @@ void testCodePanel()
     core.setBuildCommand("");
     check(!core.buildActiveCode() && !core.lastBuildOk(), "core build without command fails");
 
-    removeTempDir(dir, {"main.cpp"});
+    // Creating a C++ file from the Code panel: writes the starter template,
+    // opens a C++ tab, refuses to overwrite and reports the language name.
+    EditorCore creator;
+    const std::string newCpp = join(dir, "nouveau.cpp");
+    const char *newSource = "int main() { return 0; }\n";
+    check(creator.createCodeFile(newCpp.c_str(), newSource), "core create cpp file");
+    check(creator.codeFileCount() == 1u && creator.activeCodeFile() != nullptr &&
+              creator.activeCodeFile()->language() == CodeBuffer::Language::Cpp &&
+              creator.activeCodeFile()->text() == newSource,
+          "core created cpp tab and language");
+    std::string newSaved;
+    check(readFile(newCpp, newSaved) && newSaved == newSource, "core created cpp on disk");
+    check(!creator.createCodeFile(newCpp.c_str(), newSource), "core create cpp refuses overwrite");
+    check(std::strcmp(CodeBuffer::languageName(CodeBuffer::Language::Cpp), "C++") == 0,
+          "code language name cpp");
+
+    removeTempDir(dir, {"main.cpp", "nouveau.cpp"});
 }
 
 void testAnimationPanel()
