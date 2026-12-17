@@ -176,6 +176,9 @@ struct Engine::Impl {
     physics::PhysicsWorld physicsWorld;
     physics::SceneBridge sceneBridge;
     bool physicsEnabled = false;
+    u32 terrainUploadedVersion = 0u;
+    u32 terrainBodyId = physics::kInvalidBody;
+    u32 terrainBodyVersion = 0u;
     script::ScriptBindings scriptBindings;
     script::ScriptHost scriptHost;
     bool scriptsEnabled = false;
@@ -267,6 +270,8 @@ bool Engine::init(const Config &config) noexcept
         } else if (std::strcmp(setting, "msaa4") == 0) {
             aa = backend::CpuRaster::AntiAliasing::Msaa4;
         }
+    } else if (cfg.antiAliasing <= 3u) {
+        aa = static_cast<backend::CpuRaster::AntiAliasing>(cfg.antiAliasing);
     }
     // Shadow configuration: Config fields, overridden by APEX_SHADOWS=0,
     // APEX_SHADOW_QUALITY=off|low|medium|high, APEX_SHADOW_RES=256..2048 and
@@ -603,8 +608,28 @@ bool Engine::run(Game &game) noexcept
             // loop; the game callback consumes it here.
             engine.world.beginStep();
             game.onFixedUpdate(*this, dt);
-            // 2. Physics: sync Collider entities into bodies, then step.
+            // 2. Physics: sync terrain and Collider entities into bodies, then step.
             if (engine.physicsEnabled) {
+                if (engine.world.hasTerrain()) {
+                    const terrain::Terrain &t = engine.world.terrain();
+                    if (engine.terrainBodyId == physics::kInvalidBody ||
+                        engine.terrainBodyVersion != t.version()) {
+                        if (engine.terrainBodyId != physics::kInvalidBody) {
+                            engine.physicsWorld.removeBody(engine.terrainBodyId);
+                        }
+                        physics::BodyDesc desc;
+                        desc.type = physics::BodyType::Static;
+                        desc.shape = physics::Shape::heightfield(t.resolution(), t.size(),
+                                                                 t.heights());
+                        desc.position = t.origin();
+                        desc.friction = 0.85f;
+                        engine.terrainBodyId = engine.physicsWorld.addBody(desc);
+                        engine.terrainBodyVersion = t.version();
+                    }
+                } else if (engine.terrainBodyId != physics::kInvalidBody) {
+                    engine.physicsWorld.removeBody(engine.terrainBodyId);
+                    engine.terrainBodyId = physics::kInvalidBody;
+                }
                 engine.sceneBridge.syncBodies(engine.world, engine.physicsWorld);
                 engine.physicsWorld.step(dt);
             }
@@ -721,6 +746,13 @@ bool Engine::run(Game &game) noexcept
                             color = packColor(part->baseColor);
                             material = renderer::Material{part->roughness, part->metallic,
                                                           part->emissive};
+                            material.alphaMode = part->alphaMode;
+                            material.alphaCutoff = part->alphaCutoff;
+                            material.opacity = part->opacity;
+                            material.doubleSided = part->doubleSided;
+                            material.emissiveIntensity = part->emissiveIntensity;
+                            material.uvScale = part->uvScale;
+                            material.preset = part->preset;
                             doubleSided = part->doubleSided;
                         }
                     }
@@ -733,33 +765,113 @@ bool Engine::run(Game &game) noexcept
             }
             if (assetToken != 0u) {
                 const u32 partCount = engine.runtimeAssets.partCountForToken(assetToken);
-                for (u32 p = 0u; p < partCount; ++p) {
+                u32 p = 0u;
+                while (p < partCount) {
                     const assets::RuntimeDrawPart *part =
                         engine.runtimeAssets.partAt(assetToken, p);
                     if (part == nullptr) {
+                        ++p;
                         continue;
                     }
-                    const renderer::Material material{part->roughness, part->metallic,
-                                                      part->emissive};
-                    engine.renderer.drawImported(
-                        part->firstVertex, part->firstIndex, part->indexCount, part->texture,
-                        packColor(part->baseColor), model, viewProjection, material,
-                        part->doubleSided);
+                    renderer::LodRange lods[4]{};
+                    u32 lodCount = part->lodCount > 0u ? part->lodCount : 1u;
+                    if (lodCount > 4u) {
+                        lodCount = 4u;
+                    }
+                    u32 built = 0u;
+                    for (u32 l = 0u; l < lodCount; ++l) {
+                        const assets::RuntimeDrawPart *lodPart =
+                            engine.runtimeAssets.partAt(assetToken, p + l);
+                        if (lodPart == nullptr || lodPart->lodGroup != part->lodGroup) {
+                            break;
+                        }
+                        lods[built].firstVertex = lodPart->firstVertex;
+                        lods[built].firstIndex = lodPart->firstIndex;
+                        lods[built].indexCount = lodPart->indexCount;
+                        lods[built].boundsMin = lodPart->boundsMin;
+                        lods[built].boundsMax = lodPart->boundsMax;
+                        ++built;
+                    }
+                    if (built == 0u) {
+                        ++p;
+                        continue;
+                    }
+                    renderer::Material material{part->roughness, part->metallic,
+                                                part->emissive};
+                    material.alphaMode = part->alphaMode;
+                    material.alphaCutoff = part->alphaCutoff;
+                    material.opacity = part->opacity;
+                    material.doubleSided = part->doubleSided;
+                    material.emissiveIntensity = part->emissiveIntensity;
+                    material.uvScale = part->uvScale;
+                    material.preset = part->preset;
+                    engine.renderer.drawImportedLod(lods, built, part->texture,
+                                                    packColor(part->baseColor), model,
+                                                    viewProjection, material,
+                                                    part->doubleSided);
+                    p += built;
                 }
                 continue;
             }
             if (assetPath[0] != '\0') {
                 continue;
             }
-            const renderer::Material material{engine.world.roughnessAt(i),
-                                              engine.world.metallicAt(i),
-                                              engine.world.emissiveAt(i)};
+            renderer::Material material{engine.world.roughnessAt(i),
+                                        engine.world.metallicAt(i),
+                                        engine.world.emissiveAt(i)};
+            if (const scene::RenderComponent *rc =
+                    engine.world.getComponent<scene::RenderComponent>(engine.world.entityAt(i))) {
+                material.alphaMode = rc->alphaMode;
+                material.alphaCutoff = rc->alphaCutoff;
+                material.opacity = rc->opacity;
+                material.doubleSided = rc->doubleSided;
+                material.emissiveIntensity = rc->emissiveIntensity;
+                material.uvScale = rc->uvScale;
+                material.preset = rc->preset;
+            }
             engine.renderer.draw(engine.geometry, engine.world.meshAt(i),
                                  engine.world.textureAt(i), engine.world.colorAt(i), model,
                                  viewProjection, Vec2(repeat, repeat), meters, material);
         }
         // Bezier patches: cull, sync the cache, submit one draw per patch.
         engine.patches.submit(engine.renderer, viewProjection, engine.camera.position());
+        // Terrain: upload the chunk mesh only after an edit, select chunk LODs
+        // from the camera distance and draw the active range of every chunk.
+        if (engine.world.hasTerrain()) {
+            terrain::Terrain &t = engine.world.terrain();
+            if (engine.terrainUploadedVersion != t.version()) {
+                const terrain::TerrainMesh &mesh = t.mesh();
+                if (mesh.vertices.size() <= engine.geometry.terrainVertexCapacity &&
+                    mesh.indices.size() <= engine.geometry.terrainIndexCapacity) {
+                    std::memcpy(engine.geometry.vertices + engine.geometry.terrainVertexBase,
+                                mesh.vertices.data(),
+                                mesh.vertices.size() * sizeof(renderer::Vertex));
+                    std::memcpy(engine.geometry.indices + engine.geometry.terrainIndexBase,
+                                mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+                    engine.geometry.terrainVertexCount = static_cast<u32>(mesh.vertices.size());
+                    engine.geometry.terrainIndexCount = static_cast<u32>(mesh.indices.size());
+                }
+                engine.terrainUploadedVersion = t.version();
+            }
+            t.updateLod(engine.camera.position(), 4.0f);
+            renderer::Material terrainMaterial;
+            terrainMaterial.roughness = 0.85f;
+            terrainMaterial.metallic = 0.0f;
+            const Mat4 identity = Mat4::identity();
+            const u32 color = packColor(Vec3(1.0f, 1.0f, 1.0f));
+            const u32 chunkCount = t.activeChunkCount();
+            for (u32 ci = 0u; ci < chunkCount; ++ci) {
+                const terrain::TerrainChunk *chunk = t.activeChunk(ci);
+                if (chunk == nullptr || chunk->active.indexCount == 0u) {
+                    continue;
+                }
+                engine.renderer.drawImported(
+                    engine.geometry.terrainVertexBase + chunk->active.firstVertex,
+                    engine.geometry.terrainIndexBase + chunk->active.firstIndex,
+                    chunk->active.indexCount, static_cast<u32>(t.material()), color, identity,
+                    viewProjection, terrainMaterial, false);
+            }
+        }
 
         engine.renderer.end();
         const auto profileRasterStart = std::chrono::steady_clock::now();
@@ -769,8 +881,12 @@ bool Engine::run(Game &game) noexcept
         renderer::LightBuffer lightBuffer;
         engine.world.buildLightBuffer(engine.camera.position(), lightBuffer);
         bool rendered = false;
-        if (engine.gpuActive && engine.runtimeAssets.hasRenderableAssets()) {
-            std::printf("[Renderbud] runtime assets: CPU rasterizer path active\n");
+        const bool runtimeTexturesActive = engine.runtimeAssets.texturePages().count() > 0u;
+        const bool importedOnGpu = engine.gpu != nullptr && engine.gpu->supportsImportedMeshes;
+        if (engine.gpuActive &&
+            (engine.world.hasTerrain() || runtimeTexturesActive ||
+             (engine.runtimeAssets.hasRenderableAssets() && !importedOnGpu))) {
+            std::printf("[Renderbud] terrain/runtime assets: CPU rasterizer path active\n");
             engine.gpuActive = false;
             if (engine.gpu->destroy != nullptr) {
                 engine.gpu->destroy();
@@ -840,6 +956,18 @@ bool Engine::run(Game &game) noexcept
                             static_cast<unsigned long long>(benchPixels),
                             engine.config.renderWidth, engine.config.renderHeight,
                             static_cast<unsigned>(engine.raster.workerCount() + 1u));
+                const renderer::RenderStats rs = engine.renderer.stats();
+                std::printf("[render] draws %u -> %u | instances %u | batches %u | "
+                            "culledBoxes %u | lod %u/%u/%u/%u\n",
+                            static_cast<unsigned>(rs.drawsSubmitted),
+                            static_cast<unsigned>(rs.drawCalls),
+                            static_cast<unsigned>(rs.instances),
+                            static_cast<unsigned>(rs.batches),
+                            static_cast<unsigned>(rs.culledBoxes),
+                            static_cast<unsigned>(rs.lodSelected[0]),
+                            static_cast<unsigned>(rs.lodSelected[1]),
+                            static_cast<unsigned>(rs.lodSelected[2]),
+                            static_cast<unsigned>(rs.lodSelected[3]));
                 std::fflush(stdout);
                 engine.window.requestClose();
             }
@@ -1224,6 +1352,11 @@ u32 Engine::fps() const noexcept
 f32 Engine::frameMs() const noexcept
 {
     return impl_ != nullptr ? impl_->stats.frameMs() : 0.0f;
+}
+
+renderer::RenderStats Engine::renderStats() const noexcept
+{
+    return impl_ != nullptr ? impl_->renderer.stats() : renderer::RenderStats{};
 }
 
 void Engine::fillRect(i32 x, i32 y, i32 width, i32 height, Vec3 color) noexcept
