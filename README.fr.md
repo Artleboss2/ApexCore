@@ -247,7 +247,7 @@ simplement rien. Détails : [models/README.md](models/README.md).
 ## Installateurs
 
 Sous Windows, `packaging/installer/build_installer.sh` construit
-`build/Renderbud-Setup.exe` (8,1 Mo). C'est un installateur écrit à la main, sans
+`build/Renderbud-Setup.exe` (12 Mo, `apex` inclus). C'est un installateur écrit à la main, sans
 Inno Setup ni NSIS :
 
 - les programmes voyagent **dans l'exécutable**, compressés par un LZ77 maison
@@ -338,6 +338,84 @@ APEX_AA=msaa4 ./build/ApexDrive.exe                                             
 
 Le moteur rend 60 frames, écrit `frame.bmp` (24 bits) et quitte : aucun clic ni
 frappe n'est nécessaire.
+
+## CLI, templates et packaging
+
+`apex` est l'outil en ligne de commande du moteur (`./build/apex` sous Linux et
+macOS, `build\apex.exe` sous Windows). Chaque commande accepte `--help` et
+`--json`. Codes de sortie : `0` succès, `1` échec de la commande, `2` erreur
+d'utilisation (commande ou option inconnue, argument manquant).
+
+| Commande | Rôle |
+| --- | --- |
+| `apex new <nom> [--template 2d\|3d\|empty]` | crée un projet depuis un template (2d par défaut) |
+| `apex build [projet] [--release\|--debug] [--clean]` | cuit les assets s'il y en a et compile le projet |
+| `apex run [projet] -- [args]` | lance le jeu compilé |
+| `apex cook [dir]` | cuisson incrémentale des assets (PNG/TGA/QOI, WAV, glTF) |
+| `apex check [projet] [--scenes\|--assets\|--scripts]` | valide scènes, assets et scripts sans fenêtre |
+| `apex bench [projet] [--frames N] [--baseline fichier]` | mesure le temps de frame hors écran et compare une baseline |
+| `apex shot [projet] <sortie.bmp\|png>` | capture une image du jeu ou d'une scène |
+| `apex package` | construit les paquets de distribution de l'OS courant |
+
+Parcours complet, mesuré sur ce poste Linux/WSL : `new` puis `build` puis `run`
+d'un template prend environ 2 minutes, dont l'essentiel en compilation du moteur
+(la limite est de 5 minutes).
+
+```sh
+./build/apex new monjeu --template 2d
+./build/apex build monjeu
+./build/apex run monjeu
+./build/apex check monjeu
+./build/apex shot monjeu capture.png
+./build/apex bench monjeu --frames 200
+```
+
+Les trois templates sont dans `templates/` et contiennent chacun `CMakeLists.txt`,
+`main.cpp`, `scene.apex`, `apex.project` et `README.md` :
+
+- **2d** : scène `.apex` v2, sprite joueur, caméra orthographique, contrôles
+  A/D + Espace, pièce à collecter et HUD ;
+- **3d** : scène `.apex` v2 avec lumière directionnelle, caméra perspective,
+  joueur avec gravité/saut simple, pièce à collecter et HUD ;
+- **empty** : la boucle, la fenêtre et un cube qui tourne.
+
+`apex new --verify` compile le projet juste après la copie. Le template utilise
+le moteur par `add_subdirectory` ; `apex build` transmet `-DAPEX_ROOT=<dépôt>`.
+Pour un build manuel :
+
+```sh
+cmake -S monjeu -B monjeu/build -G Ninja -DAPEX_ROOT="$PWD" -DCMAKE_BUILD_TYPE=Release
+cmake --build monjeu/build
+```
+
+`apex shot <scene.apex> <sortie.png>` rend une scène seule avec le lecteur de
+scène intégré ; `apex shot [projet] <sortie.png>` capture le jeu du projet. Les
+images `.png` sont écrites sans dépendance (flux zlib stocké) et les `.bmp`
+directement par le moteur. `apex bench` lance le jeu hors écran avec
+`APEX_BENCH`, lit la ligne `[bench]` et accepte un fichier baseline (nombre en
+ms, ligne `[bench]` ou JSON `totalMs`) ; une régression au-delà de `--tolerance`
+(20 % par défaut) sort en code 1. `apex build` cuit automatiquement le dossier
+`assets/` du projet s'il existe.
+
+`apex package` construit les paquets de l'hôte à partir du build CMake :
+
+| OS | Paquets | Détail |
+| --- | --- | --- |
+| Windows | ZIP + `Renderbud-Setup.exe` | `cpack -G ZIP` puis `packaging/installer/build_installer.sh` (Git Bash/MSYS2 requis) |
+| Linux | DEB + TGZ | `cpack -G DEB` et `cpack -G TGZ` |
+| macOS | ZIP + DMG | `cpack -G ZIP`, `cmake --install` puis `hdiutil create` |
+
+Options : `--build-dir`, `--out`, `--no-build`, `--zip`, `--installer`, `--deb`,
+`--tgz`, `--dmg`. Sans option, tous les paquets de l'OS sont construits après
+compilation. L'arbre installé contient `bin/apex` et
+`share/Renderbud/templates` ; l'installateur Windows emballe aussi `apex.exe`.
+
+Tests : `ApexToolsCheck` couvre l'analyseur d'arguments, l'aide, les codes de
+sortie, `--json`, les templates et `apex new`/`apex check` (60 règles).
+`packaging/test_cli.sh [chemin/apex] [templates...]` exécute le parcours
+`new` → `build` → `run` hors écran → `check` sur le ou les templates demandés
+et vérifie que chaque parcours reste sous 5 minutes ; il fonctionne sous Linux,
+macOS et Windows (Git Bash/MSYS2).
 
 ## Le moteur de rendu maison
 
