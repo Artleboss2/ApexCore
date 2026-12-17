@@ -606,6 +606,17 @@ struct Span {
     f32 normalStrength = 0.0f;
     f32 tangentSign = 1.0f;
     bool normalMap = false;
+    // Extended material state (alpha modes, presets, double-sided).
+    u32 alphaMode = 0;
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    u32 preset = 0;
+    f32 animTime = 0.0f;
+    bool doubleSided = false;
+    f32 uvOffsetX = 0.0f;
+    f32 uvOffsetY = 0.0f;
+    f32 normalOffsetX = 0.0f;
+    f32 normalOffsetY = 0.0f;
     const renderer::LightBuffer *lights = nullptr;
     const ShadowFrame *shadow = nullptr;
     const MipLevel *normalMips = nullptr;
@@ -656,12 +667,13 @@ struct Span {
 // so the interpolants stay in registers and the loop does not spill 272 floats
 // to the stack on every pixel.
 inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f32 ru,
-                           f32 rv, f32 &outR, f32 &outG, f32 &outB) noexcept
+                           f32 rv, f32 &outR, f32 &outG, f32 &outB, f32 offU = 0.0f,
+                           f32 offV = 0.0f) noexcept
 {
     // Per-pixel UV derivatives: uv = (u/w) / (1/w), so the divided coordinate
     // needs the w term in its derivative.
-    const f32 uvU = ru * viewDepth;
-    const f32 uvV = rv * viewDepth;
+    const f32 uvU = ru * viewDepth + offU;
+    const f32 uvV = rv * viewDepth + offV;
 #if defined(__SSE2__)
     // Footprint vector in mip-0 texels per screen step:
     // lanes (du/dx, dv/dx, du/dy, dv/dy). The two triangle vectors are
@@ -799,7 +811,37 @@ inline void sampleMipChain(const Span &s, const MipLevel *mips, f32 viewDepth, f
 inline void sampleFiltered(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 &outR,
                            f32 &outG, f32 &outB) noexcept
 {
-    sampleMipChain(s, s.mips, viewDepth, ru, rv, outR, outG, outB);
+    sampleMipChain(s, s.mips, viewDepth, ru, rv, outR, outG, outB, s.uvOffsetX,
+                   s.uvOffsetY);
+}
+
+// Bilinear alpha lookup on the base mip of the current page. Alpha is linear
+// data, so it is not sRGB-decoded; the same wrap mask and UV offset as the
+// colour sample are used.
+inline f32 sampleAlpha(const Span &s, f32 viewDepth, f32 ru, f32 rv) noexcept
+{
+    if (s.mips == nullptr || s.mipCount == 0u) {
+        return 1.0f;
+    }
+    const MipLevel &m = s.mips[0];
+    const f32 u = ru * viewDepth + s.uvOffsetX;
+    const f32 v = rv * viewDepth + s.uvOffsetY;
+    const f32 tU = (u + 256.0f) * m.ts - 0.5f;
+    const f32 tV = (v + 256.0f) * m.ts - 0.5f;
+    const i32 ix = static_cast<i32>(std::floor(tU));
+    const i32 iy = static_cast<i32>(std::floor(tV));
+    const f32 fx = tU - static_cast<f32>(ix);
+    const f32 fy = tV - static_cast<f32>(iy);
+    const u32 x0 = static_cast<u32>(ix) & m.mask;
+    const u32 y0 = static_cast<u32>(iy) & m.mask;
+    const u32 x1 = (x0 + 1u) & m.mask;
+    const u32 y1 = (y0 + 1u) & m.mask;
+    auto at = [&](u32 x, u32 y) noexcept -> f32 {
+        return m.base[static_cast<usize>(y) * m.rowStride + x * 4u + 3u];
+    };
+    const f32 top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+    const f32 bot = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+    return top + (bot - top) * fy;
 }
 
 // ---- Quad texture filtering ------------------------------------------------
@@ -1403,13 +1445,29 @@ inline void shadePbr(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 inNx, f32
         nz = 0.0f;
     }
 
+    // Double-sided materials shade back faces with the normal flipped toward
+    // the eye, so both sides of a leaf or a glass pane receive the same light.
+    if (s.doubleSided) {
+        const Vec3 toEye = normalize(s.camera - Vec3(px, py, pz));
+        if (nx * toEye.x + ny * toEye.y + nz * toEye.z < 0.0f) {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+        }
+    }
+
     // Geometric normal for the shadow bias: it stays smooth on curved faces
     // and excludes the normal-map detail that must not drive self-shadowing.
     const f32 gnx = nx;
     const f32 gny = ny;
     const f32 gnz = nz;
 
-    const Vec3 albedo(s.base.x * tr, s.base.y * tg, s.base.z * tb);
+    Vec3 albedo(s.base.x * tr, s.base.y * tg, s.base.z * tb);
+    if (s.preset == static_cast<u32>(renderer::MaterialPreset::Foliage)) {
+        // Deterministic colour variation from the world position.
+        const f32 variation = 0.85f + 0.30f * (0.5f + 0.5f * std::sin(px * 3.1f + py * 2.3f + pz * 1.7f));
+        albedo = albedo * variation;
+    }
     const f32 metallic = clampf(s.metallic, 0.0f, 1.0f);
     const f32 rough = clampf(s.roughness, 0.045f, 1.0f);
     if (s.debugView == 3u) {  // Albedo
@@ -1429,7 +1487,8 @@ inline void shadePbr(const Span &s, f32 viewDepth, f32 ru, f32 rv, f32 inNx, f32
         f32 mr = 0.0f;
         f32 mg = 0.0f;
         f32 mb = 1.0f;
-        sampleMipChain(s, s.normalMips, viewDepth, ru, rv, mr, mg, mb);
+        sampleMipChain(s, s.normalMips, viewDepth, ru, rv, mr, mg, mb, s.normalOffsetX,
+                       s.normalOffsetY);
         // Tangent frame: Gram-Schmidt orthogonalisation, fallback for poles.
         f32 tx = inTx;
         f32 ty = inTy;
@@ -2178,32 +2237,52 @@ inline void rasterizeSegmentScalar(const Span &s, i32 y, i32 x0, i32 x1,
         }
         const f32 depth = biased <= 0.0f ? 0.0f : biased;
         if (depth < depthRow[x]) {
-            f32 tr;
-            f32 tg;
-            f32 tb;
-            sampleFiltered(s, viewDepth, p.u, p.v, tr, tg, tb);
-            f32 rr;
-            f32 gg;
-            f32 bb;
-            shadePbr(s, viewDepth, p.u, p.v, p.nx * viewDepth, p.ny * viewDepth,
-                     p.nz * viewDepth, p.tx * viewDepth, p.ty * viewDepth,
-                     p.tz * viewDepth, p.wx * viewDepth, p.wy * viewDepth,
-                     p.wz * viewDepth, tr, tg, tb, rr, gg, bb);
-            if (s.debugView <= 2u) {
-                f32 fog = s.fogT;
-                if (s.fogVaries) {
-                    fog = clampf((viewDepth - 70.0f) * (1.0f / 130.0f), 0.0f, 0.85f);
-                }
-                if (fog > 0.0f) {
-                    rr = lerp(rr, s.skyLinear.x, fog);
-                    gg = lerp(gg, s.skyLinear.y, fog);
-                    bb = lerp(bb, s.skyLinear.z, fog);
+            f32 alpha = 1.0f;
+            bool keep = true;
+            if (s.alphaMode == 1u || s.alphaMode == 2u) {
+                alpha = sampleAlpha(s, viewDepth, p.u, p.v) * s.opacity;
+                if (s.alphaMode == 1u && alpha < s.alphaCutoff) {
+                    keep = false;
                 }
             }
-            rowR[x] = rr;
-            rowG[x] = gg;
-            rowB[x] = bb;
-            depthRow[x] = depth;
+            if (keep) {
+                f32 tr;
+                f32 tg;
+                f32 tb;
+                sampleFiltered(s, viewDepth, p.u, p.v, tr, tg, tb);
+                f32 rr;
+                f32 gg;
+                f32 bb;
+                shadePbr(s, viewDepth, p.u, p.v, p.nx * viewDepth, p.ny * viewDepth,
+                         p.nz * viewDepth, p.tx * viewDepth, p.ty * viewDepth,
+                         p.tz * viewDepth, p.wx * viewDepth, p.wy * viewDepth,
+                         p.wz * viewDepth, tr, tg, tb, rr, gg, bb);
+                if (s.debugView <= 2u) {
+                    f32 fog = s.fogT;
+                    if (s.fogVaries) {
+                        fog = clampf((viewDepth - 70.0f) * (1.0f / 130.0f), 0.0f, 0.85f);
+                    }
+                    if (fog > 0.0f) {
+                        rr = lerp(rr, s.skyLinear.x, fog);
+                        gg = lerp(gg, s.skyLinear.y, fog);
+                        bb = lerp(bb, s.skyLinear.z, fog);
+                    }
+                }
+                if (s.alphaMode == 2u) {
+                    if (alpha > 0.0f) {
+                        const f32 inv = 1.0f - alpha;
+                        rowR[x] = rr * alpha + rowR[x] * inv;
+                        rowG[x] = gg * alpha + rowG[x] * inv;
+                        rowB[x] = bb * alpha + rowB[x] * inv;
+                        depthRow[x] = depth;
+                    }
+                } else {
+                    rowR[x] = rr;
+                    rowG[x] = gg;
+                    rowB[x] = bb;
+                    depthRow[x] = depth;
+                }
+            }
         }
         spanInterpStepX(p, s);
     }
@@ -2620,6 +2699,13 @@ inline u32 rasterizeSpan(const Span &s) noexcept
                 } else {
                     shade = depth < depthRow[x];
                 }
+                f32 alpha = 1.0f;
+                if (shade && (s.alphaMode == 1u || s.alphaMode == 2u)) {
+                    alpha = sampleAlpha(s, viewDepth, ru, rv) * s.opacity;
+                    if (s.alphaMode == 1u && alpha < s.alphaCutoff) {
+                        shade = false;
+                    }
+                }
                 if (shade) {
                     f32 tr;
                     f32 tg;
@@ -2686,6 +2772,17 @@ inline u32 rasterizeSpan(const Span &s) noexcept
                             }
                         }
                         ++pixels;
+                    } else if (s.alphaMode == 2u) {
+                        // Sorted back-to-front blend. The depth write marks the
+                        // pixel as touched for the resolve pass; a fully
+                        // transparent fragment writes nothing.
+                        if (alpha > 0.0f) {
+                            const f32 inv = 1.0f - alpha;
+                            rowR[x] = rr * alpha + rowR[x] * inv;
+                            rowG[x] = gg * alpha + rowG[x] * inv;
+                            rowB[x] = bb * alpha + rowB[x] * inv;
+                            depthRow[x] = depth;
+                        }
                     } else {
                         rowR[x] = rr;
                         rowG[x] = gg;
@@ -3436,6 +3533,7 @@ CpuRaster::~CpuRaster()
 {
     shutdown();
     std::free(preparedDraws_);
+    std::free(expandedCommands_);
     for (u32 s = 0; s <= kMaxWorkers; ++s) {
         std::free(slotTris_[s]);
         std::free(slotBinEntries_[s]);
@@ -3536,9 +3634,68 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
         lutDirty_ = false;
     }
 
+    // Expand batched instanced commands into one command per instance. The
+    // software rasterizer has no hardware instancing unit, so this is the CPU
+    // equivalent of the GPU backend's per-instance draw loop.
+    const renderer::RenderCommand *effectiveCommands = commands;
+    u32 effectiveCount = count;
+    bool hasInstances = false;
+    for (u32 i = 0u; i < count; ++i) {
+        const renderer::RenderCommand &c = commands[i];
+        if (static_cast<renderer::CommandType>(c.type) == renderer::CommandType::DrawIndexed &&
+            c.instanceCount > 1u && c.instances != nullptr) {
+            hasInstances = true;
+            break;
+        }
+    }
+    if (hasInstances) {
+        u32 total = 0u;
+        for (u32 i = 0u; i < count; ++i) {
+            const renderer::RenderCommand &c = commands[i];
+            if (static_cast<renderer::CommandType>(c.type) == renderer::CommandType::DrawIndexed &&
+                c.instanceCount > 1u && c.instances != nullptr) {
+                total += c.instanceCount;
+            } else {
+                ++total;
+            }
+        }
+        if (total > expandedCap_) {
+            u32 newCap = expandedCap_ == 0u ? 256u : expandedCap_;
+            while (newCap < total) {
+                newCap *= 2u;
+            }
+            renderer::RenderCommand *grown = static_cast<renderer::RenderCommand *>(
+                std::realloc(expandedCommands_, static_cast<usize>(newCap) * sizeof(renderer::RenderCommand)));
+            if (grown == nullptr) {
+                return;
+            }
+            expandedCommands_ = grown;
+            expandedCap_ = newCap;
+        }
+        u32 out = 0u;
+        for (u32 i = 0u; i < count; ++i) {
+            renderer::RenderCommand c = commands[i];
+            if (static_cast<renderer::CommandType>(c.type) == renderer::CommandType::DrawIndexed &&
+                c.instanceCount > 1u && c.instances != nullptr) {
+                for (u32 inst = 0u; inst < c.instanceCount; ++inst) {
+                    renderer::RenderCommand copy = c;
+                    std::memcpy(copy.mvp, c.instances[inst].mvp, sizeof(copy.mvp));
+                    std::memcpy(copy.model, c.instances[inst].model, sizeof(copy.model));
+                    copy.instanceCount = 1u;
+                    copy.instances = nullptr;
+                    expandedCommands_[out++] = copy;
+                }
+            } else {
+                expandedCommands_[out++] = c;
+            }
+        }
+        effectiveCommands = expandedCommands_;
+        effectiveCount = out;
+    }
+
     Job job;
-    job.commands = commands;
-    job.count = count;
+    job.commands = effectiveCommands;
+    job.count = effectiveCount;
     job.target = target;
     job.colorTarget = msaa ? nullptr : target;
     job.fxaaPix = fxaaPix_;
@@ -3693,7 +3850,9 @@ void CpuRaster::execute(const renderer::RenderCommand *commands, u32 count, u32 
     // tiled geometry pass and the band fallback; the shadow pass still sees
     // every command so shadows do not change.
     job.culledDraws = nullptr;
-    if (occlusionEnabled_) {
+    // Small scenes gain nothing from the Hi-Z pass and pay its fixed cost
+    // every frame: skip it below 48 draw commands.
+    if (occlusionEnabled_ && job.count > 48u) {
         occlusionCuller_.cull(job.commands, job.count, geometry, view, width_, height_);
         if (occlusionCuller_.boxCount() == job.count) {
             job.culledDraws = occlusionCuller_.culled();
@@ -4318,9 +4477,9 @@ void CpuRaster::clearRect(const Job &job, i32 x0, i32 x1, i32 y0, i32 y1) noexce
                 clearDepth(x);
             }
         }
-        // Bloom reads the HDR colour buffer for every pixel, including the sky:
-        // fill untouched pixels with the clear colour here.
-        if (job.samples == 1u && job.bloomActive && job.color != nullptr) {
+        // The HDR colour buffer starts at the clear colour for every pixel:
+        // bloom reads it and alpha blending composites over it.
+        if (job.samples == 1u && job.color != nullptr) {
             const usize plane = static_cast<usize>(job.width) * job.height;
             f32 *cr = job.color + rowBase;
             f32 *cg = cr + plane;
@@ -4402,9 +4561,18 @@ void CpuRaster::prepareDraw(const Job &job, const renderer::RenderCommand &comma
                         decodeSrgb((command.color >> 8) & 0xFFu),
                         decodeSrgb(command.color & 0xFFu));
     surface.camera = job.camera;
-    surface.emissive = Vec3(command.emissiveR, command.emissiveG, command.emissiveB);
+    const f32 emissiveScale = command.emissiveIntensity > 0.0f ? command.emissiveIntensity : 0.0f;
+    surface.emissive = Vec3(command.emissiveR, command.emissiveG, command.emissiveB) * emissiveScale;
     surface.roughness = command.roughness;
     surface.metallic = command.metallic;
+    surface.alphaMode = command.alphaMode;
+    surface.alphaCutoff = command.alphaCutoff;
+    surface.opacity = command.opacity;
+    surface.preset = command.preset;
+    surface.animTime = command.animTime;
+    surface.doubleSided = (command.flags & renderer::kRenderDoubleSided) != 0u;
+    draw.blend = command.alphaMode == static_cast<u32>(renderer::AlphaMode::Blend);
+    draw.mask = command.alphaMode == static_cast<u32>(renderer::AlphaMode::Mask);
     const bool imported = (command.flags & renderer::kRenderImportedMesh) != 0u;
     const bool runtimeRequested = (command.flags & renderer::kRenderRuntimeTexture) != 0u;
     const u32 builtinTex = command.texture < renderer::kTextureCount ? command.texture : 0u;
@@ -4416,6 +4584,9 @@ void CpuRaster::prepareDraw(const Job &job, const renderer::RenderCommand &comma
     }();
     surface.normalStrength =
         (!imported && normalMapsEnabled) ? renderer::materialNormalStrength(texId) : 0.0f;
+    if (command.preset == static_cast<u32>(renderer::MaterialPreset::Water) && normalMapsEnabled) {
+        surface.normalStrength = 1.0f;
+    }
     surface.uvMeters = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
     surface.mipBias = imported ? 0.0f : renderer::materialMipBias(texId);
     // Per-material polygon offset, carried by the command. APEX_NOBIAS=1 turns
@@ -4433,12 +4604,19 @@ void CpuRaster::prepareDraw(const Job &job, const renderer::RenderCommand &comma
     if (imported) {
         draw.cull = cullEnabled && (command.flags & renderer::kRenderDoubleSided) == 0u;
     } else {
-        draw.cull = cullEnabled && command.firstVertex == 0u &&
+        draw.cull = cullEnabled && (command.flags & renderer::kRenderDoubleSided) == 0u &&
+                    command.firstVertex == 0u &&
                     closedSolid(static_cast<renderer::MeshId>(command.mesh));
     }
     const Mat4 &model = *reinterpret_cast<const Mat4 *>(command.model);
     draw.affine = model.m[3] == 0.0f && model.m[7] == 0.0f && model.m[11] == 0.0f &&
                   model.m[15] == 1.0f;
+    {
+        const f32 dx = model.m[12] - job.camera.x;
+        const f32 dy = model.m[13] - job.camera.y;
+        const f32 dz = model.m[14] - job.camera.z;
+        draw.sortDepth = dx * dx + dy * dy + dz * dz;
+    }
     draw.texture = command.texture;
     draw.mipCount = renderer::kAtlasMipCount;
     draw.texelSize = 64.0f;
@@ -4465,6 +4643,18 @@ void CpuRaster::prepareDraw(const Job &job, const renderer::RenderCommand &comma
                 draw.mipCount = count;
                 draw.texelSize = rt.texelSize;
                 draw.lodOffsetBits = rt.lodOffsetBits;
+                if (rt.normalPixels != nullptr && normalMapsEnabled) {
+                    draw.normalMap = true;
+                    surface.normalStrength = 1.0f;
+                    for (u32 level = 0; level < count; ++level) {
+                        MipLevel &nmip = draw.normalMips[level];
+                        nmip.base = rt.normalPixels +
+                                    static_cast<usize>(rt.mipOffset[level]) * 4u;
+                        nmip.rowStride = rt.mipSize[level] * 4u;
+                        nmip.mask = rt.mipSize[level] - 1u;
+                        nmip.ts = static_cast<f32>(rt.mipSize[level]);
+                    }
+                }
                 runtimeResolved = true;
             }
         }
@@ -4771,6 +4961,7 @@ bool CpuRaster::buildTileBins(Job &job) noexcept
                 break;
             }
             prepareDraw(job, command, draw);
+            draw.drawIndex = ci;
             const u32 tris = command.indexCount / 3u;
             draw.triStart = totalTris;
             draw.triEnd = totalTris + tris;
@@ -4992,6 +5183,37 @@ bool CpuRaster::finalizeTileBins(Job &job) noexcept
                 binCursor_[t] += b - a;
             }
         }
+    }
+    // Deterministic blend order per tile: opaque draws keep submission order,
+    // then alpha-blended draws run back-to-front by model distance, with the
+    // command index and entry id as stable tie-breakers. std::sort allocates
+    // nothing, so the frame stays allocation-free.
+    for (u32 t = 0; t < tileCount_; ++t) {
+        const u32 a = binOffsets_[t];
+        const u32 b = binOffsets_[t + 1u];
+        if (b - a < 2u) {
+            continue;
+        }
+        std::sort(binEntries_ + a, binEntries_ + b, [&](u32 ea, u32 eb) noexcept {
+            const PreparedTriangle &pa = slotTris_[ea >> 28][ea & 0x0FFFFFFFu];
+            const PreparedTriangle &pb = slotTris_[eb >> 28][eb & 0x0FFFFFFFu];
+            const PreparedDraw &da = job.draws[pa.draw];
+            const PreparedDraw &db = job.draws[pb.draw];
+            if (da.blend != db.blend) {
+                return !da.blend;
+            }
+            if (da.blend) {
+                if (da.sortDepth != db.sortDepth) {
+                    return da.sortDepth > db.sortDepth;
+                }
+                if (da.drawIndex != db.drawIndex) {
+                    return da.drawIndex < db.drawIndex;
+                }
+            } else if (da.drawIndex != db.drawIndex) {
+                return da.drawIndex < db.drawIndex;
+            }
+            return ea < eb;
+        });
     }
     // Heaviest tiles first: the dynamic queue then hands the long tiles out at
     // the start and keeps the tail small. The processing order does not change
@@ -6262,7 +6484,8 @@ u64 CpuRaster::rasterizeTriangle(const ScreenVertex in[3], const PreparedDraw &d
     span.debugWire = debugView == static_cast<u32>(DebugView::Wireframe);
     span.debugOverdraw = debugView == static_cast<u32>(DebugView::Overdraw);
     span.overdraw = job.overdraw;
-    span.simd = simdQuads_;
+    span.simd = simdQuads_ && surface.alphaMode == 0u && surface.preset == 0u &&
+                !surface.doubleSided;
     const usize plane = static_cast<usize>(job.width) * job.height;
     span.colorR = job.color;
     span.colorG = job.color + plane;
@@ -6274,6 +6497,18 @@ u64 CpuRaster::rasterizeTriangle(const ScreenVertex in[3], const PreparedDraw &d
     span.roughness = surface.roughness;
     span.metallic = surface.metallic;
     span.normalStrength = surface.normalStrength;
+    span.alphaMode = surface.alphaMode;
+    span.alphaCutoff = surface.alphaCutoff;
+    span.opacity = surface.opacity;
+    span.preset = surface.preset;
+    span.animTime = surface.animTime;
+    span.doubleSided = surface.doubleSided;
+    if (surface.preset == static_cast<u32>(renderer::MaterialPreset::Water)) {
+        span.uvOffsetX = surface.animTime * 0.05f;
+        span.uvOffsetY = surface.animTime * 0.08f;
+        span.normalOffsetX = -surface.animTime * 0.11f;
+        span.normalOffsetY = surface.animTime * 0.04f;
+    }
     span.tangentSign = v[0]->tangentSign;
     span.lights = job.lights;
     span.shadow = job.shadow;
