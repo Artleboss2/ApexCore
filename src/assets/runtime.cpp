@@ -662,6 +662,84 @@ bool RuntimeAssets::reload(const char *path, AssetError *error) noexcept
     return false;
 }
 
+namespace {
+
+const char *baseNameOf(const char *path) noexcept
+{
+    if (path == nullptr) {
+        return "";
+    }
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
+bool sameFileName(const std::string &a, const char *b) noexcept
+{
+    const char *baseA = baseNameOf(a.c_str());
+    const char *baseB = baseNameOf(b);
+    while (*baseA != '\0' && *baseB != '\0') {
+        char ca = *baseA;
+        char cb = *baseB;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) {
+            return false;
+        }
+        ++baseA;
+        ++baseB;
+    }
+    return *baseA == '\0' && *baseB == '\0';
+}
+
+} // namespace
+
+u32 RuntimeAssets::reloadProduct(const char *productPath, AssetError *error) noexcept
+{
+    clearAssetError(error);
+    if (productPath == nullptr || productPath[0] == '\0') {
+        return 0u;
+    }
+    u32 reloaded = 0u;
+    for (u32 i = 0u; i < kMaxRuntimeModels; ++i) {
+        ModelSlot &slot = models_[i];
+        if (!slot.alive || slot.path.empty()) {
+            continue;
+        }
+        if (slot.path == productPath || sameFileName(slot.path, productPath)) {
+            RuntimeModelHandle handle;
+            handle.index = i;
+            handle.generation = slot.generation;
+            if (reloadModel(handle, error)) {
+                ++reloaded;
+            } else {
+                return reloaded;
+            }
+        }
+    }
+    for (u32 i = 0u; i < kMaxRuntimeTextures; ++i) {
+        TextureSlot &slot = textures_[i];
+        if (!slot.alive || slot.modelOwned || slot.path.empty()) {
+            continue;
+        }
+        if (slot.path == productPath || sameFileName(slot.path, productPath)) {
+            RuntimeTextureHandle handle;
+            handle.index = i;
+            handle.generation = slot.generation;
+            if (reloadTexture(handle, error)) {
+                ++reloaded;
+            } else {
+                return reloaded;
+            }
+        }
+    }
+    return reloaded;
+}
+
 bool RuntimeAssets::addRefModel(RuntimeModelHandle handle) noexcept
 {
     if (!validModelSlot(handle)) {
