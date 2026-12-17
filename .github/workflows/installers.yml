@@ -33,11 +33,14 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
+      - name: CTest
+        run: ctest --test-dir build --output-on-failure
+
       - name: Scene parser check
         run: ./build/ApexSceneCheck scenes/courtyard.apex
 
       - name: Offscreen frame
-        run: APEX_SHOT=build/linux.bmp APEX_SHOT_FRAMES=6 ./build/ApexDrive && test -s build/linux.bmp
+        run: APEX_SHOT=build/linux.bmp APEX_SHOT_FRAMES=6 ./build/RenderbudDrive && test -s build/linux.bmp
 
       - name: Package (DEB + TGZ)
         working-directory: build
@@ -62,11 +65,14 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
 
+      - name: CTest
+        run: ctest --test-dir build --output-on-failure
+
       - name: Scene parser check
         run: ./build/ApexSceneCheck scenes/courtyard.apex
 
       - name: Offscreen frame
-        run: APEX_SHOT=build/macos.bmp APEX_SHOT_FRAMES=6 ./build/ApexDrive && test -s build/macos.bmp
+        run: APEX_SHOT=build/macos.bmp APEX_SHOT_FRAMES=6 ./build/RenderbudDrive && test -s build/macos.bmp
 
       - name: Package (ZIP)
         working-directory: build
