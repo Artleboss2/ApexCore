@@ -147,6 +147,9 @@ public:
 
     bool init(const PhysicsConfig &config = PhysicsConfig{}) noexcept;
     void clear() noexcept;
+    // Preallocates bodies, contacts, triggers and broadphase scratch. Call at
+    // setup (after init) so add/remove/step stay allocation-free up to capacity.
+    void reserve(u32 bodyCapacity) noexcept;
     void setConfig(const PhysicsConfig &config) noexcept;
     [[nodiscard]] const PhysicsConfig &config() const noexcept { return config_; }
     void setGravity(Vec3 gravity) noexcept { config_.gravity = gravity; }
@@ -218,6 +221,10 @@ private:
     std::vector<Contact> contacts_;
     std::vector<TriggerEvent> triggerEvents_;
     std::vector<u64> activeTriggers_; // packed trigger/other pairs
+    std::vector<BroadphaseProxy> proxiesScratch_;
+    std::vector<BroadphasePair> pairsScratch_;
+    std::vector<u64> triggerScratch_;
+    std::vector<Contact> meshFoundScratch_;
     Broadphase broadphase_;
     bool broadphaseValid_ = false;
     u32 aliveCount_ = 0;
