@@ -195,6 +195,9 @@ public:
 
     // ---- Code files (Code panel) -----------------------------------------
     [[nodiscard]] bool openCodeFile(const char *path);
+    // Creates a new text file on disk (C++, script...) and opens its tab. Refuses
+    // to overwrite an existing file.
+    [[nodiscard]] bool createCodeFile(const char *path, const char *text);
     void scanCodeFiles(const char *directory, u32 maxFiles = 16);
     [[nodiscard]] u32 codeFileCount() const noexcept
     {
