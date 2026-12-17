@@ -21,6 +21,8 @@ private:
     f32 size_[kObjectCount]{};
     u32 entity_[kObjectCount]{};
     Entity assetEntity_ = Entity::invalid();
+    Entity characterEntity_ = Entity::invalid();
+    animation::RuntimeAnimHandle characterAnim_;
 
     f32 time_ = 0.0f;
     char status_[64]{};
