@@ -353,8 +353,9 @@ bool VM::load(const char *source, const char *file, ScriptError *error)
     reloadCount_ = 0;
     loaded_ = true;
     lastError_.clear();
+    prepareScratch();
     Value ignored;
-    if (!execute(program_.init, {}, ignored, localError)) {
+    if (!execute(program_.init, nullptr, 0u, ignored, localError)) {
         loaded_ = false;
         lastError_ = localError;
         if (error != nullptr) {
@@ -393,8 +394,9 @@ bool VM::reload(const char *source, const char *file, ScriptError *error)
 
     program_ = std::move(newProgram);
     globals_.assign(program_.globalNames.size(), Value::nil());
+    prepareScratch();
     Value ignored;
-    const bool initOk = execute(program_.init, {}, ignored, localError);
+    const bool initOk = execute(program_.init, nullptr, 0u, ignored, localError);
     if (!initOk) {
         program_ = oldProgram;
         globals_ = oldGlobals;
@@ -428,7 +430,30 @@ bool VM::reload(const char *source, const char *file, ScriptError *error)
     return true;
 }
 
+void VM::prepareScratch() noexcept
+{
+    const u32 maxFrames = limits_.maxFrames > 0u ? limits_.maxFrames : 1u;
+    usize maxLocals = program_.init.localCount;
+    for (const Function &fn : program_.functions) {
+        if (fn.localCount > maxLocals) {
+            maxLocals = fn.localCount;
+        }
+    }
+    frameScratch_.resize(maxFrames);
+    for (Frame &frame : frameScratch_) {
+        frame.locals.reserve(maxLocals);
+    }
+    stackScratch_.reserve(256u);
+    frameCount_ = 0u;
+}
+
 bool VM::call(const char *function, const std::vector<Value> &args, Value &result,
+              ScriptError *error)
+{
+    return call(function, args.empty() ? nullptr : args.data(), args.size(), result, error);
+}
+
+bool VM::call(const char *function, const Value *args, usize argc, Value &result,
               ScriptError *error)
 {
     ScriptError localError;
@@ -464,19 +489,19 @@ bool VM::call(const char *function, const std::vector<Value> &args, Value &resul
         }
         return false;
     }
-    if (args.size() != found->arity) {
+    if (argc != found->arity) {
         setError(localError, program_.file.c_str(), found->name.c_str(), found->line,
                  found->column,
                  formatText("function '%s' expects %u arguments, got %u", function,
                             static_cast<unsigned>(found->arity),
-                            static_cast<unsigned>(args.size())));
+                            static_cast<unsigned>(argc)));
         lastError_ = localError;
         if (error != nullptr) {
             *error = localError;
         }
         return false;
     }
-    if (!execute(*found, args, result, localError)) {
+    if (!execute(*found, args, argc, result, localError)) {
         lastError_ = localError;
         if (error != nullptr) {
             *error = localError;
@@ -492,41 +517,50 @@ bool VM::call(const char *function, const std::vector<Value> &args, Value &resul
 
 bool VM::call(const char *function, Value &result, ScriptError *error)
 {
-    return call(function, {}, result, error);
+    return call(function, nullptr, 0u, result, error);
 }
 
 bool VM::call(const char *function, ScriptError *error)
 {
     Value ignored;
-    return call(function, {}, ignored, error);
+    return call(function, nullptr, 0u, ignored, error);
 }
 
-bool VM::execute(const Function &function, const std::vector<Value> &args, Value &result,
+bool VM::execute(const Function &function, const Value *args, usize argc, Value &result,
                  ScriptError &error)
 {
     result = Value::nil();
     steps_ = 0;
     lastStepCount_ = 0;
-    std::vector<Value> stack;
-    std::vector<Frame> frames;
-    Frame first;
+    const u32 maxFrames = limits_.maxFrames > 0u ? limits_.maxFrames : 1u;
+    if (frameScratch_.size() < maxFrames) {
+        prepareScratch();
+    }
+    if (stackScratch_.capacity() < 256u) {
+        stackScratch_.reserve(256u);
+    }
+    std::vector<Value> &stack = stackScratch_;
+    stack.clear();
+    frameCount_ = 1u;
+    Frame &first = frameScratch_[0];
     first.function = &function;
     first.ip = 0;
     first.stackBase = 0;
     first.locals.assign(function.localCount, Value::nil());
-    for (usize i = 0; i < args.size() && i < first.locals.size(); ++i) {
-        first.locals[i] = args[i];
+    for (usize i = 0; i < argc && i < first.locals.size(); ++i) {
+        if (args != nullptr) {
+            first.locals[i] = args[i];
+        }
     }
-    frames.push_back(std::move(first));
 
     bool ok = true;
     while (ok) {
-        if (frames.empty()) {
+        if (frameCount_ == 0u) {
             setError(error, program_.file.c_str(), nullptr, 0, 0, "internal: empty call stack");
             ok = false;
             break;
         }
-        Frame &frame = frames.back();
+        Frame &frame = frameScratch_[frameCount_ - 1u];
         if (frame.ip >= frame.function->code.size()) {
             setError(error, program_.file.c_str(), frame.function->name.c_str(),
                      frame.function->line, frame.function->column,
@@ -962,7 +996,7 @@ bool VM::execute(const Function &function, const std::vector<Value> &args, Value
                                 static_cast<unsigned>(argc)));
                 break;
             }
-            if (frames.size() >= limits_.maxFrames) {
+            if (frameCount_ >= limits_.maxFrames || frameCount_ >= frameScratch_.size()) {
                 fail(formatText("call depth limit exceeded (%u frames)", limits_.maxFrames));
                 break;
             }
@@ -970,7 +1004,7 @@ bool VM::execute(const Function &function, const std::vector<Value> &args, Value
                 fail("stack underflow");
                 break;
             }
-            Frame next;
+            Frame &next = frameScratch_[frameCount_];
             next.function = &target;
             next.ip = 0;
             next.stackBase = stack.size() - argc;
@@ -979,7 +1013,7 @@ bool VM::execute(const Function &function, const std::vector<Value> &args, Value
                 next.locals[i] = stack[next.stackBase + i];
             }
             stack.resize(next.stackBase);
-            frames.push_back(std::move(next));
+            ++frameCount_;
             break;
         }
         case Op::CallBuiltin: {
@@ -1026,29 +1060,29 @@ bool VM::execute(const Function &function, const std::vector<Value> &args, Value
             }
             const Value value = stack.back();
             stack.pop_back();
-            if (frames.size() == 1u) {
+            if (frameCount_ == 1u) {
                 result = value;
                 stack.clear();
-                frames.clear();
+                frameCount_ = 0u;
                 lastStepCount_ = steps_;
                 return true;
             }
-            const usize base = frames.back().stackBase;
-            frames.pop_back();
+            const usize base = frameScratch_[frameCount_ - 1u].stackBase;
+            --frameCount_;
             stack.resize(base);
             stack.push_back(value);
             break;
         }
         case Op::ReturnNil: {
-            if (frames.size() == 1u) {
+            if (frameCount_ == 1u) {
                 result = Value::nil();
                 stack.clear();
-                frames.clear();
+                frameCount_ = 0u;
                 lastStepCount_ = steps_;
                 return true;
             }
-            const usize base = frames.back().stackBase;
-            frames.pop_back();
+            const usize base = frameScratch_[frameCount_ - 1u].stackBase;
+            --frameCount_;
             stack.resize(base);
             stack.push_back(Value::nil());
             break;
@@ -1056,7 +1090,7 @@ bool VM::execute(const Function &function, const std::vector<Value> &args, Value
         }
     }
     stack.clear();
-    frames.clear();
+    frameCount_ = 0u;
     lastStepCount_ = steps_;
     return false;
 }
