@@ -104,6 +104,7 @@ add_library(renderbud STATIC
   src/assets/cooked.cpp
   src/assets/cooker.cpp
   src/assets/hot_reload.cpp
+  src/assets/runtime.cpp
   src/renderer/mesh.cpp
   src/renderer/patch.cpp
   src/renderer/renderer.cpp
@@ -212,6 +213,7 @@ add_executable(ApexEditor
   src/editor/EditorCommands.cpp
   src/editor/EditorGizmo.cpp
   src/editor/EditorCore.cpp
+  src/editor/EditorCode.cpp
   src/editor/SceneParser.cpp
   ${APEX_ICON_SOURCE}
 )
@@ -266,6 +268,17 @@ target_compile_options(ApexToolsCheck PRIVATE
 )
 add_dependencies(ApexToolsCheck apex)
 
+# Runtime asset check: cooked model/texture registry, stable handles,
+# refcounts, hot reload, spawn/World reference, scene round-trip, missing and
+# corrupt assets, and no per-frame allocation.
+add_executable(ApexRuntimeAssetCheck
+  src/assets/RuntimeAssetCheck.cpp
+)
+target_link_libraries(ApexRuntimeAssetCheck PRIVATE renderbud)
+target_compile_options(ApexRuntimeAssetCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
 # Headless asset check: decoders, glTF animation, cooked formats, incremental
 # cache and manifest, hot reload and corrupt files.
 add_executable(ApexAssetCheck
@@ -297,6 +310,7 @@ add_executable(ApexEditorCheck
   src/editor/EditorCommands.cpp
   src/editor/EditorGizmo.cpp
   src/editor/EditorCore.cpp
+  src/editor/EditorCode.cpp
 )
 target_link_libraries(ApexEditorCheck PRIVATE renderbud)
 target_compile_options(ApexEditorCheck PRIVATE
