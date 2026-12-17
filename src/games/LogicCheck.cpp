@@ -84,10 +84,21 @@ void checkLook()
 {
     gamelogic::Look look;
     look.move(100.0f, 0.0f, 0.0022f);
-    expect(near(look.yaw, 0.22f), "look: 100 px to the right turns the view by 0.22 rad");
+    expect(near(look.yaw, -0.22f), "look: 100 px to the right turns the view by 0.22 rad");
+    const gamelogic::ViewBasis turnedRight = gamelogic::viewBasis(look.yaw, look.pitch);
+    expect(turnedRight.forward.x > 0.0f && turnedRight.forward.z < 0.0f,
+           "look: moving the mouse right turns the view right");
+    expect(turnedRight.right.x > 0.0f, "look: the right axis stays on the right after a right turn");
+    expect(near(apex::dot(turnedRight.right, turnedRight.forward), 0.0f),
+           "look: the right and forward axes stay perpendicular");
 
     look.move(0.0f, -100.0f, 0.0022f);
     expect(near(look.pitch, 0.22f), "look: moving the mouse up raises the pitch");
+    expect(gamelogic::viewBasis(look.yaw, look.pitch).forward.y > 0.0f,
+           "look: moving the mouse up points the view and the weapon up");
+    // Turning right and then left by the same amount puts the view back on -Z.
+    look.move(-100.0f, 0.0f, 0.0022f);
+    expect(near(look.yaw, 0.0f), "look: moving back left cancels the right turn");
 
     // A long flick up then down stops at the limits instead of flipping over.
     for (int i = 0; i < 100; ++i) {
