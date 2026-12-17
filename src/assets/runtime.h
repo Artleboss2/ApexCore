@@ -79,6 +79,21 @@ struct RuntimeDrawPart {
     f32 metallic = 0.0f;
     f32 roughness = 0.65f;
     Vec3 emissive{0.0f, 0.0f, 0.0f};
+    renderer::AlphaMode alphaMode = renderer::AlphaMode::Opaque;
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    f32 emissiveIntensity = 1.0f;
+    Vec2 uvScale{1.0f, 1.0f};
+    renderer::MaterialPreset preset = renderer::MaterialPreset::DefaultPbr;
+    u32 materialId = 0;
+    // Cooked LOD chain (v4): parts of one primitive are stored consecutively,
+    // lod 0 first, sharing lodGroup. lodCount is the number of parts in the
+    // chain (1 when the model has no extra LOD).
+    u32 lodGroup = 0;
+    u32 lodLevel = 0;
+    u32 lodCount = 1;
+    Vec3 boundsMin{0.0f, 0.0f, 0.0f};
+    Vec3 boundsMax{0.0f, 0.0f, 0.0f};
 };
 
 struct RuntimeModelInfo {
@@ -144,6 +159,14 @@ public:
     [[nodiscard]] u32 textureCount() const noexcept;
     [[nodiscard]] bool hasRenderableAssets() const noexcept;
     [[nodiscard]] const renderer::RuntimeTextureTable *textureTable() const noexcept;
+    [[nodiscard]] const renderer::TexturePageRegistry &texturePages() const noexcept
+    {
+        return pages_;
+    }
+    [[nodiscard]] const renderer::TexturePage *texturePage(u32 id) const noexcept
+    {
+        return pages_.find(id);
+    }
 
 private:
     struct TextureSlot {
@@ -154,6 +177,7 @@ private:
         std::string path;
         renderer::RuntimeTexture texture;
         f32 *pixels = nullptr;
+        f32 *normalPixels = nullptr;
     };
 
     struct ModelSlot {
@@ -164,6 +188,7 @@ private:
         ModelData data;
         std::vector<RuntimeDrawPart> parts;
         std::vector<u32> embeddedTextures;
+        u32 primitiveCount = 0;
         u32 materialCount = 0;
         f32 radius = 0.0f;
     };
@@ -172,16 +197,18 @@ private:
     [[nodiscard]] bool validTextureSlot(RuntimeTextureHandle handle) const noexcept;
     [[nodiscard]] bool prepareTexture(const TextureData &source,
                                       renderer::RuntimeTexture &outTexture,
-                                      f32 *&outPixels, AssetError *error,
+                                      f32 *&outPixels, f32 *&outNormals, AssetError *error,
                                       const char *path) noexcept;
     [[nodiscard]] bool allocateModelSlot(const char *path, ModelData &&data,
                                          const std::vector<renderer::RuntimeTexture> &textures,
-                                         std::vector<f32 *> &pixels, bool reloadExisting,
+                                         std::vector<f32 *> &pixels,
+                                         std::vector<f32 *> &normals, bool reloadExisting,
                                          u32 existingIndex, RuntimeModelHandle &outHandle,
                                          AssetError *error) noexcept;
     [[nodiscard]] bool convertModelTextures(const ModelData &data,
                                             std::vector<renderer::RuntimeTexture> &outTextures,
-                                            std::vector<f32 *> &outPixels, AssetError *error,
+                                            std::vector<f32 *> &outPixels,
+                                            std::vector<f32 *> &outNormals, AssetError *error,
                                             const char *path) noexcept;
     [[nodiscard]] bool capacityAllows(const ModelData &addition,
                                       u32 replaceIndex) const noexcept;
@@ -192,12 +219,14 @@ private:
     [[nodiscard]] u32 findFreeTextureSlot() const noexcept;
     [[nodiscard]] u32 findFreeModelSlot() const noexcept;
     void clearModelData(u32 index) noexcept;
+    void rebuildPages() noexcept;
 
     renderer::Geometry *geometry_ = nullptr;
     TextureSlot textures_[kMaxRuntimeTextures]{};
     renderer::RuntimeTexture tableTextures_[kMaxRuntimeTextures]{};
     ModelSlot models_[kMaxRuntimeModels]{};
     renderer::RuntimeTextureTable table_{};
+    renderer::TexturePageRegistry pages_{};
     u32 nextGeneration_ = 1u;
 };
 
