@@ -749,6 +749,16 @@ u32 RuntimeAssets::partCountForToken(u32 token) const noexcept
     return static_cast<u32>(models_[handle.index].parts.size());
 }
 
+const ModelData *RuntimeAssets::modelData(RuntimeModelHandle handle) const noexcept
+{
+    return validModelSlot(handle) ? &models_[handle.index].data : nullptr;
+}
+
+const ModelData *RuntimeAssets::modelDataForToken(u32 token) const noexcept
+{
+    return modelData(RuntimeModelHandle::fromToken(token));
+}
+
 const RuntimeDrawPart *RuntimeAssets::partAt(u32 token, u32 index) const noexcept
 {
     const RuntimeModelHandle handle = RuntimeModelHandle::fromToken(token);
