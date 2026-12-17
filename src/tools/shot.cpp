@@ -376,7 +376,8 @@ int runShot(const std::vector<std::string> &args)
     }
     double framesValue = 30.0;
     if (parsed.has("--frames")) {
-        const char *start = parsed.value("--frames").c_str();
+        const std::string framesText = parsed.value("--frames");
+        const char *start = framesText.c_str();
         char *end = nullptr;
         framesValue = std::strtod(start, &end);
         if (end == start || framesValue < 1.0 || framesValue > 100000.0) {
@@ -388,7 +389,8 @@ int runShot(const std::vector<std::string> &args)
     int width = 0;
     int height = 0;
     if (parsed.has("--width")) {
-        const char *start = parsed.value("--width").c_str();
+        const std::string widthText = parsed.value("--width");
+        const char *start = widthText.c_str();
         char *end = nullptr;
         const long value = std::strtol(start, &end, 10);
         if (end == start || value < 1 || value > 1920) {
@@ -398,7 +400,8 @@ int runShot(const std::vector<std::string> &args)
         width = static_cast<int>(value);
     }
     if (parsed.has("--height")) {
-        const char *start = parsed.value("--height").c_str();
+        const std::string heightText = parsed.value("--height");
+        const char *start = heightText.c_str();
         char *end = nullptr;
         const long value = std::strtol(start, &end, 10);
         if (end == start || value < 1 || value > 1080) {
