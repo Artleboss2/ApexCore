@@ -9,9 +9,11 @@
 
 namespace {
 
-constexpr apex::f32 kGravity = 28.0f;
+// Jump speed 17 with gravity 30 gives a 4.8 m apex and a 1.13 s air time:
+// every platform of scene.apex is reachable with margin.
+constexpr apex::f32 kGravity = 30.0f;
 constexpr apex::f32 kMoveSpeed = 7.5f;
-constexpr apex::f32 kJumpSpeed = 11.0f;
+constexpr apex::f32 kJumpSpeed = 17.0f;
 constexpr apex::f32 kHalfWidth = 0.4f;
 constexpr apex::f32 kHalfHeight = 0.45f;
 
@@ -67,6 +69,8 @@ public:
     {
         time_ += dt;
         apex::World &world = engine.world();
+        prevX_ = x_;
+        prevY_ = y_;
 
         apex::f32 wanted = 0.0f;
         if (engine.isKeyDown(apex::Key::A) || engine.isKeyDown(apex::Key::Left)) {
@@ -134,14 +138,23 @@ public:
         world.setPosition(target_, apex::Vec3(targetX_, targetY_ + bob, 1.0f));
         world.setRotationY(target_, time_ * 2.5f);
 
-        world.setPosition(player_, apex::Vec3(x_, y_, 1.0f));
         world.setRotationZ(player_, apex::clampf(velocityX_ * 0.012f, -0.15f, 0.15f));
 
-        const apex::f32 cameraX = apex::clampf(x_ * 0.35f, -4.0f, 4.0f);
-        engine.camera().lookFrom(apex::Vec3(cameraX, 5.0f, 18.0f),
-                                 apex::Vec3(cameraX, 5.0f, 0.0f));
         updateHud();
         engine.setStatus(hud_);
+    }
+
+    void onFrame(apex::Engine &engine, apex::f32 frameSeconds, apex::f32 alpha) noexcept override
+    {
+        apex::World &world = engine.world();
+        const apex::f32 rx = prevX_ + (x_ - prevX_) * alpha;
+        const apex::f32 ry = prevY_ + (y_ - prevY_) * alpha;
+        world.setPosition(player_, apex::Vec3(rx, ry, 1.0f));
+        const apex::f32 dt = frameSeconds > 0.0f ? frameSeconds : (1.0f / 60.0f);
+        const apex::f32 wantedCamera = apex::clampf(rx * 0.35f, -4.0f, 4.0f);
+        cameraX_ += (wantedCamera - cameraX_) * (1.0f - std::exp(-8.0f * dt));
+        engine.camera().lookFrom(apex::Vec3(cameraX_, 5.0f, 18.0f),
+                                 apex::Vec3(cameraX_, 5.0f, 0.0f));
     }
 
     void onOverlay(apex::Engine &engine) noexcept override
@@ -164,6 +177,8 @@ private:
     {
         x_ = 0.0f;
         y_ = 1.0f;
+        prevX_ = x_;
+        prevY_ = y_;
         velocityX_ = 0.0f;
         velocityY_ = 0.0f;
         grounded_ = false;
@@ -176,6 +191,9 @@ private:
 
     apex::f32 x_ = 0.0f;
     apex::f32 y_ = 1.0f;
+    apex::f32 prevX_ = 0.0f;
+    apex::f32 prevY_ = 1.0f;
+    apex::f32 cameraX_ = 0.0f;
     apex::f32 velocityX_ = 0.0f;
     apex::f32 velocityY_ = 0.0f;
     apex::f32 targetX_ = 9.0f;
