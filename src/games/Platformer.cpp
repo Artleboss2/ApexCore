@@ -387,7 +387,7 @@ void Platformer::drawPauseMenu(apex::Engine &engine) noexcept
     apex::ui::LabelOptions sub;
     sub.color = th.textDim;
     sub.align = apex::ui::Align::Center;
-    ui.label("ApexPlatformer", sub);
+    ui.label("Renderbud Platformer", sub);
 
     apex::ui::ButtonOptions primary;
     primary.primary = true;
