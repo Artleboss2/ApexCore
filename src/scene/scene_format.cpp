@@ -915,18 +915,14 @@ bool parseSceneText(World &world, const char *text, u32 length, SceneInfo *info,
     return true;
 }
 
-bool saveSceneText(const World &world, const char *path, const char *sceneName,
-                   SceneError *error) noexcept
+bool serializeSceneText(const World &world, const char *sceneName, std::vector<char> &out,
+                        SceneError *error) noexcept
 {
     if (error != nullptr) {
         *error = SceneError{};
     }
-    if (path == nullptr) {
-        setError(error, 0, 0, "no output path");
-        return false;
-    }
-
-    std::vector<char> out;
+    sceneName = sceneName != nullptr ? sceneName : "scene";
+    out.clear();
     out.reserve(128u + static_cast<usize>(world.aliveCount()) * 256u);
     out.insert(out.end(), {'s', 'c', 'e', 'n', 'e', ' '});
     appendQuoted(out, sceneName);
@@ -1067,6 +1063,23 @@ bool saveSceneText(const World &world, const char *path, const char *sceneName,
         }
     }
 
+    return true;
+}
+
+bool saveSceneText(const World &world, const char *path, const char *sceneName,
+                   SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no output path");
+        return false;
+    }
+    std::vector<char> out;
+    if (!serializeSceneText(world, sceneName, out, error)) {
+        return false;
+    }
     std::FILE *file = std::fopen(path, "wb");
     if (file == nullptr) {
         setError(error, 0, 0, "cannot open file for writing");
@@ -1093,20 +1106,15 @@ bool loadSceneText(World &world, const char *path, SceneInfo *info,
     return parseSceneText(world, text.data(), static_cast<u32>(text.size() - 1u), info, error);
 }
 
-bool saveSceneBinary(const World &world, const char *path, const char *sceneName,
-                     SceneError *error) noexcept
+bool serializeSceneBinary(const World &world, const char *sceneName, std::vector<u8> &out,
+                          SceneError *error) noexcept
 {
     if (error != nullptr) {
         *error = SceneError{};
     }
-    if (path == nullptr) {
-        setError(error, 0, 0, "no output path");
-        return false;
-    }
-
     char name[64]{};
     copyText(name, sizeof(name), sceneName != nullptr ? sceneName : "scene");
-    std::vector<u8> out;
+    out.clear();
     out.reserve(76u + static_cast<usize>(world.aliveCount()) * sizeof(BinaryRecord));
     appendBytes(out, "APXS", 4);
     appendU32(out, 2u);
@@ -1204,6 +1212,23 @@ bool saveSceneBinary(const World &world, const char *path, const char *sceneName
         }
     }
 
+    return true;
+}
+
+bool saveSceneBinary(const World &world, const char *path, const char *sceneName,
+                     SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no output path");
+        return false;
+    }
+    std::vector<u8> out;
+    if (!serializeSceneBinary(world, sceneName, out, error)) {
+        return false;
+    }
     std::FILE *file = std::fopen(path, "wb");
     if (file == nullptr) {
         setError(error, 0, 0, "cannot open file for writing");
@@ -1217,8 +1242,8 @@ bool saveSceneBinary(const World &world, const char *path, const char *sceneName
     return true;
 }
 
-bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
-                     SceneError *error) noexcept
+bool parseSceneBinary(World &world, const u8 *begin, usize size, SceneInfo *info,
+                      SceneError *error) noexcept
 {
     if (info != nullptr) {
         *info = SceneInfo{};
@@ -1226,13 +1251,8 @@ bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
     if (error != nullptr) {
         *error = SceneError{};
     }
-    std::vector<char> fileData;
-    if (!readWholeFile(path, fileData, error)) {
-        return false;
-    }
-    const auto *begin = reinterpret_cast<const u8 *>(fileData.data());
     const u8 *cursor = begin;
-    const u8 *end = begin + (fileData.size() - 1u);
+    const u8 *end = begin + size;
     char magic[4]{};
     u32 version = 0;
     u32 entityCount = 0;
@@ -1385,6 +1405,396 @@ bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
         info->entities = world.aliveCount();
     }
     return true;
+}
+
+bool loadSceneBinary(World &world, const char *path, SceneInfo *info,
+                     SceneError *error) noexcept
+{
+    if (info != nullptr) {
+        *info = SceneInfo{};
+    }
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    std::vector<char> fileData;
+    if (!readWholeFile(path, fileData, error)) {
+        return false;
+    }
+    return parseSceneBinary(world, reinterpret_cast<const u8 *>(fileData.data()),
+                            fileData.size() - 1u, info, error);
+}
+
+namespace {
+
+bool parseI32Token(const char *token, i32 &value) noexcept
+{
+    if (token == nullptr || token[0] == '\0') {
+        return false;
+    }
+    char *end = nullptr;
+    const long parsed = std::strtol(token, &end, 10);
+    if (end == token || *end != '\0' || parsed < -2147483647L || parsed > 2147483647L) {
+        return false;
+    }
+    value = static_cast<i32>(parsed);
+    return true;
+}
+
+bool writeBinaryFile(const char *path, const std::vector<u8> &bytes, SceneError *error) noexcept
+{
+    std::FILE *file = std::fopen(path, "wb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file for writing");
+        return false;
+    }
+    const bool ok = bytes.empty() ||
+                    std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    if (std::fclose(file) != 0 || !ok) {
+        setError(error, 0, 0, "write failed");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool saveCellText(const World &world, const char *path, const CellHeader &header,
+                  const CellDependency *dependencies, u32 dependencyCount,
+                  SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no output path");
+        return false;
+    }
+    if (header.name[0] == '\0') {
+        setError(error, 0, 0, "cell name is empty");
+        return false;
+    }
+    if (dependencyCount > kMaxCellDependencies ||
+        (dependencyCount > 0u && dependencies == nullptr)) {
+        setError(error, 0, 0, "invalid cell dependency list");
+        return false;
+    }
+    if (!(header.minX < header.maxX) || !(header.minZ < header.maxZ)) {
+        setError(error, 0, 0, "invalid cell bounds");
+        return false;
+    }
+    std::vector<char> out;
+    out.reserve(256u);
+    appendFmt(out, "cell ");
+    appendQuoted(out, header.name);
+    appendFmt(out, " grid %d %d bounds %.9g %.9g %.9g %.9g\n",
+              static_cast<int>(header.gridX), static_cast<int>(header.gridZ),
+              static_cast<double>(header.minX), static_cast<double>(header.minZ),
+              static_cast<double>(header.maxX), static_cast<double>(header.maxZ));
+    for (u32 i = 0; i < dependencyCount; ++i) {
+        if (dependencies[i].path[0] == '\0') {
+            setError(error, 0, 0, "empty cell dependency path");
+            return false;
+        }
+        appendFmt(out, "depends ");
+        appendQuoted(out, dependencies[i].path);
+        out.push_back('\n');
+    }
+    std::vector<char> sceneText;
+    if (!serializeSceneText(world, header.name, sceneText, error)) {
+        return false;
+    }
+    out.insert(out.end(), sceneText.begin(), sceneText.end());
+
+    std::FILE *file = std::fopen(path, "wb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file for writing");
+        return false;
+    }
+    const bool ok = std::fwrite(out.data(), 1, out.size(), file) == out.size();
+    if (std::fclose(file) != 0 || !ok) {
+        setError(error, 0, 0, "write failed");
+        return false;
+    }
+    return true;
+}
+
+bool saveCellBinary(const World &world, const char *path, const CellHeader &header,
+                    const CellDependency *dependencies, u32 dependencyCount,
+                    SceneError *error) noexcept
+{
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no output path");
+        return false;
+    }
+    if (header.name[0] == '\0') {
+        setError(error, 0, 0, "cell name is empty");
+        return false;
+    }
+    if (dependencyCount > kMaxCellDependencies ||
+        (dependencyCount > 0u && dependencies == nullptr)) {
+        setError(error, 0, 0, "invalid cell dependency list");
+        return false;
+    }
+    if (!(header.minX < header.maxX) || !(header.minZ < header.maxZ)) {
+        setError(error, 0, 0, "invalid cell bounds");
+        return false;
+    }
+    std::vector<u8> sceneBytes;
+    if (!serializeSceneBinary(world, header.name, sceneBytes, error)) {
+        return false;
+    }
+    std::vector<u8> out;
+    out.reserve(128u + sceneBytes.size());
+    appendBytes(out, "APXC", 4u);
+    appendU32(out, 1u);
+    char name[64]{};
+    copyText(name, sizeof(name), header.name);
+    appendBytes(out, name, sizeof(name));
+    appendU32(out, static_cast<u32>(header.gridX));
+    appendU32(out, static_cast<u32>(header.gridZ));
+    const f32 bounds[4] = {header.minX, header.minZ, header.maxX, header.maxZ};
+    appendBytes(out, bounds, sizeof(bounds));
+    appendU32(out, dependencyCount);
+    for (u32 i = 0; i < dependencyCount; ++i) {
+        if (dependencies[i].path[0] == '\0') {
+            setError(error, 0, 0, "empty cell dependency path");
+            return false;
+        }
+        const u32 length = static_cast<u32>(std::strlen(dependencies[i].path));
+        if (length >= kMaxAssetPath) {
+            setError(error, 0, 0, "cell dependency path too long");
+            return false;
+        }
+        appendU32(out, length);
+        appendBytes(out, dependencies[i].path, length);
+    }
+    appendU32(out, static_cast<u32>(sceneBytes.size()));
+    appendBytes(out, sceneBytes.data(), sceneBytes.size());
+    return writeBinaryFile(path, out, error);
+}
+
+bool loadCellText(World &world, const char *path, CellHeader *header,
+                  CellDependency *dependencies, u32 maxDependencies, u32 &dependencyCount,
+                  SceneInfo *info, SceneError *error) noexcept
+{
+    dependencyCount = 0u;
+    if (info != nullptr) {
+        *info = SceneInfo{};
+    }
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no input path");
+        return false;
+    }
+    std::vector<char> text;
+    if (!readWholeFile(path, text, error)) {
+        return false;
+    }
+    const char *cursor = text.data();
+    const char *end = cursor + (text.size() - 1u);
+    CellHeader localHeader;
+    bool headerSeen = false;
+    const char *sceneStart = nullptr;
+    u32 sceneLength = 0u;
+    u32 lineNumber = 0u;
+    while (cursor < end) {
+        const char *lineStart = cursor;
+        while (cursor < end && *cursor != '\n') {
+            ++cursor;
+        }
+        const char *lineEnd = cursor;
+        if (cursor < end && *cursor == '\n') {
+            ++cursor;
+        }
+        usize lineLength = static_cast<usize>(lineEnd - lineStart);
+        if (lineLength > 0u && lineStart[lineLength - 1u] == '\r') {
+            --lineLength;
+        }
+        ++lineNumber;
+        Token tokens[kMaxTokens];
+        u32 count = 0u;
+        if (!tokenizeLine(lineStart, static_cast<u32>(lineLength), tokens, count, error,
+                          lineNumber)) {
+            return false;
+        }
+        if (count == 0u) {
+            continue;
+        }
+        if (!headerSeen) {
+            if (std::strcmp(tokens[0].text, "cell") != 0 || count != 10u ||
+                std::strcmp(tokens[2].text, "grid") != 0 ||
+                std::strcmp(tokens[5].text, "bounds") != 0 ||
+                !parseI32Token(tokens[3].text, localHeader.gridX) ||
+                !parseI32Token(tokens[4].text, localHeader.gridZ) ||
+                !parseFloat(tokens[6].text, localHeader.minX) ||
+                !parseFloat(tokens[7].text, localHeader.minZ) ||
+                !parseFloat(tokens[8].text, localHeader.maxX) ||
+                !parseFloat(tokens[9].text, localHeader.maxZ)) {
+                setError(error, lineNumber, tokens[0].column,
+                         "expected: cell name grid gx gz bounds minX minZ maxX maxZ");
+                return false;
+            }
+            copyText(localHeader.name, sizeof(localHeader.name), tokens[1].text);
+            headerSeen = true;
+        } else if (std::strcmp(tokens[0].text, "depends") == 0) {
+            if (count != 2u) {
+                setError(error, lineNumber, tokens[0].column, "expected: depends path");
+                return false;
+            }
+            if (dependencyCount >= kMaxCellDependencies || dependencyCount >= maxDependencies ||
+                dependencies == nullptr) {
+                setError(error, lineNumber, tokens[0].column, "too many cell dependencies");
+                return false;
+            }
+            const usize length = std::strlen(tokens[1].text);
+            if (length == 0u || length >= kMaxAssetPath) {
+                setError(error, lineNumber, tokens[1].column,
+                         "cell dependency path is empty or too long");
+                return false;
+            }
+            copyText(dependencies[dependencyCount].path, kMaxAssetPath, tokens[1].text);
+            ++dependencyCount;
+        } else if (std::strcmp(tokens[0].text, "scene") == 0) {
+            sceneStart = lineStart;
+            sceneLength = static_cast<u32>(end - lineStart);
+            break;
+        } else {
+            setError(error, lineNumber, tokens[0].column, "unexpected cell keyword");
+            return false;
+        }
+    }
+    if (!headerSeen || sceneStart == nullptr) {
+        setError(error, lineNumber, 1, "missing cell header or scene body");
+        return false;
+    }
+    if (!(localHeader.minX < localHeader.maxX) || !(localHeader.minZ < localHeader.maxZ)) {
+        setError(error, 0, 0, "invalid cell bounds");
+        return false;
+    }
+    if (!parseSceneText(world, sceneStart, sceneLength, info, error)) {
+        return false;
+    }
+    localHeader.dependencyCount = dependencyCount;
+    if (header != nullptr) {
+        *header = localHeader;
+    }
+    return true;
+}
+
+bool loadCellBinary(World &world, const char *path, CellHeader *header,
+                    CellDependency *dependencies, u32 maxDependencies, u32 &dependencyCount,
+                    SceneInfo *info, SceneError *error) noexcept
+{
+    dependencyCount = 0u;
+    if (info != nullptr) {
+        *info = SceneInfo{};
+    }
+    if (error != nullptr) {
+        *error = SceneError{};
+    }
+    if (path == nullptr) {
+        setError(error, 0, 0, "no input path");
+        return false;
+    }
+    std::vector<char> fileData;
+    if (!readWholeFile(path, fileData, error)) {
+        return false;
+    }
+    const auto *begin = reinterpret_cast<const u8 *>(fileData.data());
+    const u8 *cursor = begin;
+    const u8 *end = begin + (fileData.size() - 1u);
+    char magic[4]{};
+    u32 version = 0u;
+    if (!readBytesFrom(cursor, end, magic, 4u) || std::memcmp(magic, "APXC", 4u) != 0 ||
+        !readU32From(cursor, end, version) || version != 1u) {
+        setError(error, 0, 0, "bad binary cell magic or version");
+        return false;
+    }
+    CellHeader localHeader;
+    if (!readBytesFrom(cursor, end, localHeader.name, sizeof(localHeader.name))) {
+        setError(error, 0, 0, "truncated binary cell header");
+        return false;
+    }
+    u32 rawGridX = 0u;
+    u32 rawGridZ = 0u;
+    f32 bounds[4]{};
+    u32 depCount = 0u;
+    if (!readU32From(cursor, end, rawGridX) || !readU32From(cursor, end, rawGridZ) ||
+        !readBytesFrom(cursor, end, bounds, sizeof(bounds)) ||
+        !readU32From(cursor, end, depCount)) {
+        setError(error, 0, 0, "truncated binary cell header");
+        return false;
+    }
+    localHeader.gridX = static_cast<i32>(rawGridX);
+    localHeader.gridZ = static_cast<i32>(rawGridZ);
+    localHeader.minX = bounds[0];
+    localHeader.minZ = bounds[1];
+    localHeader.maxX = bounds[2];
+    localHeader.maxZ = bounds[3];
+    if (!(localHeader.minX < localHeader.maxX) || !(localHeader.minZ < localHeader.maxZ)) {
+        setError(error, 0, 0, "invalid cell bounds");
+        return false;
+    }
+    if (depCount > kMaxCellDependencies || depCount > maxDependencies ||
+        (depCount > 0u && dependencies == nullptr)) {
+        setError(error, 0, 0, "too many cell dependencies");
+        return false;
+    }
+    for (u32 i = 0u; i < depCount; ++i) {
+        u32 length = 0u;
+        if (!readU32From(cursor, end, length) || length == 0u || length >= kMaxAssetPath ||
+            static_cast<usize>(end - cursor) < length) {
+            setError(error, 0, 0, "invalid binary cell dependency");
+            return false;
+        }
+        std::memcpy(dependencies[i].path, cursor, length);
+        dependencies[i].path[length] = '\0';
+        cursor += length;
+    }
+    dependencyCount = depCount;
+    u32 sceneLength = 0u;
+    if (!readU32From(cursor, end, sceneLength) ||
+        static_cast<usize>(end - cursor) < sceneLength) {
+        setError(error, 0, 0, "truncated binary cell scene");
+        return false;
+    }
+    if (!parseSceneBinary(world, cursor, sceneLength, info, error)) {
+        return false;
+    }
+    localHeader.dependencyCount = depCount;
+    if (header != nullptr) {
+        *header = localHeader;
+    }
+    return true;
+}
+
+bool loadCell(World &world, const char *path, CellHeader *header, CellDependency *dependencies,
+              u32 maxDependencies, u32 &dependencyCount, SceneInfo *info,
+              SceneError *error) noexcept
+{
+    if (path == nullptr) {
+        setError(error, 0, 0, "no input path");
+        return false;
+    }
+    std::FILE *file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        setError(error, 0, 0, "cannot open file");
+        return false;
+    }
+    char magic[4]{};
+    const usize read = std::fread(magic, 1, 4, file);
+    std::fclose(file);
+    if (read == 4 && std::memcmp(magic, "APXC", 4) == 0) {
+        return loadCellBinary(world, path, header, dependencies, maxDependencies,
+                              dependencyCount, info, error);
+    }
+    return loadCellText(world, path, header, dependencies, maxDependencies, dependencyCount,
+                        info, error);
 }
 
 bool loadScene(World &world, const char *path, SceneInfo *info, SceneError *error) noexcept
