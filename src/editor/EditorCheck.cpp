@@ -21,6 +21,7 @@
 #endif
 
 #include "apex/Renderbud.h"
+#include "assets/io.h"
 #include "editor/EditorCore.h"
 #include "editor/EditorLayout.h"
 
@@ -130,6 +131,12 @@ void testLayout()
           "default layout bottom console active");
     check(layout.zoneOf(PanelId::Inspector) == static_cast<int>(DockZone::Right),
           "default inspector in right zone");
+    check(layout.zoneOf(PanelId::Asset) == static_cast<int>(DockZone::Bottom),
+          "default asset panel docked bottom");
+    check(layout.zone(DockZone::Bottom).tabs.size() == 4u &&
+              layout.zone(DockZone::Bottom).tabs[3] == PanelId::Asset,
+          "default bottom tabs include asset last");
+    check(layout.contains(PanelId::Asset), "default layout contains asset panel");
     check(layout.activeTabCount() == 3u, "default three active tabs");
 
     // Dock inspector as a tab on the left: right zone becomes empty, left has
@@ -152,23 +159,28 @@ void testLayout()
 
     // Move a tab to another zone and insert at a specific index.
     check(layout.dock(PanelId::Inspector, DockZone::Bottom, 0u), "dock inspector bottom first");
-    check(layout.zone(DockZone::Bottom).tabs.size() == 4u &&
+    check(layout.zone(DockZone::Bottom).tabs.size() == 5u &&
               layout.zone(DockZone::Bottom).tabs[0] == PanelId::Inspector &&
               layout.zone(DockZone::Bottom).tabs[1] == PanelId::Console &&
               layout.zone(DockZone::Bottom).tabs[2] == PanelId::Code &&
-              layout.zone(DockZone::Bottom).tabs[3] == PanelId::Animation,
+              layout.zone(DockZone::Bottom).tabs[3] == PanelId::Animation &&
+              layout.zone(DockZone::Bottom).tabs[4] == PanelId::Asset,
           "tab inserted at index");
     check(layout.zone(DockZone::Bottom).active == 0u, "inserted tab active");
     check(layout.moveTab(DockZone::Bottom, 1u, DockZone::Right, 0u), "move console right");
     check(layout.zone(DockZone::Right).tabs.size() == 1u &&
               layout.zone(DockZone::Right).tabs[0] == PanelId::Console,
           "console moved right");
-    check(layout.zone(DockZone::Bottom).tabs.size() == 3u &&
-              layout.zone(DockZone::Bottom).tabs[0] == PanelId::Inspector,
+    check(layout.zone(DockZone::Bottom).tabs.size() == 4u &&
+              layout.zone(DockZone::Bottom).tabs[0] == PanelId::Inspector &&
+              layout.zone(DockZone::Bottom).tabs[1] == PanelId::Code &&
+              layout.zone(DockZone::Bottom).tabs[2] == PanelId::Animation &&
+              layout.zone(DockZone::Bottom).tabs[3] == PanelId::Asset,
           "inspector stays bottom");
     check(std::strcmp(panelName(PanelId::Code), "Code") == 0 &&
-              std::strcmp(panelName(PanelId::Animation), "Animation") == 0,
-          "code and animation panel names");
+              std::strcmp(panelName(PanelId::Animation), "Animation") == 0 &&
+              std::strcmp(panelName(PanelId::Asset), "Asset") == 0,
+          "code animation and asset panel names");
     check(!layout.moveTab(DockZone::Bottom, 4u, DockZone::Left), "move invalid tab rejected");
 
     // Splitter clamping.
@@ -1483,6 +1495,625 @@ void testAnimationPanel()
     removeTempDir(dir, {"animated.apex"});
 }
 
+void testAssets()
+{
+    std::string dir;
+    if (!makeTempDir(".apex_editor_asset_check", dir)) {
+        check(false, "asset temp dir");
+        return;
+    }
+    std::string assetsDir;
+    if (!makeTempDir(join(dir, "assets").c_str(), assetsDir)) {
+        check(false, "asset temp assets dir");
+        return;
+    }
+    const char *modelGltf = R"JSON({
+  "asset": {"version": "2.0"},
+  "buffers": [{"uri": "model.bin", "byteLength": 66}],
+  "bufferViews": [
+    {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 36, "byteLength": 24},
+    {"buffer": 0, "byteOffset": 60, "byteLength": 6}
+  ],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+    {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"}
+  ],
+  "materials": [{"name": "Mat", "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.4, 0.2, 1.0], "metallicFactor": 0.25, "roughnessFactor": 0.75}}],
+  "meshes": [{"name": "Tri", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]}],
+  "nodes": [{"name": "Tri", "mesh": 0}],
+  "scenes": [{"nodes": [0]}]
+})JSON";
+    const std::string binPath = join(assetsDir, "model.bin");
+    std::vector<u8> bin;
+    const f32 positions[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    const f32 uvs[6] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    const u16 indices[3] = {0u, 1u, 2u};
+    for (f32 value : positions) {
+        u32 bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        for (u32 b = 0; b < 4u; ++b) {
+            bin.push_back(static_cast<u8>((bits >> (b * 8u)) & 0xFFu));
+        }
+    }
+    for (f32 value : uvs) {
+        u32 bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        for (u32 b = 0; b < 4u; ++b) {
+            bin.push_back(static_cast<u8>((bits >> (b * 8u)) & 0xFFu));
+        }
+    }
+    for (u16 value : indices) {
+        bin.push_back(static_cast<u8>(value & 0xFFu));
+        bin.push_back(static_cast<u8>((value >> 8) & 0xFFu));
+    }
+    bool binWritten = false;
+    {
+        std::FILE *file = std::fopen(binPath.c_str(), "wb");
+        if (file != nullptr) {
+            binWritten = std::fwrite(bin.data(), 1, bin.size(), file) == bin.size();
+            std::fclose(file);
+        }
+    }
+    check(binWritten, "asset fixture model.bin written");
+    check(writeFile(join(assetsDir, "good.gltf"), modelGltf), "asset fixture good.gltf");
+    check(writeFile(join(assetsDir, "alt.gltf"), modelGltf), "asset fixture alt.gltf");
+    check(writeFile(join(assetsDir, "bad.png"), "not a png"), "asset fixture bad.png");
+
+    EditorCore core;
+    check(!core.openProject(join(dir, "missing").c_str(), "assets"),
+          "open missing project fails");
+    check(core.openProject(dir.c_str(), "assets"), "open project with assets");
+    check(core.assetSourceDir() == assetsDir, "project asset folder resolved");
+    check(core.assetCacheDir() == join(dir, ".apex-cache"), "project cache folder resolved");
+    check(core.assetCount() == 3u, "project scan finds three assets");
+    auto findAsset = [&core](const char *relative) -> i32 {
+        for (u32 i = 0; i < core.assetCount(); ++i) {
+            const assets::ScannedAsset *asset = core.asset(i);
+            if (asset != nullptr && asset->relative == relative) {
+                return static_cast<i32>(i);
+            }
+        }
+        return -1;
+    };
+    const i32 altIndex = findAsset("alt.gltf");
+    const i32 badIndex = findAsset("bad.png");
+    const i32 goodIndex = findAsset("good.gltf");
+    check(altIndex >= 0 && badIndex >= 0 && goodIndex >= 0, "scan finds all asset types");
+    if (goodIndex >= 0 && badIndex >= 0) {
+        const assets::ScannedAsset *good = core.asset(static_cast<u32>(goodIndex));
+        const assets::ScannedAsset *bad = core.asset(static_cast<u32>(badIndex));
+        check(good != nullptr && good->kind == assets::AssetKind::Model &&
+                  good->state == assets::CookedState::NotCooked,
+              "scan reports model uncooked");
+        check(bad != nullptr && bad->kind == assets::AssetKind::Texture &&
+                  bad->state == assets::CookedState::NotCooked,
+              "scan reports texture uncooked");
+    }
+
+    check(core.cookAsset(static_cast<u32>(goodIndex)), "cook selected model asset");
+    check(core.lastAssetOk() && core.lastAssetError().empty() &&
+              core.lastCookedCount() == 1u && core.lastFailedCount() == 0u,
+          "single cook reports success");
+    const i32 goodCookedIndex = findAsset("good.gltf");
+    const assets::ScannedAsset *goodAsset =
+        goodCookedIndex >= 0 ? core.asset(static_cast<u32>(goodCookedIndex)) : nullptr;
+    check(goodAsset != nullptr && goodAsset->state == assets::CookedState::Cooked &&
+              assets::fileExists(goodAsset->product.c_str()) &&
+              assets::lowerExtension(goodAsset->product.c_str()) == ".apxb",
+          "cooked model product exists and state updates");
+    const std::string goodProduct = goodAsset != nullptr ? goodAsset->product : "";
+
+    check(!core.cookAllAssets(), "folder cook reports broken asset");
+    check(core.lastCookedCount() == 1u && core.lastFailedCount() == 1u &&
+              !core.lastAssetOk(), "folder cook counts cooked and failed assets");
+    check(contains(core.lastAssetError(), "bad.png") &&
+              core.lastAssetError().size() > 4u,
+          "folder cook exposes failure message");
+    const i32 altCookedIndex = findAsset("alt.gltf");
+    const assets::ScannedAsset *altAsset =
+        altCookedIndex >= 0 ? core.asset(static_cast<u32>(altCookedIndex)) : nullptr;
+    const assets::ScannedAsset *badAsset =
+        badIndex >= 0 ? core.asset(static_cast<u32>(badIndex)) : nullptr;
+    check(altAsset != nullptr && altAsset->state == assets::CookedState::Cooked,
+          "second model cooked by folder cook");
+    check(badAsset != nullptr && badAsset->state != assets::CookedState::Cooked,
+          "broken texture not reported cooked");
+    const std::string altProduct = altAsset != nullptr ? altAsset->product : "";
+    check(core.cookAsset(static_cast<u32>(findAsset("good.gltf"))) &&
+              core.lastCookedCount() == 1u,
+          "recook unchanged model succeeds as up to date");
+    check(core.refreshAssets() && core.assetCount() == 3u, "refresh rescans assets");
+
+    // Place, undo, redo.
+    const NodeId placed = core.placeModelAsset(goodProduct.c_str());
+    check(placed != kNoNode && core.scene().size() == 1u, "place model creates node");
+    check(core.activeNode() == placed && core.selection().size() == 1u &&
+              core.selection()[0] == placed,
+          "placed model is selected");
+    const SceneNode *node = core.node(placed);
+    check(node != nullptr && node->hasRender &&
+              std::strcmp(node->render.assetPath, goodProduct.c_str()) == 0 &&
+              node->render.assetToken == 0u && node->name == "good",
+          "placed node carries asset reference");
+    check(core.dirty(), "place marks scene dirty");
+    check(core.commands().undoCount() >= 1u &&
+              std::strcmp(core.commands().undoName(), "Placer un modele") == 0,
+          "place command named in history");
+    check(core.placeModelAsset("not_a_model.png") == kNoNode &&
+              core.placeModelAsset("") == kNoNode,
+          "place rejects non model asset");
+    check(core.undo() && core.scene().size() == 0u && core.selection().empty(),
+          "undo place removes node and selection");
+    check(core.redo() && core.scene().size() == 1u &&
+              core.scene().nodes()[0].id == placed &&
+              std::strcmp(core.scene().nodes()[0].render.assetPath, goodProduct.c_str()) == 0,
+          "redo place restores node with asset reference");
+
+    // Replace the asset of the existing node, undo and redo.
+    check(core.replaceNodeAsset(placed, altProduct.c_str()), "replace node asset");
+    check(core.node(placed) != nullptr &&
+              std::strcmp(core.node(placed)->render.assetPath, altProduct.c_str()) == 0,
+          "replaced asset path updated");
+    check(core.commands().undoName() != nullptr &&
+              std::strcmp(core.commands().undoName(), "Remplacer asset") == 0,
+          "replace command named in history");
+    check(core.undo() &&
+              std::strcmp(core.node(placed)->render.assetPath, goodProduct.c_str()) == 0,
+          "undo replace restores previous asset");
+    check(core.redo() &&
+              std::strcmp(core.node(placed)->render.assetPath, altProduct.c_str()) == 0,
+          "redo replace applies new asset");
+    check(!core.replaceNodeAsset(placed, "bad.png") &&
+              !core.replaceNodeAsset(placed, ""),
+          "replace rejects invalid path");
+    check(!core.replaceNodeAsset(kNoNode, altProduct.c_str()), "replace rejects missing node");
+
+    // Save and reload the scene with the asset reference.
+    const std::string scenePath = join(dir, "asset_scene.apex");
+    scene::SceneError error;
+    check(core.saveSceneFile(scenePath.c_str(), "asset scene", &error),
+          "save scene with asset reference");
+    std::string savedText;
+    check(readFile(scenePath, savedText), "saved asset scene readable");
+    check(contains(savedText, "asset \"") && contains(savedText, altProduct.c_str()),
+          "saved scene text contains asset path");
+    EditorCore loaded;
+    check(loaded.loadSceneFile(scenePath.c_str(), &error), "reload scene with asset");
+    check(loaded.scene().size() == 1u, "reloaded scene has one node");
+    if (loaded.scene().size() == 1u) {
+        const SceneNode &reloaded = loaded.scene().nodes()[0];
+        check(reloaded.id == placed && reloaded.name == "good" && reloaded.hasRender &&
+                  std::strcmp(reloaded.render.assetPath, altProduct.c_str()) == 0,
+              "reloaded node keeps asset reference");
+    }
+    memory::ArenaAllocator arena(4u * 1024u * 1024u);
+    World world;
+    check(world.init(arena, 32u), "asset world init");
+    loaded.syncWorld(world);
+    bool worldAssetFound = false;
+    for (u32 slot = 0u; slot < world.count(); ++slot) {
+        if (world.isAlive(slot) && std::strcmp(world.assetPathAt(slot), altProduct.c_str()) == 0) {
+            worldAssetFound = true;
+        }
+    }
+    check(worldAssetFound, "synced world carries asset reference");
+
+    check(loaded.openProject(dir.c_str(), "assets") && loaded.assetCount() == 3u,
+          "reloaded project rescans assets");
+    EditorCore emptyCore;
+    check(!emptyCore.cookAsset(0u) && !emptyCore.lastAssetError().empty(),
+          "cook without project reports error");
+
+    removeTempDir(join(dir, "assets"),
+                  {"model.bin", "good.gltf", "alt.gltf", "bad.png"});
+    removeTempDir(join(dir, ".apex-cache"),
+                  {"alt.apxb", "good.apxb", "bad.apxt", "manifest.txt"});
+    removeTempDir(dir, {"asset_scene.apex"});
+}
+
+void testRigAnimation()
+{
+    std::string dir;
+    if (!makeTempDir(".apex_editor_rig_check", dir)) {
+        check(false, "rig temp dir");
+        return;
+    }
+    EditorCore core;
+    const NodeId node = core.createNode("hero", kNoNode, renderer::MeshId::Box,
+                                        Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 1.0f, 1.0f));
+    check(node != kNoNode, "rig node created");
+    check(core.replaceNodeAsset(node, "assets/runtime_character.apxb"),
+          "rig node references cooked glTF model");
+    const std::string rigPath = join(dir, "hero.apexrig");
+    check(core.importRigForNode(node, rigPath.c_str()), "import rig from cooked glTF model");
+    const SceneNode *imported = core.node(node);
+    check(imported != nullptr && imported->hasRig &&
+              imported->rig.skeleton.joints.size() == 7u && imported->rig.clips.size() == 2u,
+          "rig skeleton and clips imported");
+    if (imported == nullptr || !imported->hasRig || imported->rig.clips.size() < 2u) {
+        removeTempDir(dir, {"hero.apexrig"});
+        return;
+    }
+    check(std::strcmp(imported->rig.clips[0].name, "Idle") == 0 &&
+              std::strcmp(imported->rig.clips[1].name, "Walk") == 0,
+          "rig clip names imported");
+    check(imported->rig.states.size() == 2u && imported->rig.transitions.size() == 1u &&
+              std::strcmp(imported->rig.transitions[0].trigger, "walk") == 0,
+          "default rig state machine built");
+    check(core.commands().undoName() != nullptr &&
+              std::strcmp(core.commands().undoName(), "Importer rig") == 0,
+          "rig import is undoable");
+    animation::RigAsset loadedRig;
+    animation::RigError rigError;
+    check(animation::loadRigAsset(rigPath.c_str(), loadedRig, &rigError),
+          "rig asset file loads");
+    check(animation::rigAssetsEqual(loadedRig, imported->rig), "rig asset file round-trip");
+
+    // Format round-trip with clip event, any-state transition and state speed.
+    animation::RigAsset custom = imported->rig;
+    custom.clips[0].addEvent(0.25f, "footstep");
+    custom.states[0].speed = 1.25f;
+    custom.transitions[0].from = animation::kAnyState;
+    custom.transitions[0].to = 1u;
+    custom.transitions[0].duration = 0.35f;
+    std::string rigText;
+    check(animation::saveRigAssetText(custom, rigText), "rig text serialize");
+    check(contains(rigText, "event 0.25 \"footstep\"") &&
+              contains(rigText, "transition any 1 duration 0.3") &&
+              contains(rigText, "trigger \"walk\""),
+          "rig text contains event and transition");
+    animation::RigAsset parsed;
+    check(animation::parseRigAssetText(rigText.c_str(), rigText.size(), parsed, &rigError),
+          "rig text parse");
+    check(animation::rigAssetsEqual(custom, parsed),
+          "rig text round-trip with event and machine");
+    check(!animation::parseRigAssetText("apexrig 1\nskeleton \"x\"\n", 24, parsed, &rigError),
+          "rig rejects empty skeleton");
+
+    // Key value edit, move, add, remove with undo/redo.
+    const u32 clip = 1u;
+    const u32 track = 0u;
+    const animation::Track &sourceTrack = imported->rig.clips[clip].tracks[track];
+    const u32 keyCountBefore = static_cast<u32>(sourceTrack.times.size());
+    const f32 originalTime = sourceTrack.times[0];
+    const u32 comps = sourceTrack.path == animation::TrackPath::Rotation ? 4u : 3u;
+    f32 values[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    for (u32 c = 0u; c < comps; ++c) {
+        values[c] = sourceTrack.values[c];
+    }
+    const f32 originalValue = values[0];
+    values[0] += 0.25f;
+    check(core.setRigKeyValue(node, clip, track, 0u, values, comps), "rig edit key value");
+    check(core.node(node)->rig.clips[clip].tracks[track].values[0] == values[0],
+          "rig key value updated");
+    check(core.commands().undoName() != nullptr &&
+              std::strcmp(core.commands().undoName(), "Valeur cle") == 0,
+          "key edit command recorded");
+    check(core.undo() && core.node(node)->rig.clips[clip].tracks[track].values[0] == originalValue,
+          "undo key value");
+    check(core.redo() && core.node(node)->rig.clips[clip].tracks[track].values[0] == values[0],
+          "redo key value");
+    const f32 movedTime = originalTime + 0.15f;
+    check(core.moveRigKey(node, clip, track, 0u, movedTime), "rig move key time");
+    check(near(core.node(node)->rig.clips[clip].tracks[track].times[0], movedTime, 1e-4f),
+          "rig key time moved");
+    check(core.undo() &&
+              near(core.node(node)->rig.clips[clip].tracks[track].times[0], originalTime, 1e-4f),
+          "undo move key");
+    check(core.redo() &&
+              near(core.node(node)->rig.clips[clip].tracks[track].times[0], movedTime, 1e-4f),
+          "redo move key");
+    f32 addedValues[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    for (u32 c = 0u; c < comps; ++c) {
+        addedValues[c] = values[c];
+    }
+    addedValues[0] += 0.1f;
+    check(core.addRigKey(node, clip, track, 0.9f, addedValues, comps), "rig add key");
+    check(core.node(node)->rig.clips[clip].tracks[track].times.size() == keyCountBefore + 1u,
+          "rig key added");
+    check(core.commands().undoName() != nullptr &&
+              std::strcmp(core.commands().undoName(), "Ajouter cle") == 0,
+          "add key command recorded");
+    check(core.undo() &&
+              core.node(node)->rig.clips[clip].tracks[track].times.size() == keyCountBefore,
+          "undo add key");
+    check(core.redo() &&
+              core.node(node)->rig.clips[clip].tracks[track].times.size() == keyCountBefore + 1u,
+          "redo add key");
+    const u32 lastKey =
+        static_cast<u32>(core.node(node)->rig.clips[clip].tracks[track].times.size()) - 1u;
+    check(core.removeRigKey(node, clip, track, lastKey), "rig remove key");
+    check(core.node(node)->rig.clips[clip].tracks[track].times.size() == keyCountBefore,
+          "rig key removed");
+    check(core.undo() &&
+              core.node(node)->rig.clips[clip].tracks[track].times.size() == keyCountBefore + 1u,
+          "undo remove key");
+    check(core.redo() &&
+              core.node(node)->rig.clips[clip].tracks[track].times.size() == keyCountBefore,
+          "redo remove key");
+    check(core.addRigTrack(node, clip, 0u, animation::TrackPath::Translation),
+          "rig add track");
+    const u32 addedTrack =
+        static_cast<u32>(core.node(node)->rig.clips[clip].tracks.size()) - 1u;
+    check(core.removeRigTrack(node, clip, addedTrack), "rig remove track");
+
+    // State machine edits: state, transition, initial state, undo/redo.
+    check(core.addRigState(node, "Run", 1u), "rig add state");
+    check(core.node(node)->rig.states.size() == 3u, "rig state added");
+    check(core.setRigState(node, 2u, "Run", 1u, true, 1.5f), "rig edit state");
+    check(core.node(node)->rig.states[2].speed == 1.5f, "rig state speed updated");
+    check(core.addRigTransition(node, 1u, 2u, 0.3f, "run"), "rig add transition");
+    check(core.node(node)->rig.transitions.size() == 2u, "rig transition added");
+    check(core.setRigTransition(node, 1u, 1u, 2u, 0.45f, "sprint"), "rig edit transition");
+    check(std::strcmp(core.node(node)->rig.transitions[1].trigger, "sprint") == 0 &&
+              near(core.node(node)->rig.transitions[1].duration, 0.45f, 1e-4f),
+          "rig transition updated");
+    check(core.setRigInitialState(node, 1u), "rig set initial state");
+    check(core.node(node)->rig.initialState == 1u, "rig initial state updated");
+    check(core.undo() && core.node(node)->rig.initialState == 0u, "undo initial state");
+    check(core.redo() && core.node(node)->rig.initialState == 1u, "redo initial state");
+
+    // Clip preview: pose changes, scene stays clean, stop restores edit pose.
+    core.setDirty(false);
+    const animation::RigAsset rigBeforePreview = core.node(node)->rig;
+    const scene::TransformComponent transformBefore = core.node(node)->transform;
+    check(core.startRigPreview(node, clip), "rig preview start");
+    check(core.rigPreviewActive() && core.rigPreviewPlaying() &&
+              core.rigPreviewPose() != nullptr &&
+              core.rigPreviewPose()->joints.size() == 7u,
+          "rig preview pose sampled");
+    check(core.setRigPreviewPlaying(false), "rig preview pause");
+    check(core.setRigPreviewTime(0.5f), "rig preview scrub first");
+    const animation::Pose poseA = *core.rigPreviewPose();
+    check(core.setRigPreviewTime(0.9f), "rig preview scrub second");
+    const animation::Pose poseB = *core.rigPreviewPose();
+    bool poseDiffers = false;
+    for (usize j = 0u; j < poseA.joints.size() && j < poseB.joints.size(); ++j) {
+        if (std::fabs(poseA.joints[j].rotation.x - poseB.joints[j].rotation.x) > 1e-4f ||
+            std::fabs(poseA.joints[j].rotation.y - poseB.joints[j].rotation.y) > 1e-4f ||
+            std::fabs(poseA.joints[j].rotation.z - poseB.joints[j].rotation.z) > 1e-4f ||
+            std::fabs(poseA.joints[j].rotation.w - poseB.joints[j].rotation.w) > 1e-4f) {
+            poseDiffers = true;
+            break;
+        }
+    }
+    check(poseDiffers, "rig preview pose changes with time");
+    check(!core.dirty(), "rig preview does not dirty scene");
+    check(animation::rigAssetsEqual(core.node(node)->rig, rigBeforePreview),
+          "rig preview does not edit rig");
+    check(core.stopRigPreview() && !core.rigPreviewActive() &&
+              core.rigPreviewPose() == nullptr,
+          "rig preview stop");
+    check(animation::rigAssetsEqual(core.node(node)->rig, rigBeforePreview) &&
+              core.node(node)->transform.position.x == transformBefore.position.x,
+          "rig preview stop restores edit pose");
+
+    // Machine preview: trigger a transition and reach the target state.
+    check(core.startRigMachinePreview(node), "machine preview start");
+    check(core.rigPreviewMachine() && core.rigPreviewState() == 1u,
+          "machine preview initial state");
+    check(core.triggerRigPreview("sprint"), "machine preview trigger");
+    check(core.tickRigPreview(0.05f), "machine preview tick");
+    check(core.rigPreviewTransitioning() && core.rigPreviewState() == 1u,
+          "machine preview transition active");
+    check(core.tickRigPreview(0.5f), "machine preview transition finish tick");
+    check(!core.rigPreviewTransitioning() && core.rigPreviewState() == 2u,
+          "machine preview transition reaches target");
+    check(core.stopRigPreview(), "machine preview stop");
+
+    // Scene save/reload with rig sidecar and explicit rig file round-trip.
+    const std::string scenePath = join(dir, "rig_scene.apex");
+    scene::SceneError error;
+    check(core.saveSceneFile(scenePath.c_str(), "rig scene", &error), "rig save scene");
+    std::string rigSidecar;
+    check(readFile(scenePath + ".rig", rigSidecar), "rig sidecar written");
+    check(contains(rigSidecar, "apexrigscene 1") && contains(rigSidecar, "node \"hero\"") &&
+              contains(rigSidecar, "state \"Run\""),
+          "rig sidecar content");
+    EditorCore loaded;
+    check(loaded.loadSceneFile(scenePath.c_str(), &error), "rig load scene");
+    check(loaded.scene().size() == 1u, "rig loaded scene size");
+    const SceneNode *loadedNode = loaded.scene().size() == 1u ? &loaded.scene().nodes()[0] : nullptr;
+    check(loadedNode != nullptr && loadedNode->hasRig &&
+              animation::rigAssetsEqual(loadedNode->rig, core.node(node)->rig),
+          "rig sidecar restores rig and state machine");
+    check(loadedNode != nullptr &&
+              loadedNode->rig.clips[clip].tracks[track].times.size() == keyCountBefore,
+          "rig loaded key edits preserved");
+    const std::string savedRigPath = join(dir, "saved.apexrig");
+    check(core.saveNodeRig(node, savedRigPath.c_str()), "save node rig file");
+    EditorCore other;
+    const NodeId otherNode = other.createNode("hero2");
+    check(other.loadNodeRig(otherNode, savedRigPath.c_str()), "load node rig file");
+    check(other.node(otherNode) != nullptr && other.node(otherNode)->hasRig &&
+              animation::rigAssetsEqual(other.node(otherNode)->rig, core.node(node)->rig),
+          "node rig file round-trip");
+
+    // Invalid edits are rejected.
+    check(!core.addRigKey(node, clip, track, -1.0f, values, comps),
+          "rig rejects negative key time");
+    check(!core.setRigState(node, 99u, "bad", 0u, true, 1.0f),
+          "rig rejects invalid state");
+    check(!core.addRigTransition(node, 0u, 99u, 0.2f, "x"),
+          "rig rejects invalid transition");
+
+    removeTempDir(dir, {"hero.apexrig", "rig_scene.apex", "rig_scene.apex.rig", "saved.apexrig"});
+}
+
+void testTerrainTools()
+{
+    EditorCore core;
+    check(core.terrain() == nullptr && !core.terrainSelected(), "terrain absent initially");
+    terrain::TerrainDesc desc;
+    desc.size = 16.0f;
+    desc.resolution = 17u;
+    desc.layerCount = 2u;
+    desc.material = renderer::TextureId::Grass;
+    check(core.createTerrain(desc), "terrain created by command");
+    check(core.terrain() != nullptr && core.terrainSelected() && core.scene().hasTerrain,
+          "terrain created and selected");
+    check(core.dirty(), "terrain creation marks the scene dirty");
+    const f32 baseHeight = core.terrain()->heightAt(0.0f, 0.0f);
+    core.setTerrainTool(terrain::BrushMode::Raise);
+    core.setTerrainBrushRadius(4.0f);
+    core.setTerrainBrushStrength(1.0f);
+    check(core.applyTerrainTool(0.0f, 0.0f), "terrain raise command");
+    check(core.terrain()->heightAt(0.0f, 0.0f) > baseHeight + 0.5f, "terrain raise height");
+    check(core.undo(), "terrain raise undo");
+    check(near(core.terrain()->heightAt(0.0f, 0.0f), baseHeight), "terrain undo restores height");
+    check(core.redo(), "terrain raise redo");
+    check(core.terrain()->heightAt(0.0f, 0.0f) > baseHeight + 0.5f, "terrain redo restores height");
+
+    core.setTerrainTool(terrain::BrushMode::Lower);
+    const f32 raised = core.terrain()->heightAt(0.0f, 0.0f);
+    check(core.applyTerrainTool(0.0f, 0.0f), "terrain lower command");
+    check(core.terrain()->heightAt(0.0f, 0.0f) < raised - 0.5f, "terrain lower height");
+    core.setTerrainTool(terrain::BrushMode::Raise);
+    check(core.applyTerrainTool(0.0f, 0.0f), "terrain raise before smooth");
+    core.setTerrainTool(terrain::BrushMode::Smooth);
+    check(core.applyTerrainTool(0.0f, 0.0f), "terrain smooth command");
+
+    const f32 paintBefore = core.terrain()->layerAt(0.0f, 0.0f, 1u);
+    core.setTerrainTool(terrain::BrushMode::Paint);
+    core.setTerrainPaintLayer(1u);
+    core.setTerrainBrushStrength(0.8f);
+    check(core.applyTerrainTool(0.0f, 0.0f), "terrain paint command");
+    check(core.terrain()->layerAt(0.0f, 0.0f, 1u) > paintBefore + 0.4f,
+          "terrain paint layer weight");
+    check(core.undo() && near(core.terrain()->layerAt(0.0f, 0.0f, 1u), paintBefore, 1e-3f),
+          "terrain paint undo");
+    check(core.redo() && core.terrain()->layerAt(0.0f, 0.0f, 1u) > paintBefore + 0.4f,
+          "terrain paint redo");
+
+    check(core.setTerrainMaterial(renderer::TextureId::Asphalt), "terrain material command");
+    check(core.terrain()->material() == renderer::TextureId::Asphalt, "terrain material updated");
+    check(core.undo() && core.terrain()->material() == renderer::TextureId::Grass,
+          "terrain material undo");
+    check(core.redo() && core.terrain()->material() == renderer::TextureId::Asphalt,
+          "terrain material redo");
+
+    const NodeId node = core.createNode("box");
+    check(node != kNoNode, "node created next to terrain");
+    core.select(node);
+    check(!core.terrainSelected(), "node selection clears terrain selection");
+    check(core.selectTerrain() && core.terrainSelected() && core.selection().empty(),
+          "select terrain clears node selection");
+    core.clearSelection();
+    check(!core.terrainSelected(), "clear selection clears terrain selection");
+
+    std::string dir;
+    if (makeTempDir(".apex_editor_terrain_check", dir)) {
+        const std::string scenePath = join(dir, "terrain_scene.apex");
+        const std::vector<f32> savedHeights = core.terrain()->heights();
+        const std::vector<u8> savedLayers = core.terrain()->layers();
+        scene::SceneError error;
+        check(core.saveSceneFile(scenePath.c_str(), "terrain editor", &error),
+              "terrain scene save");
+        EditorCore loaded;
+        check(loaded.loadSceneFile(scenePath.c_str(), &error), "terrain scene load");
+        const terrain::Terrain *t = loaded.terrain();
+        bool same = t != nullptr && t->resolution() == 17u &&
+                    t->material() == renderer::TextureId::Asphalt &&
+                    t->heights().size() == savedHeights.size() &&
+                    t->layers() == savedLayers;
+        if (same) {
+            for (usize i = 0u; i < savedHeights.size(); ++i) {
+                if (!near(t->heights()[i], savedHeights[i], 1e-4f)) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        check(same, "terrain scene round-trips through the editor");
+        removeTempDir(dir, {"terrain_scene.apex"});
+    }
+}
+
+// ------------------------------------------------------- showcase scene
+
+void testShowcaseScene()
+{
+    EditorCore core;
+    scene::SceneError error;
+    check(core.loadSceneFile("scenes/showcase.apex", &error),
+          "showcase scene opens in the editor");
+    check(core.scene().hasTerrain && core.terrain() != nullptr &&
+              core.terrain()->resolution() == 33u,
+          "showcase terrain is present and editable");
+    NodeId hero = kNoNode;
+    for (const SceneNode &node : core.scene().nodes()) {
+        if (node.name == "hero" && node.hasRender &&
+            std::strcmp(node.render.assetPath, "assets/runtime_character.apxb") == 0) {
+            hero = node.id;
+            break;
+        }
+    }
+    check(hero != kNoNode, "showcase hero node references the cooked glTF character");
+    const SceneNode *heroNode = hero != kNoNode ? core.node(hero) : nullptr;
+    check(heroNode != nullptr && heroNode->hasRig && heroNode->rig.clips.size() >= 2u &&
+              heroNode->rig.states.size() == 2u && heroNode->rig.transitions.size() == 2u,
+          "showcase rig sidecar carries skeleton, clips and idle/walk states");
+
+    // Edit the character transform.
+    if (heroNode != nullptr) {
+        scene::TransformComponent moved = heroNode->transform;
+        moved.position.x += 1.5f;
+        moved.position.z -= 0.75f;
+        check(core.setNodeTransform(hero, moved), "showcase hero transform edit");
+    }
+    check(core.renameNode(hero, "hero_edited"), "showcase hero rename edit");
+
+    // Sculpt the terrain.
+    f32 before = 0.0f;
+    if (core.terrain() != nullptr) {
+        before = core.terrain()->heightAt(2.0f, 2.0f);
+        check(core.applyTerrainBrush(2.0f, 2.0f, 8.0f, 2.0f, terrain::BrushMode::Raise),
+              "showcase terrain raise edit");
+        check(core.terrain()->heightAt(2.0f, 2.0f) > before + 0.05f,
+              "showcase terrain height changed");
+    }
+    check(core.dirty(), "showcase edits mark the scene dirty");
+
+    std::string dir;
+    if (makeTempDir(".apex_showcase_edit_check", dir)) {
+        const std::string scenePath = join(dir, "showcase_edit.apex");
+        const std::string rigPath = scenePath + ".rig";
+        check(core.saveSceneFile(scenePath.c_str(), "showcase edited", &error),
+              "showcase edited scene saves");
+        std::string rigText;
+        check(readFile(rigPath, rigText) && contains(rigText, "apexrigscene 1") &&
+                  contains(rigText, "node \"hero_edited\""),
+              "showcase edited scene writes the rig sidecar");
+
+        EditorCore loaded;
+        check(loaded.loadSceneFile(scenePath.c_str(), &error),
+              "showcase edited scene reloads");
+        const NodeId loadedHero = [&loaded]() {
+            for (const SceneNode &node : loaded.scene().nodes()) {
+                if (node.name == "hero_edited") {
+                    return node.id;
+                }
+            }
+            return kNoNode;
+        }();
+        const SceneNode *reloadedHero = loadedHero != kNoNode ? loaded.node(loadedHero) : nullptr;
+        check(reloadedHero != nullptr && near(reloadedHero->transform.position.x, 1.5f, 0.001f) &&
+                  near(reloadedHero->transform.position.z, -0.75f, 0.001f),
+              "showcase hero edit persists after save and reload");
+        check(reloadedHero != nullptr && reloadedHero->hasRig &&
+                  reloadedHero->rig.states.size() == 2u &&
+                  reloadedHero->rig.transitions.size() == 2u,
+              "showcase rig survives save and reload");
+        check(loaded.scene().hasTerrain && loaded.terrain() != nullptr &&
+                  loaded.terrain()->heightAt(2.0f, 2.0f) > before + 0.05f,
+              "showcase terrain edit persists after save and reload");
+        const std::string rigFile = "showcase_edit.apex.rig";
+        removeTempDir(dir, {"showcase_edit.apex", rigFile});
+    }
+}
+
 } // namespace
 
 int main()
@@ -1496,11 +2127,17 @@ int main()
     testSceneHotReload();
     testCodePanel();
     testAnimationPanel();
+    testAssets();
+    testRigAnimation();
+    testTerrainTools();
+    testShowcaseScene();
     if (gFailures != 0) {
         std::fprintf(stderr, "[editor check] %d failure(s)\n", gFailures);
         return 1;
     }
     std::printf("[editor check] docking/layouts, hierarchy/inspector/multi-select, gizmos+snap, "
-                "undo/redo commands, save/load, play/edit return, script+scene hot reload: all rules ok\n");
+                "undo/redo commands, save/load, play/edit return, script+scene hot reload, "
+                "asset panel/cook/place/replace, rig/clips/state machine/preview, "
+                "showcase scene edit/save/reload: all rules ok\n");
     return 0;
 }
