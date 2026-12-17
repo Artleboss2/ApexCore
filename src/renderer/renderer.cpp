@@ -274,6 +274,7 @@ void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u3
     // Baked indices are absolute into the shared array: no base vertex.
     command.firstVertex = 0;
     command.instanceCount = 1;
+    command.flags = 0;
     command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
     command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
     command.uvMeters = uvMeters > 0.01f ? uvMeters : 1.0f;
@@ -312,6 +313,7 @@ void Renderer::drawRange(u32 firstVertex, u32 firstIndex, u32 indexCount, Textur
     command.firstIndex = firstIndex;
     command.firstVertex = firstVertex;
     command.instanceCount = 1;
+    command.flags = 0;
     command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
     command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
     command.roughness = materialRoughness(texture);
@@ -321,6 +323,51 @@ void Renderer::drawRange(u32 firstVertex, u32 firstIndex, u32 indexCount, Textur
     command.emissiveG = emissive.y;
     command.emissiveB = emissive.z;
     materialPolygonOffset(texture, command.polygonOffsetFactor, command.polygonOffsetUnits);
+    for (u32 i = 0; i < 16; ++i) {
+        command.mvp[i] = mvp.m[i];
+        command.model[i] = model.m[i];
+    }
+}
+
+void Renderer::drawImported(u32 firstVertex, u32 firstIndex, u32 indexCount, u32 texture,
+                            u32 color, const Mat4 &model, const Mat4 &viewProjection,
+                            const Material &material, bool doubleSided) noexcept
+{
+    if (count_ + 2 >= maxCommands_) {
+        overflowed_ = true;
+        return;
+    }
+    if (indexCount == 0u) {
+        return;
+    }
+    const Mat4 mvp = viewProjection * model;
+    RenderCommand &command = commands_[count_++];
+    command = RenderCommand{};
+    command.type = static_cast<u32>(CommandType::DrawIndexed);
+    command.mesh = 0;
+    command.texture = texture;
+    command.color = color;
+    command.indexCount = indexCount;
+    command.firstIndex = firstIndex;
+    command.firstVertex = firstVertex;
+    command.instanceCount = 1;
+    command.flags = kRenderImportedMesh | kRenderKeepUv;
+    if (doubleSided) {
+        command.flags |= kRenderDoubleSided;
+    }
+    if (isRuntimeTexture(texture)) {
+        command.flags |= kRenderRuntimeTexture;
+    }
+    command.uvScaleX = 1.0f;
+    command.uvScaleY = 1.0f;
+    command.uvMeters = 1.0f;
+    command.polygonOffsetFactor = 0.0f;
+    command.polygonOffsetUnits = 0.0f;
+    command.roughness = material.roughness;
+    command.metallic = material.metallic;
+    command.emissiveR = material.emissive.x;
+    command.emissiveG = material.emissive.y;
+    command.emissiveB = material.emissive.z;
     for (u32 i = 0; i < 16; ++i) {
         command.mvp[i] = mvp.m[i];
         command.model[i] = model.m[i];
