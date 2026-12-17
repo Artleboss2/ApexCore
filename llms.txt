@@ -41,6 +41,8 @@ Status: In developpement
 - Frame budget: 4.70 ms driving (2 946 triangles, 230 400 pixels), 5.59 ms aim
   trainer, 2.18 ms platformer, 8.55 ms demo (27 257 triangles); APEX_Pbr 1280x720
   about 100 ms. A 60 fps frame has 16.6 ms.
+- Showcase: RenderbudShow runs at 17.08 ms / 59 fps median in CPU 640×360 with
+  FXAA and low shadows (200-frame bench, audio null, offscreen; three runs).
 - Texture repeats use a world size per material (grass and asphalt 4 m, brick and
   checker 2 m, wood 1.5 m, metal 1 m); a flat face builds its UV from the world
   position, and past 2 repeats the detail fades into the tile average.
@@ -64,10 +66,12 @@ Status: In developpement
 | Program | Role |
 | --- | --- |
 | `Renderbud` | demo scene |
-| `ApexEditor` | editor: live 3D viewport, docked scene/inspector, Console/Code/Animation panels, C++ code editor with F5 build, per-node keyframe timeline, undo/redo |
-| `ApexPlatformer` | 2D platformer, orthographic camera |
-| `ApexAimTrainer` | first-person aim trainer |
-| `ApexDrive` | 3D driving simulator |
+| `Renderbud Editor` | editor: live 3D viewport, docked scene/inspector, Console/Code/Animation panels, C++ code editor with F5 build, per-node keyframe timeline, undo/redo |
+| `Renderbud Platformer` | 2D platformer, orthographic camera |
+| `Renderbud Aim Trainer` | first-person aim trainer |
+| `Renderbud Drive` | 3D driving simulator |
+| `RenderbudShow` | playable vertical slice: streamed cells, cooked glTF hero + state machine, colliders + ragdoll, procedural music/3D effects, nav agents, loopback net |
+| `ApexStress` | stress scene: models, lights, LOD, culling, instancing |
 | `ApexSceneCheck` | headless scene parser check |
 | `ApexGameCheck` | headless check of the game rules (build only) |
 | `apex` | CLI: new/build/run/cook/check/bench/shot/package (`--json`, exit 0/1/2) |
@@ -86,6 +90,28 @@ Status: In developpement
 - `apex package` produces Windows ZIP + Renderbud-Setup.exe, Linux DEB + TGZ,
   macOS ZIP + DMG. `packaging/test_cli.sh` runs new/build/run/check per template
   and fails if one takes 5 minutes or more.
+
+## RenderbudShow, tests and CI
+
+- RenderbudShow (`src/showcase/`) runs a 72 m heightfield terrain with 9 streamed
+  cells (16 m load / 28 m unload), a cooked glTF hero with `Idle`/`Walk` state
+  machine, 6 dynamic crates, a 7-joint skeleton ragdoll, procedural music and 3D
+  effects, 4 navigation agents and a UDP loopback demo (`APEX_SHOWCASE_NET=0`
+  disables it). Scene: `scenes/showcase.apex` + `.apex.rig` + 9 cells.
+- Measured CPU 640×360, FXAA, low 512 shadows, `APEX_BENCH=200`, audio null,
+  offscreen: 17.07 / 17.08 / 17.81 ms, median 17.08 ms / 59 fps, ~2 100
+  triangles, 29 draws → 22; 3–4 cells resident. Target 60 fps missed by 1 fps.
+- CTest: `enable_testing()` and 20 tests (19 checkers + `RenderbudShowSmoke`);
+  20/20 pass locally on Windows from the repository root.
+- CI: `.github/workflows/ci.yml` builds Release and runs CTest on Windows
+  (MSYS2 UCRT64), Linux (Vulkan headers) and macOS (Clang/Ninja); Linux and
+  macOS were not run on the test machine.
+- Showcase in Renderbud Editor: `ApexEditorCheck` opens the scene and rig, edits the
+  hero and terrain, saves and reloads; captures `docs/showcase.png` and
+  `docs/editor_showcase.png` reviewed. Interactive mouse editing not replayed.
+- Limits: audio tested on the null backend only, ragdoll is shown with markers
+  and not skinned to the hero mesh, streaming is mirrored into the engine world
+  by hand, network is same-process loopback, and docs/showcase.md lists the rest.
 
 ## Platform status
 
@@ -115,5 +141,5 @@ Status: In developpement
 
 ## More
 
-- `FAQ.md`: 150 questions, a short answer each, and the reason behind it.
+- `FAQ.md`: 155 questions, a short answer each, and the reason behind it.
 - `README.md`: the long description, the architecture and the checks.
