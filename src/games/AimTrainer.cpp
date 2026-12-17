@@ -24,24 +24,11 @@ constexpr apex::f32 kSlideSeconds = 0.07f;
 constexpr apex::f32 kSlideTravel = 0.032f;
 constexpr apex::Vec3 kEye(0.0f, 1.7f, 0.0f);
 
-struct Basis {
-    apex::Vec3 forward;
-    apex::Vec3 right;
-    apex::Vec3 up;
-};
+using Basis = gamelogic::ViewBasis;
 
 Basis cameraBasis(apex::f32 yaw, apex::f32 pitch) noexcept
 {
-    const apex::f32 cp = std::cos(pitch);
-    const apex::f32 sp = std::sin(pitch);
-    const apex::f32 cy = std::cos(yaw);
-    const apex::f32 sy = std::sin(yaw);
-
-    Basis basis;
-    basis.forward = apex::Vec3(-sy * cp, sp, -cy * cp);
-    basis.right = apex::Vec3(cy, 0.0f, -sy);
-    basis.up = apex::normalize(apex::cross(basis.right, basis.forward));
-    return basis;
+    return gamelogic::viewBasis(yaw, pitch);
 }
 
 // A target is a red ball with a white bullseye ball in front: two entities that
@@ -313,9 +300,6 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
         targetBody_[index] = physics_.addBody(desc);
     }
 
-    const apex::Vec3 bullseyePosition = target.position + apex::Vec3(0.0f, 0.0f,
-                                                                     target.radius * 0.72f);
-
     apex::World &world = engine.world();
     if (!target.root.valid()) {
         apex::scene::PrefabOverride ov;
@@ -333,7 +317,6 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
     world.setScale(target.ball, apex::Vec3(target.radius * 2.0f));
     world.setPosition(target.bullseye, apex::Vec3(0.0f, 0.0f, target.radius * 0.72f));
     world.setScale(target.bullseye, apex::Vec3(target.radius * 0.9f));
-    (void)bullseyePosition;
 }
 
 void AimTrainer::restart(apex::Engine &engine) noexcept
