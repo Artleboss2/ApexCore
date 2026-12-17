@@ -222,4 +222,60 @@ CarMoveResult moveCarWithCollisions(apex::physics::PhysicsWorld &world, apex::f3
     return result;
 }
 
+void AimSettings::reset() noexcept
+{
+    *this = AimSettings{};
+}
+
+ apex::f32 clampAimSensitivity(apex::f32 sensitivity) noexcept
+{
+    return apex::clampf(sensitivity, kAimSensitivityMin, kAimSensitivityMax);
+}
+
+ apex::u32 aimTargetCount(apex::u32 mode) noexcept
+{
+    switch (mode) {
+    case 0u:
+        return 6u;
+    case 1u:
+        return 4u;
+    case 2u:
+        return 2u;
+    default:
+        return 1u;
+    }
+}
+
+ apex::Vec3 aimCrosshairColor(apex::u32 index) noexcept
+{
+    switch (index % kAimColorCount) {
+    case 1u:
+        return apex::Vec3(0.30f, 0.96f, 0.36f); // vert
+    case 2u:
+        return apex::Vec3(0.26f, 0.86f, 1.00f); // cyan
+    case 3u:
+        return apex::Vec3(1.00f, 0.86f, 0.22f); // jaune
+    case 4u:
+        return apex::Vec3(1.00f, 0.38f, 0.78f); // rose
+    default:
+        return apex::Vec3(0.96f, 0.98f, 1.00f); // blanc
+    }
+}
+
+ apex::Vec3 aimTargetColor(apex::u32 index) noexcept
+{
+    switch (index % kAimColorCount) {
+    case 1u:
+        return apex::Vec3(1.00f, 0.56f, 0.14f); // orange
+    case 2u:
+        return apex::Vec3(0.22f, 0.54f, 1.00f); // bleu
+    case 3u:
+        return apex::Vec3(0.28f, 0.82f, 0.36f); // vert
+    case 4u:
+        return apex::Vec3(0.68f, 0.36f, 0.96f); // violet
+    default:
+        return apex::Vec3(0.88f, 0.16f, 0.13f); // rouge
+    }
+}
+
 } // namespace gamelogic
