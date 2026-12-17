@@ -59,9 +59,9 @@ Trois conséquences, qui sont devenues les règles du projet :
 
 | Exécutable | Type | Commandes |
 | --- | --- | --- |
-| `ApexPlatformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
-| `ApexAimTrainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer, Échap libère le pointeur |
-| `ApexDrive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop, chrono au tour | W/S accélérer et freiner, A/D braquer, R pour repartir |
+| `Renderbud Platformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
+| `Renderbud Aim Trainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer, Échap libère le pointeur |
+| `Renderbud Drive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop, chrono au tour | W/S accélérer et freiner, A/D braquer, R pour repartir |
 
 Le personnage de la plateforme est un assemblage de sept boîtes texturées
 (corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de l'aim
@@ -83,7 +83,7 @@ autour.
 
 ## L'éditeur
 
-`ApexEditor` est la fenêtre où on code, scène ou jeu complet. Un `.apex` place
+`Renderbud Editor` est la fenêtre où on code, scène ou jeu complet. Un `.apex` place
 les entités, un `.cpp` porte la logique du jeu, un `.apexscript` le script. Pas
 de fichier à ouvrir à la main : on écrit le texte, on appuie sur **F5**, la scène
 est relue ou le projet est recompilé, et le rendu suit dans le viewport.
@@ -170,7 +170,7 @@ maillages, et le rastraiseur ne change pas d'une ligne.
   visible avant tout calcul.
 
 `APEX_PROFILE=1` imprime la santé du cache : `patches 0 tesselles, 2 en cache`,
-la preuve qu'une image immobile ne paie rien. Dans `ApexDrive`, les deux
+la preuve qu'une image immobile ne paie rien. Dans `Renderbud Drive`, les deux
 collines de l'ovale sont deux patchs.
 
 Une scène est une ligne par entité :
@@ -203,8 +203,8 @@ L'analyseur est dans `src/editor/SceneParser.cpp`, partagé par l'éditeur et pa
 un vérificateur sans fenêtre. Une scène peut donc être ouverte au démarrage :
 
 ```sh
-./build/ApexEditor.exe scenes/courtyard.apex
-APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
+./build/RenderbudEditor.exe scenes/courtyard.apex
+APEX_SCENE=scenes/courtyard.apex ./build/RenderbudEditor.exe
 ```
 
 ![Deuxième scène dans l'éditeur](docs/editor-courtyard.png)
@@ -241,7 +241,7 @@ modifiable et en fichier STEP.
 
 La caisse est une source paramétrique (`models/crate.scad`), la même pièce en
 STL, et un en-tête C++ écrit par le cuiseur. Le maillage cuit répond à
-`Mesh::Prop` en C++ et au nom `crate` dans une scène ; `ApexDrive` en pose trois
+`Mesh::Prop` en C++ et au nom `crate` dans une scène ; `Renderbud Drive` en pose trois
 à côté de la ligne de départ et `scenes/courtyard.apex` en place trois dans la
 cour. Sans l'en-tête, le moteur compile quand même, et l'objet ne dessine tout
 simplement rien. Détails : [models/README.md](models/README.md).
@@ -292,13 +292,13 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/Renderbud.exe        # demo
-./build/ApexEditor.exe      # editor: code on the right, render on the left
-./build/ApexEditor.exe scenes/courtyard.apex
+./build/RenderbudEditor.exe      # editor: code on the right, render on the left
+./build/RenderbudEditor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
 ./build/ApexGameCheck.exe   # regles des jeux, entrees scriptees, sans fenetre
-./build/ApexPlatformer.exe
-./build/ApexAimTrainer.exe
-./build/ApexDrive.exe
+./build/RenderbudPlatformer.exe
+./build/RenderbudAimTrainer.exe
+./build/RenderbudDrive.exe
 ```
 
 Les cinq exécutables se lancent aussi par double-clic. Ils sont compilés en
@@ -330,12 +330,12 @@ La fenêtre se ferme avec la croix, ou avec `Engine::quit()`. Le titre affiche
 Pour une capture reproductible (documentation, test) :
 
 ```sh
-APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
-APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
-APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
-APEX_DEPTH16=1 ./build/ApexDrive.exe                                            # low-memory u16 depth
-APEX_NOBIAS=1 ./build/ApexDrive.exe                                             # no polygon offset
-APEX_AA=msaa4 ./build/ApexDrive.exe                                             # off | fxaa (default) | msaa2 | msaa4
+APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/RenderbudDrive.exe
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/RenderbudDrive.exe   # time per phase
+APEX_THREADS=1 ./build/RenderbudDrive.exe                                            # one thread only
+APEX_DEPTH16=1 ./build/RenderbudDrive.exe                                            # low-memory u16 depth
+APEX_NOBIAS=1 ./build/RenderbudDrive.exe                                             # no polygon offset
+APEX_AA=msaa4 ./build/RenderbudDrive.exe                                             # off | fxaa (default) | msaa2 | msaa4
 ```
 
 Le moteur rend 60 frames, écrit `frame.bmp` (24 bits) et quitte : aucun clic ni
@@ -661,7 +661,7 @@ les pneus et la base de la colline (pas de peter-panning) et aucun pixel de sol
 ou de carrosserie éclairé ne montre d'acné. `Low`, `Medium` et `High` diffèrent
 seulement par la netteté/le bruit de bord (PCF 3×3 vs 5×5, 2 à 4 cascades) ;
 `APEX_SHADOW_BAKE=1` produit une image identique au bit près au `Medium`
-dynamique sur cette scène immobile. `ApexDrive` affiche aussi les ombres de la
+dynamique sur cette scène immobile. `Renderbud Drive` affiche aussi les ombres de la
 voiture et des caisses.
 
 Coût mesuré sur `ApexShadow` en 1280×720, FXAA par défaut, 200 trames, médiane de
@@ -695,16 +695,16 @@ defaut, un seul programme lance a la fois), campagne du 17 decembre 2026 :
 
 | Scene | Resolution | Triangles | Pixels | Raster | i/s |
 | --- | --- | --- | --- | --- | --- |
-| `ApexDrive` | 640×360 | 2 946 | 230 400 | 4,70 / 4,71 / 4,80 ms | 213 / 212 / 208 |
-| `ApexAimTrainer` | 640×360 | 9 361 | 230 400 | 5,59–5,60 ms | 178–179 |
-| `ApexPlatformer` | 640×360 | 252 | 230 400 | 2,15–2,21 ms | 452–465 |
+| `Renderbud Drive` | 640×360 | 2 946 | 230 400 | 4,70 / 4,71 / 4,80 ms | 213 / 212 / 208 |
+| `Renderbud Aim Trainer` | 640×360 | 9 361 | 230 400 | 5,59–5,60 ms | 178–179 |
+| `Renderbud Platformer` | 640×360 | 252 | 230 400 | 2,15–2,21 ms | 452–465 |
 | demo `Renderbud` | 640×360 | 27 257 | 230 400 | 8,55 ms | 117 |
 | `ApexPbr` (reference) | 1280×720 | 7 801 | 778 065 | 100,29 ms | 10 |
 
 `ApexPbr` est repris de la campagne precedente (non remesure). La cible de
-conduite, **≥140 i/s à 640×360 sur 4 threads CPU**, est tenue : `ApexDrive`
+conduite, **≥140 i/s à 640×360 sur 4 threads CPU**, est tenue : `Renderbud Drive`
 tourne à 208–213 i/s (mediane 4,71 ms / 212 i/s). Matrice ombres/AA sur
-`ApexDrive` (meme protocole) : `APEX_SHADOWS=0` 3,18 ms / 314 i/s ;
+`Renderbud Drive` (meme protocole) : `APEX_SHADOWS=0` 3,18 ms / 314 i/s ;
 `APEX_SHADOW_QUALITY=low APEX_SHADOW_RES=512` 4,23 ms / 236 i/s ;
 `APEX_AA=msaa4` 6,15 ms / 163 i/s ; `APEX_SHADOW_BAKE=1` 7,28 ms / 137 i/s
 (camera mobile : le bake est reinvalide chaque frame) ; `APEX_AA=off`
@@ -716,7 +716,7 @@ budget de 16,6 ms a 60 fps en 640×360.
 et FXAA ≈1,6 ms (≈1,6 %). En 1280×720, `ApexPbr` tourne a ~10 i/s :
 c'est une scene de reference lourde, pas une scene de jeu.
 
-Même bench pour la profondeur, sur `ApexDrive` lors de la campagne profondeur
+Même bench pour la profondeur, sur `Renderbud Drive` lors de la campagne profondeur
 (machine plus chargée) : **f32 17,16 ms / 58 i/s**, **u16 (`APEX_DEPTH16=1`)
 16,80 ms / 59 i/s**. L'écart est dans le bruit de la machine (passages jusqu'à
 31 ms pendant la campagne) ; le gain du mode u16 est surtout la mémoire :
@@ -724,7 +724,7 @@ Même bench pour la profondeur, sur `ApexDrive` lors de la campagne profondeur
 contrôle dans `docs/depth-compare.png` (route/herbe, murs coplanaires avec et
 sans offset, scène de 1 km en f32 et u16).
 
-Images AA : `docs/aa-drive.png` (les quatre modes sur ApexDrive), `docs/aa-roof.png`
+Images AA : `docs/aa-drive.png` (les quatre modes sur Renderbud Drive), `docs/aa-roof.png`
 (toit de voiture vu de près en 1280×720, zoom ×2 : l'escalier disparaît en MSAA
 4×, FXAA lisse les mêmes arêtes pour ~3,6 % de coût) et `docs/aa-slow.png`
 (caméra en orbite lente, FXAA et MSAA 4× à deux images rapprochées : aucun
@@ -732,10 +732,27 @@ autre artefact, pas de scintillement avec le mouvement lent).
 
 Une frame à 60 fps dispose de 16,6 ms. Avec le PBR complet, les trois jeux et
 la démo tiennent ce budget en 640×360 sur ce CPU (2,2 à 8,6 ms mesurés), et la
-cible de 140–160 i/s est tenue pour `ApexDrive` ; `ApexPbr` 720p reste une
+cible de 140–160 i/s est tenue pour `Renderbud Drive` ; `ApexPbr` 720p reste une
 scène de référence lourde (~10 i/s). `APEX_PROFILE=1` imprime les mêmes
 compteurs, avec le temps de chaque phase (les pixels comptés dépassent un peu
 l'écran, parce que l'herbe sous la route est encore dessinée).
+
+**Scène de stress (17 décembre 2026).** `ApexStress` (`src/tools/StressScene.cpp`)
+cuit trois modèles procéduraux avec des LOD v4 par clustering de sommets
+(1 472/868/252, 1 280/616/136 et 2 480/912/252 triangles), dessine 31 instances
+(50 384 triangles de base) avec 32 lumières (16 évaluées par pixel) et une caméra
+en orbite. Le renderer choisit le LOD par taille projetée, élague par boîte
+englobante à 8 coins et fusionne les dessins opaques identiques en commandes
+instanciées ; le bench imprime la ligne `[bench]` et une ligne de compteurs
+`[render]`. Mesuré avec `APEX_OFFSCREEN=1 APEX_BENCH=200` : CPU 640×360, ombres
+off, AA off, médiane de 3 passages **25,31 ms / 40 i/s** (cible ≥60 i/s manquée ;
+50 384 triangles de base → 8 035 dessinés, LOD 2/16/5/0, 8 boîtes éliminées,
+24 dessins → 9 commandes). GPU D3D11 (Intel HD Graphics 5500, intégré) 1080p,
+250 000 triangles de base (`APEX_STRESS_MULT=5`) : médiane **100,08 ms / 10 i/s**
+(cible 60 i/s manquée) ; la scène 50k tourne à 69,48 ms / 14 i/s. Protocole
+complet, compteurs et limites : `docs/stress.md` ; captures : `docs/stress.png`
+et `docs/stress_gpu.png`. Capture : `APEX_OFFSCREEN=1 APEX_SHOT=bmp
+./build/ApexStress.exe`.
 
 **Ce que le moteur ne fait pas.** Une frame de jeu triple A, c'est des millions de
 triangles, plusieurs gigaoctets de textures et des milliers de shaders : il faut un
@@ -759,6 +776,32 @@ verrière de voiture, piste) plus la caisse cuite optionnelle et les patchs de
 Bézier tessellés. Le nombre de répétitions d'une texture est envoyé par draw
 (`uvScale` = taille / textureMeters), donc une route de 60 m affiche des texels
 carrés au lieu d'étirer une seule image.
+
+### RenderbudShow : tranche verticale jouable
+
+`RenderbudShow` assemble les briques runtime des prompts 31–44 dans un petit
+monde jouable : 9 cellules streamées (24 m chacune, 3 props par cellule, rayon
+16 m en chargement / 28 m en déchargement) recopiées dans le monde du moteur ; le
+héros glTF cuit `assets/runtime_character.apxb` avec squelette, clips
+`Idle`/`Walk` et machine à états ; 6 caisses dynamiques à collider boîte sur un
+terrain heightfield de 72 m, plus 7 marqueurs de ragdoll squelettique (impulsion
+au 8e pas fixe) ; musique procédurale en boucle et pas/balises 3D ; 4 agents de
+navigation sur une grille 80×80 ; et une démo réseau UDP loopback
+(`APEX_SHOWCASE_NET=0` la désactive). Commandes : `WASD` déplacer, `Shift`
+courir, `Space` impulsion ragdoll, `R` réinitialiser les caisses ; sans entrée
+le héros suit une patrouille circulaire déterministe. La scène éditable
+`scenes/showcase.apex` est livrée avec son sidecar `.rig` et 9 fichiers
+`.apexcell` ; `APEX_SHOWCASE_REGEN=1` les régénère, sinon les fichiers existants
+sont conservés.
+
+Vérifications sans fenêtre et captures : `APEX_SHOWCASE_SMOKE=1` contrôle
+terrain, animation du héros, physique, streaming, navigation, ragdoll, audio et
+réseau avant de sortir ; les captures sont `docs/showcase.png` et
+`docs/editor_showcase.png`. Sur le portable de test en CPU 640×360 (FXAA,
+ombres low 512, `APEX_BENCH=200`, audio nul, hors écran), trois passages donnent
+17,07 / 17,08 / 17,81 ms, médiane **17,08 ms / 59 fps** avec environ 2 100
+triangles, dessins 29→22, 29 instances, 2 lots et 3–4 cellules chargées. Détail
+et limites dans `docs/showcase.md`.
 
 ### La couche fenêtre
 
@@ -924,7 +967,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   ni peter-panning ; `Low`/`Medium`/`High` et `APEX_SHADOW_BAKE=1` (image identique
   au bit près) contrôlés ; coût 1280×720 mesuré à +23,7 % en `Medium` dynamique
   et +17,8 % en bake (médiane de trois passages, budget +30 % respecté) ;
-  `ApexDrive` avec ombres et `APEX_DEPTH16=1 APEX_AA=msaa4` contrôlés.
+  `Renderbud Drive` avec ombres et `APEX_DEPTH16=1 APEX_AA=msaa4` contrôlés.
 - L'éditeur rend en 1280×720 sans mise à l'échelle (le texte reste net),
   avec FXAA par défaut et le scissor qui ne dessine que le viewport : capture
   `docs/editor.png`, panneaux et barre de titre intacts.
@@ -936,7 +979,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   ligne 6 colonne 8 dans le panneau de code, puis `flèche bas`, donnent bien
   `Ligne 7, Col 8` dans la barre d'état (capture d'écran de la fenêtre).
 - Éditeur de code vérifié par envoi de messages :
-  `ApexEditor.exe src/games/Drive.cpp` ouvre `Drive.cpp` dans son onglet, garde la
+  `RenderbudEditor.exe src/games/Drive.cpp` ouvre `Drive.cpp` dans son onglet, garde la
   scène par défaut dans le viewport (7 entités), `Ctrl+S` réécrit le fichier et
   `F5` lance la compilation (`build ok` dans la barre d'état, `build.log` =
   `ninja: no work to do`).
@@ -947,7 +990,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   `{\n  x`, `Ctrl+Début` place le curseur en tête du fichier.
 - Patchs vérifiés : `APEX_PROFILE=1` imprime `0 tesselles, 2 en cache` sur une
   image immobile, et la capture de la conduite montre les deux collines lisses.
-- Icône vérifiée : `ExtractAssociatedIcon` sur `ApexDrive.exe` rend bien le
+- Icône vérifiée : `ExtractAssociatedIcon` sur `RenderbudDrive.exe` rend bien le
   triangle cyan, les coins de chaque taille sont transparents, et les six
   exécutables sont en sous-système GUI sauf `ApexSceneCheck` (outil console).
 - Compilation silencieuse vérifiée : F5 dans l'éditeur écrit
@@ -969,12 +1012,34 @@ target_link_libraries(MyGame PRIVATE renderbud)
   montrent l'herbe, l'asphalte, les briques, les roues, les cibles, les reflets
   du métal, la barre de titre de l'éditeur et le texte coloré du panneau de
   code.
+- RenderbudShow vérifié sans fenêtre : le smoke CTest (180 trames, hors écran)
+  affiche `ok: cells=4 props=12 hero=animating bodies=26 ragdoll=7 nav=4/4
+  audio=null net=connected/2 snapshots steps=106` ; avec `APEX_SHOWCASE_NET=0`
+  il affiche `net=off/0`. Bench CPU médian 17,08 ms / 59 fps en 640×360 ; limites
+  dans `docs/showcase.md`.
+- CTest : `enable_testing()` et 20 tests (19 checkers plus `RenderbudShowSmoke`),
+  tous verts localement sous Windows depuis la racine (`ctest --test-dir build
+  --output-on-failure`, environ 44 s). `.github/workflows/ci.yml` lance le build
+  Release et CTest sous Windows (MSYS2 UCRT64), Linux et macOS ; les jobs Linux
+  et macOS n'ont pas été exécutés sur cette machine.
+- Showcase dans l'éditeur vérifié sans fenêtre : `ApexEditorCheck` ouvre
+  `scenes/showcase.apex`, trouve le terrain et le rig sidecar, modifie la
+transform et le nom du héros, sculpte le terrain, sauvegarde et recharge ; la
+capture hors écran `docs/editor_showcase.png` montre la scène, la hiérarchie et
+la console. L'édition interactive à la souris dans la fenêtre n'a pas été
+rejouée.
 - Les backends GPU rendent les mêmes scènes et partagent le repli CPU ; le
   rastraiseur CPU reste le chemin de référence quand aucun device natif n'est
   disponible.
 
 ## Étape suivante
 
-Valider le chemin Metal sur une machine macOS (trois jeux, parité visuelle avec
+Prochaines priorités après le prompt 44 (voir `docs/showcase.md`) : brancher le
+monde streamé directement sur le rendu et la physique, appliquer le ragdoll au
+maillage skiné, lire de vrais sons sur un périphérique audio réel, vérifier la CI
+Linux/macOS, et passer RenderbudShow sous 16,6 ms en 640×360.
+
+Étape précédente : valider le chemin Metal sur une machine macOS (trois jeux, parité visuelle avec
 la référence CPU, repli), puis : un pool de threads sur les tuiles (les tuiles
-sont déjà indépendantes), et culling par volume englobant plutôt que par centre.
+sont déjà indépendantes), et un chemin SIMD dédié à l'instanciation côté CPU
+(LOD, culling par boîte et batching de commandes sont déjà en place).
