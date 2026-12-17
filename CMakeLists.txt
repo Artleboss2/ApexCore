@@ -131,6 +131,7 @@ add_library(renderbud STATIC
   src/physics/physics_world.cpp
   src/physics/scene_bridge.cpp
   src/physics/character.cpp
+  src/sim/simulation.cpp
   src/platform/gamepad.cpp
   src/audio/audio.cpp
   ${APEX_PLATFORM_SOURCES}
@@ -352,6 +353,15 @@ target_compile_options(ApexSceneV2Check PRIVATE
 add_executable(ApexStreamCheck src/scene/StreamingCheck.cpp)
 target_link_libraries(ApexStreamCheck PRIVATE renderbud)
 target_compile_options(ApexStreamCheck PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
+
+# Headless deterministic simulation check: order queue, spatial hash,
+# collisions, machines, 50 000-unit battle, 1/4-thread bit-identical state,
+# per-step times and memory.
+add_executable(ApexSimCheck src/sim/SimCheck.cpp)
+target_link_libraries(ApexSimCheck PRIVATE renderbud)
+target_compile_options(ApexSimCheck PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
 )
 
