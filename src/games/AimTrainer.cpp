@@ -1,8 +1,10 @@
 // ApexAimTrainer: first-person aim trainer written with the public API.
 //
 // The pistol is a small assembly of textured boxes attached to the camera; the
-// targets are textured spheres on an asphalt range. Mouse look, click to shoot,
-// 60 second session, score and accuracy in the title bar.
+// targets are flat square plates on an asphalt range, as in a CS-style aim
+// trainer. Mouse look, click to shoot, 60 second session, score and accuracy in
+// the title bar. Tab opens the settings: sensitivity, performance mode
+// (6/4/2/1 targets), crosshair colour and target colour.
 
 #include <cmath>
 #include <cstdio>
@@ -15,7 +17,6 @@ namespace {
 
 constexpr apex::u32 kEntityCapacity = 128;
 constexpr apex::u32 kTargetCount = 6;
-constexpr apex::f32 kSensitivity = 0.0022f;
 constexpr apex::f32 kSessionSeconds = 60.0f;
 constexpr apex::f32 kFlashSeconds = 0.05f;
 // One full slide cycle of a service pistol takes about 40 ms; 70 ms reads better
@@ -31,8 +32,8 @@ Basis cameraBasis(apex::f32 yaw, apex::f32 pitch) noexcept
     return gamelogic::viewBasis(yaw, pitch);
 }
 
-// A target is a red ball with a white bullseye ball in front: two entities that
-// read as a shooting target from the firing line.
+// A target is a square plate with a smaller square centre in front: two boxes
+// that read as a csgo-style aim target from the firing line.
 struct Target {
     apex::Vec3 position{0.0f};
     apex::f32 radius = 0.5f;
@@ -56,6 +57,8 @@ private:
     void spawnWeapon(apex::Engine &engine) noexcept;
     void updateWeapon(apex::Engine &engine, const Basis &basis, apex::f32 dt) noexcept;
     void drawCrosshair(apex::Engine &engine) const noexcept;
+    void drawSettings(apex::Engine &engine) noexcept;
+    void applyTargetMode(apex::Engine &engine) noexcept;
     void restart(apex::Engine &engine) noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
 
@@ -73,7 +76,13 @@ private:
     apex::u32 shots_ = 0;
     apex::u32 best_ = 0;
     gamelogic::AimStats aim_;
+    gamelogic::AimSettings settings_;
+    apex::u32 activeTargets_ = kTargetCount;
     apex::u32 spawnCounter_ = 0;
+    bool settingsOpen_ = false;
+    bool tabWasDown_ = false;
+    bool escWasDown_ = false;
+    bool modeDirty_ = false;
 
     Target targets_[kTargetCount]{};
     apex::physics::PhysicsWorld physics_;
@@ -92,7 +101,7 @@ private:
     apex::Entity rearSight_;
     apex::Entity flash_;
 
-    char status_[96]{};
+    char status_[128]{};
 };
 
 void buildAimPrefabs(apex::scene::PrefabLibrary &lib) noexcept
@@ -185,13 +194,12 @@ void buildAimPrefabs(apex::scene::PrefabLibrary &lib) noexcept
     target.nodeCount = 3;
     node(target.nodes[0], "target", -1);
     target.nodes[0].hasRender = false;
-    node(target.nodes[1], "ball", 0);
-    target.nodes[1].render.mesh = Mesh::Sphere;
+    node(target.nodes[1], "square", 0);
+    target.nodes[1].render.mesh = Mesh::Box;
     material(target.nodes[1], Texture::White, Vec3(0.88f, 0.16f, 0.13f));
-    node(target.nodes[2], "bullseye", 0);
-    target.nodes[2].render.mesh = Mesh::Sphere;
+    node(target.nodes[2], "center", 0);
+    target.nodes[2].render.mesh = Mesh::Box;
     material(target.nodes[2], Texture::White, Vec3(0.96f, 0.95f, 0.90f));
-    target.nodes[2].transform.scale = Vec3(0.9f);
     (void)lib.add(target);
 }
 
@@ -286,7 +294,7 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
                                           0.55f, 1.0f);
     target.radius = (0.45f + 0.40f * apex::hash01(seed, 4u)) * shrink;
 
-    // Physics target: a static sphere used by the shot raycast.
+    // Physics target: a static square plate used by the shot raycast.
     if (targetBody_[index] != apex::physics::kInvalidBody) {
         physics_.removeBody(targetBody_[index]);
         targetBody_[index] = apex::physics::kInvalidBody;
@@ -294,7 +302,7 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
     {
         apex::physics::BodyDesc desc;
         desc.type = apex::physics::BodyType::Static;
-        desc.shape = apex::physics::Shape::sphere(target.radius);
+        desc.shape = apex::physics::Shape::box(apex::Vec3(target.radius, target.radius, 0.06f));
         desc.position = target.position;
         desc.friction = 0.5f;
         targetBody_[index] = physics_.addBody(desc);
@@ -314,9 +322,36 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
     } else {
         world.setPosition(target.root, target.position);
     }
-    world.setScale(target.ball, apex::Vec3(target.radius * 2.0f));
-    world.setPosition(target.bullseye, apex::Vec3(0.0f, 0.0f, target.radius * 0.72f));
-    world.setScale(target.bullseye, apex::Vec3(target.radius * 0.9f));
+    world.setColor(target.ball, gamelogic::aimTargetColor(settings_.targetColor));
+    world.setScale(target.ball, apex::Vec3(target.radius * 2.0f, target.radius * 2.0f, 0.12f));
+    world.setPosition(target.bullseye, apex::Vec3(0.0f, 0.0f, 0.075f));
+    world.setScale(target.bullseye, apex::Vec3(target.radius, target.radius, 0.05f));
+}
+
+void AimTrainer::applyTargetMode(apex::Engine &engine) noexcept
+{
+    activeTargets_ = gamelogic::aimTargetCount(settings_.performanceMode);
+    if (activeTargets_ < 1u) {
+        activeTargets_ = 1u;
+    }
+    if (activeTargets_ > kTargetCount) {
+        activeTargets_ = kTargetCount;
+    }
+    apex::World &world = engine.world();
+    for (apex::u32 i = 0; i < kTargetCount; ++i) {
+        if (i < activeTargets_) {
+            placeTarget(engine, i);
+        } else {
+            if (targetBody_[i] != apex::physics::kInvalidBody) {
+                physics_.removeBody(targetBody_[i]);
+                targetBody_[i] = apex::physics::kInvalidBody;
+            }
+            if (targets_[i].ball.valid()) {
+                world.setScale(targets_[i].ball, apex::Vec3(0.0f));
+                world.setScale(targets_[i].bullseye, apex::Vec3(0.0f));
+            }
+        }
+    }
 }
 
 void AimTrainer::restart(apex::Engine &engine) noexcept
@@ -328,7 +363,14 @@ void AimTrainer::restart(apex::Engine &engine) noexcept
     aim_.resetSession();
     look_.reset();
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
-        placeTarget(engine, i);
+        if (i < activeTargets_) {
+            placeTarget(engine, i);
+        } else {
+            if (targetBody_[i] != apex::physics::kInvalidBody) {
+                physics_.removeBody(targetBody_[i]);
+                targetBody_[i] = apex::physics::kInvalidBody;
+            }
+        }
     }
 }
 
@@ -336,7 +378,7 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
 {
     const apex::u32 accuracy = shots_ > 0 ? (hits_ * 100u) / shots_ : 0u;
     std::snprintf(status_, sizeof(status_),
-                  "Score: %u | Precision: %u%% | Serie: %u | Ref: %.2f s | Temps: %u s",
+                  "Score: %u | Precision: %u%% | Serie: %u | Ref: %.2f s | Temps: %u s | Tab: reglages",
                   static_cast<unsigned>(score_), static_cast<unsigned>(accuracy),
                   static_cast<unsigned>(aim_.streak), static_cast<double>(aim_.bestReaction),
                   static_cast<unsigned>(time_));
@@ -345,15 +387,15 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
 
 void AimTrainer::drawCrosshair(apex::Engine &engine) const noexcept
 {
-    if (!grabbed_) {
+    if (!grabbed_ || settingsOpen_) {
         return;
     }
     const apex::Config &config = engine.config();
     const gamelogic::CrosshairLayout layout = gamelogic::crosshairFor(
         static_cast<apex::i32>(config.renderWidth),
         static_cast<apex::i32>(config.renderHeight));
-    const apex::Vec3 outline(0.04f, 0.05f, 0.07f);
-    const apex::Vec3 fill(0.96f, 0.98f, 1.0f);
+    const apex::Vec3 fill = gamelogic::aimCrosshairColor(settings_.crosshairColor);
+    const apex::Vec3 outline = fill * 0.22f;
     for (apex::u32 i = 0; i < layout.count; ++i) {
         const gamelogic::PixelRect &rect = layout.rects[i];
         engine.fillRect(rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2, outline);
@@ -371,8 +413,10 @@ void AimTrainer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
     // Look, camera and weapon run at the render rate, independent of the 60 Hz
     // fixed step. A click is latched for the next fixed step.
     const apex::Vec2 delta = engine.mouseDelta();
-    look_.move(delta.x, delta.y, kSensitivity);
-    if (engine.mouseClicked(apex::MouseButton::Left)) {
+    if (!settingsOpen_) {
+        look_.move(delta.x, delta.y, settings_.sensitivity);
+    }
+    if (!settingsOpen_ && engine.mouseClicked(apex::MouseButton::Left)) {
         clicked_ = true;
     }
     const Basis basis = cameraBasis(look_.yaw, look_.pitch);
@@ -383,6 +427,143 @@ void AimTrainer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
 void AimTrainer::onOverlay(apex::Engine &engine) noexcept
 {
     drawCrosshair(engine);
+    if (settingsOpen_) {
+        drawSettings(engine);
+    }
+}
+
+void AimTrainer::drawSettings(apex::Engine &engine) noexcept
+{
+    apex::ui::Context &ui = engine.ui();
+    const apex::ui::Theme &th = ui.theme();
+
+    apex::ui::PanelOptions screen;
+    screen.item.width = ui.width();
+    screen.item.height = ui.height();
+    screen.direction = apex::ui::Dir::Column;
+    screen.align = apex::ui::Align::Center;
+    screen.justify = apex::ui::Justify::Center;
+    screen.background = apex::ui::Color::rgb(0x05070c, 165);
+    ui.beginId(apex::ui::hashId("aim.settings.screen"), screen);
+
+    apex::ui::PanelOptions card;
+    card.item.width = 420.0f;
+    card.padding = 14.0f;
+    card.gap = 8.0f;
+    card.radius = 10.0f;
+    card.background = th.panelBg;
+    card.border = th.panelBorder;
+    card.borderWidth = 1.0f;
+    ui.beginId(apex::ui::hashId("aim.settings.card"), card);
+
+    apex::ui::LabelOptions title;
+    title.fontSize = 22;
+    title.bold = true;
+    title.align = apex::ui::Align::Center;
+    ui.label("REGLAGES", title);
+    apex::ui::LabelOptions sub;
+    sub.fontSize = 11;
+    sub.color = th.textDim;
+    sub.align = apex::ui::Align::Center;
+    ui.label("Renderbud Aim Trainer - Tab ou Echap pour reprendre", sub);
+
+    apex::f32 sensitivityMilli = settings_.sensitivity * 1000.0f;
+    apex::ui::SliderOptions slider;
+    slider.label = "Sensibilite (x0,001)";
+    slider.step = 0.05f;
+    slider.fontSize = 12;
+    slider.item.width = 392.0f;
+    if (ui.sliderId(apex::ui::hashId("aim.set.sens"), sensitivityMilli, 0.5f, 6.0f, slider)) {
+        settings_.sensitivity = gamelogic::clampAimSensitivity(sensitivityMilli * 0.001f);
+    }
+
+    apex::ui::LabelOptions section;
+    section.fontSize = 12;
+    section.bold = true;
+    char modeText[64];
+    std::snprintf(modeText, sizeof(modeText), "Mode performance : %u cible(s) active(s)",
+                  static_cast<unsigned>(gamelogic::aimTargetCount(settings_.performanceMode)));
+    ui.label(modeText, section);
+    {
+        const char *modes[gamelogic::kAimPerfModeCount] = {"Qualite", "Equilibre", "Performance",
+                                                          "Turbo"};
+        apex::ui::PanelOptions row;
+        row.direction = apex::ui::Dir::Row;
+        row.gap = 4.0f;
+        row.background = apex::ui::Color::clear();
+        row.item.width = 392.0f;
+        ui.beginId(apex::ui::hashId("aim.set.perfrow"), row);
+        for (apex::u32 i = 0; i < gamelogic::kAimPerfModeCount; ++i) {
+            apex::ui::ButtonOptions button;
+            button.fontSize = 11;
+            button.paddingX = 4.0f;
+            button.item.grow = 1.0f;
+            button.item.height = 26.0f;
+            button.primary = settings_.performanceMode == i;
+            char id[32];
+            std::snprintf(id, sizeof(id), "aim.set.mode%u", static_cast<unsigned>(i));
+            if (ui.buttonId(apex::ui::hashId(id), modes[i], button)) {
+                settings_.performanceMode = i;
+                modeDirty_ = true;
+            }
+        }
+        ui.end();
+    }
+
+    auto colorRow = [&](const char *titleText, const char *idPrefix, apex::u32 &selected,
+                        bool crosshair) {
+        ui.label(titleText, section);
+        const char *names[gamelogic::kAimColorCount] = {"Blanc", "Vert", "Cyan", "Jaune", "Rose"};
+        const char *targetNames[gamelogic::kAimColorCount] = {"Rouge", "Orange", "Bleu", "Vert",
+                                                              "Violet"};
+        apex::ui::PanelOptions row;
+        row.direction = apex::ui::Dir::Row;
+        row.gap = 4.0f;
+        row.background = apex::ui::Color::clear();
+        row.item.width = 392.0f;
+        ui.beginId(apex::ui::hashId(idPrefix), row);
+        for (apex::u32 i = 0; i < gamelogic::kAimColorCount; ++i) {
+            apex::ui::ButtonOptions button;
+            button.fontSize = 10;
+            button.paddingX = 3.0f;
+            button.item.grow = 1.0f;
+            button.item.height = 24.0f;
+            button.primary = selected == i;
+            char id[40];
+            std::snprintf(id, sizeof(id), "%s%u", idPrefix, static_cast<unsigned>(i));
+            if (ui.buttonId(apex::ui::hashId(id), crosshair ? names[i] : targetNames[i], button)) {
+                selected = i;
+            }
+        }
+        ui.end();
+    };
+    colorRow("Couleur du crosshair", "aim.set.cross", settings_.crosshairColor, true);
+    colorRow("Couleur des cibles", "aim.set.target", settings_.targetColor, false);
+
+    apex::ui::PanelOptions footer;
+    footer.direction = apex::ui::Dir::Row;
+    footer.gap = 8.0f;
+    footer.background = apex::ui::Color::clear();
+    footer.item.width = 392.0f;
+    ui.beginId(apex::ui::hashId("aim.set.footer"), footer);
+    apex::ui::ButtonOptions resume;
+    resume.primary = true;
+    resume.item.grow = 1.0f;
+    if (ui.buttonId(apex::ui::hashId("aim.set.resume"), "Reprendre", resume)) {
+        settingsOpen_ = false;
+        engine.setMouseCaptured(true);
+        grabbed_ = true;
+        clicked_ = false;
+    }
+    apex::ui::ButtonOptions reset;
+    reset.item.grow = 1.0f;
+    if (ui.buttonId(apex::ui::hashId("aim.set.reset"), "Reinitialiser", reset)) {
+        settings_.reset();
+        modeDirty_ = true;
+    }
+    ui.end();
+    ui.end();
+    ui.end();
 }
 
 void AimTrainer::onStart(apex::Engine &engine) noexcept
@@ -390,6 +571,12 @@ void AimTrainer::onStart(apex::Engine &engine) noexcept
     engine.setClearColor(apex::Vec3(0.13f, 0.15f, 0.19f));
     engine.camera().setPerspective(70.0f);
     engine.setMouseCaptured(true);
+    // Capture hook: open the settings panel at start for a screenshot.
+    if (std::getenv("APEX_AIM_SETTINGS") != nullptr) {
+        settingsOpen_ = true;
+        engine.setMouseCaptured(false);
+        grabbed_ = false;
+    }
 
     apex::World &world = engine.world();
     prefabs_.clear();
@@ -434,10 +621,13 @@ void AimTrainer::onStart(apex::Engine &engine) noexcept
         world.setColor(wall, apex::Vec3(0.55f, 0.57f, 0.60f));
     }
 
+    activeTargets_ = gamelogic::aimTargetCount(settings_.performanceMode);
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
         targets_[i] = Target{};
         targetBody_[i] = apex::physics::kInvalidBody;
-        placeTarget(engine, i);
+        if (i < activeTargets_) {
+            placeTarget(engine, i);
+        }
     }
 
     spawnWeapon(engine);
@@ -447,20 +637,47 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 {
     apex::World &world = engine.world();
 
-    if (engine.isKeyDown(apex::Key::R)) {
+    if (engine.isKeyDown(apex::Key::R) && !settingsOpen_) {
         restart(engine);
     }
 
-    // Escape gives the pointer back to the desktop, a click takes it again: the
-    // window can be moved or closed without a hidden cursor.
-    if (engine.isKeyDown(apex::Key::Escape)) {
-        engine.setMouseCaptured(false);
-        grabbed_ = false;
+    // Tab opens the settings (cursor free, mouse captured again on close).
+    const bool tabDown = engine.isKeyDown(apex::Key::Tab);
+    if (tabDown && !tabWasDown_) {
+        settingsOpen_ = !settingsOpen_;
+        clicked_ = false;
+        if (settingsOpen_) {
+            engine.setMouseCaptured(false);
+            grabbed_ = false;
+        } else {
+            engine.setMouseCaptured(true);
+            grabbed_ = true;
+        }
     }
+    tabWasDown_ = tabDown;
+    if (modeDirty_) {
+        applyTargetMode(engine);
+        modeDirty_ = false;
+    }
+
+    // Escape closes the settings, or gives the pointer back to the desktop; a
+    // click takes it again, so the window never hides the cursor forever.
+    const bool escDown = engine.isKeyDown(apex::Key::Escape);
+    if (escDown && !escWasDown_) {
+        if (settingsOpen_) {
+            settingsOpen_ = false;
+            engine.setMouseCaptured(true);
+            grabbed_ = true;
+        } else {
+            engine.setMouseCaptured(false);
+            grabbed_ = false;
+        }
+    }
+    escWasDown_ = escDown;
     const bool clicked = clicked_;
     clicked_ = false;
     bool justGrabbed = false;
-    if (!grabbed_ && clicked) {
+    if (!grabbed_ && clicked && !settingsOpen_) {
         engine.setMouseCaptured(true);
         grabbed_ = true;
         justGrabbed = true;
@@ -468,12 +685,12 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 
     const Basis basis = cameraBasis(look_.yaw, look_.pitch);
 
-    if (!justGrabbed && clicked) {
+    if (!justGrabbed && clicked && !settingsOpen_) {
         ++shots_;
         apex::u32 bestIndex = kTargetCount;
         apex::physics::RaycastHit hit;
         if (physics_.raycast(kEye, basis.forward, 100.0f, hit)) {
-            for (apex::u32 i = 0; i < kTargetCount; ++i) {
+            for (apex::u32 i = 0; i < activeTargets_; ++i) {
                 if (targetBody_[i] == hit.body) {
                     bestIndex = i;
                     break;
@@ -504,7 +721,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         hits_ = 0;
         shots_ = 0;
         aim_.resetSession();
-        for (apex::u32 i = 0; i < kTargetCount; ++i) {
+        for (apex::u32 i = 0; i < activeTargets_; ++i) {
             targets_[i].appeared = 0.0f;
         }
     }
