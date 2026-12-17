@@ -1154,7 +1154,7 @@ Objectif : figer un état de référence fiable après les corrections récentes
 Tâches :
 1. Build propre : cmake --build build --clean-first -j4, zéro warning.
 2. Exécuter ApexGameCheck et ApexSceneCheck, vérifier les codes de sortie.
-3. Capturer ApexDrive, ApexAimTrainer, ApexPlatformer, ApexCore et ApexEditor avec APEX_OFFSCREEN=1 et APEX_SHOT.
+3. Capturer Renderbud Drive, Renderbud Aim Trainer, Renderbud Platformer, ApexCore et Renderbud Editor avec APEX_OFFSCREEN=1 et APEX_SHOT.
 4. Mesurer APEX_BENCH=200 sur les quatre scènes, trois passages, noter la charge machine.
 5. Écrire les résultats dans un fichier baseline.txt daté.
 Contraintes : ne pas modifier le code sauf un bug bloquant ; ne pas commiter.
@@ -1193,7 +1193,7 @@ Tâches :
 5. Supprimer le fondu vers la couleur moyenne et le boxFilter actuel.
 6. Ajouter un biais de mip configurable par matériau.
 Tests : route à 5° sans moiré, brique nette à 2 m et 40 m, capture avant/après.
-Critères : aucune régression visuelle, coût mesuré < 15 % sur ApexDrive.
+Critères : aucune régression visuelle, coût mesuré < 15 % sur Renderbud Drive.
 ```
 
 ### Prompt 4 — Profondeur 32 bits et biais par matériau
@@ -1377,7 +1377,7 @@ Tâches :
 2. Créer un buffer partagé (XImage ou SHM) et blitter.
 3. Gérer les événements clavier, souris, resize, close.
 4. Gérer le DPI et le plein écran.
-5. Tester ApexCore, ApexDrive, ApexEditor.
+5. Tester ApexCore, Renderbud Drive, Renderbud Editor.
 Critères : fenêtre stable, entrées correctes, pas de fuite, fallback offscreen.
 ```
 
@@ -1575,7 +1575,7 @@ Fichiers : CMakeLists.txt, CHANGELOG.md, packaging/*, .github/workflows/*, docs/
 Tâches :
 1. Version SemVer v1.3.0 et CHANGELOG (correctifs gameplay, onFrame, éditeur Code + animations, perf Drive).
 2. Builds reproductibles (SOURCE_DATE_EPOCH, ordre déterministe, hash).
-3. Paquets Windows ZIP + Setup avec raccourcis Renderbud et ApexAimTrainer, Linux DEB/TGZ, macOS ZIP/DMG, SHA256SUMS.
+3. Paquets Windows ZIP + Setup avec raccourcis Renderbud et Renderbud Aim Trainer, Linux DEB/TGZ, macOS ZIP/DMG, SHA256SUMS.
 4. Signature optionnelle et notes de version avec captures.
 5. Publication GitHub Releases avec assets, sommes de contrôle et captures.
 Critères : release installable sur les trois OS, hash vérifiables, notes claires.
@@ -1584,7 +1584,7 @@ Critères : release installable sur les trois OS, hash vérifiables, notes clair
 ### Prompt 29 — Audit de performance
 
 ```text
-Contexte : ApexDrive mesuré à ~4,7 ms / 210 fps en 640×360, 4 threads, Release ; objectif ≥140 fps (140–160) à 640×360 CPU 4 threads.
+Contexte : Renderbud Drive mesuré à ~4,7 ms / 210 fps en 640×360, 4 threads, Release ; objectif ≥140 fps (140–160) à 640×360 CPU 4 threads.
 Objectif : tenir la cible Drive et ≥60 fps pour les autres jeux, documenter les limites.
 Fichiers : src/backend_cpu/*, src/core/engine.cpp, src/games/Drive.cpp, src/games/game_logic.*, tools/bench.cpp, baseline.txt.
 Tâches :
@@ -1658,7 +1658,7 @@ On ne passe pas à la phase suivante tant que tous ses prompts et sa porte de so
 | P2 — Échelle et streaming | 34–35 | Streaming de cellules avec chargement asynchrone et budget mémoire ; benchmark de simulation déterministe à 50 000 unités | `ApexStreamCheck` (monde total > 100 000 entités, plafond résident respecté, chargement/déchargement) et `ApexSimCheck` verts ; temps et mémoire mesurés dans `baseline.txt` |
 | P3 — Systèmes de jeu | 36–38 | Colliders composés, ragdoll, fracturation ; navigation et agents ; réseau UDP avec snapshots et serveur headless | `ApexPhysicsCheck`, `ApexNavCheck` et `ApexNetCheck` verts ; déterminisme prouvé ; test loopback ; zéro régression |
 | P4 — Outils artistes | 39–42 | Asset panel, timeline squelettique et machine à états, textures/matériaux paramétrables, terrain | `ApexEditorCheck`, `ApexMaterialCheck` et `ApexTerrainCheck` verts ; captures éditeur et terrain relues |
-| P5 — Échelle et sortie | 43–44 | LOD, culling, batching et scène de stress ; tranche verticale `ApexShowcase`, CTest, CI, docs et audit | `ApexStress` mesuré (CPU et GPU si disponible) ; `ApexShowcase` tourne et s'ouvre dans l'éditeur ; CTest vert ; `baseline.txt` et README à jour ; limites chiffrées |
+| P5 — Échelle et sortie | 43–44 | LOD, culling, batching et scène de stress ; tranche verticale `RenderbudShow`, CTest, CI, docs et audit | `ApexStress` mesuré (CPU et GPU si disponible) ; `RenderbudShow` tourne et s'ouvre dans l'éditeur ; CTest vert ; `baseline.txt` et README à jour ; limites chiffrées |
 
 ### 15.4 Prompt Pack : cap AAA (prompts 31–44)
 
@@ -1819,7 +1819,7 @@ Tâches :
 3. Ajouter une commande annulable « placer un modèle » qui crée une entité avec référence d'asset dans la scène, la sélectionne et l'ajoute à l'historique ; permettre de remplacer l'asset d'une entité existante.
 4. Étendre EditorCore et ApexEditorCheck : ouvrir un projet avec assets, cuire, placer, annuler/rétablir, sauvegarder/recharger la scène avec la référence d'asset.
 5. Capture de l'éditeur avec le panneau Asset et un modèle placé dans le viewport (APEX_SHOT), relue dans docs/.
-Vérification : cmake --build build --target ApexEditor ApexEditorCheck -j 4 ; ./build/ApexEditorCheck.exe ; capture APEX_SHOT.
+Vérification : cmake --build build --target Renderbud Editor ApexEditorCheck -j 4 ; ./build/RenderbudEditorCheck.exe ; capture APEX_SHOT.
 Critères : panneau utilisable, placement annulable, scène sauvegardée avec asset, tests verts, zéro warning.
 Rapport : fichiers, commandes, résultats, capture, limites, aucun commit.
 ```
@@ -1837,7 +1837,7 @@ Tâches :
 3. Ajouter l'édition d'une machine à états simple (états, clip associé, transitions, durée de fondu, déclencheur) avec sauvegarde dans la scène ou l'asset de rig.
 4. Chaque édition passe par une commande annulable ; l'aperçu ne salit pas la scène et l'arrêt restaure la pose d'édition.
 5. Étendre ApexEditorCheck : édition d'une clé, ajout/suppression, undo/redo, sauvegarde/rechargement, transition, aperçu, et capture de l'éditeur avec le rig animé.
-Vérification : cmake --build build --target ApexEditor ApexEditorCheck ApexRuntimeAnimCheck -j 4 ; ./build/ApexEditorCheck.exe ; ./build/ApexRuntimeAnimCheck.exe ; capture relue.
+Vérification : cmake --build build --target Renderbud Editor ApexEditorCheck ApexRuntimeAnimCheck -j 4 ; ./build/RenderbudEditorCheck.exe ; ./build/ApexRuntimeAnimCheck.exe ; capture relue.
 Critères : rig importé éditable et prévisualisé, machine à états sauvegardée, tests verts, zéro warning.
 Rapport : format, fichiers, commandes, résultats, limites, aucun commit.
 ```
@@ -1873,7 +1873,7 @@ Tâches :
 3. Sauvegarder et recharger le terrain (paramètres + données de hauteur, texte ou binaire) dans la scène, avec référence de matériau.
 4. Ajouter dans l'éditeur un outil minimal : sélectionner le terrain, sculpter (monter, baisser, lisser) et peindre une couche ; chaque modification passe par une commande annulable.
 5. Ajouter ApexTerrainCheck : génération, hauteur aux nœuds, normales, LOD, raycast/collision, sauvegarde/rechargement, puis capture de contrôle.
-Vérification : cmake --build build --target ApexTerrainCheck ApexEditorCheck -j 4 ; ./build/ApexTerrainCheck.exe ; ./build/ApexEditorCheck.exe ; capture relue.
+Vérification : cmake --build build --target ApexTerrainCheck ApexEditorCheck -j 4 ; ./build/ApexTerrainCheck.exe ; ./build/RenderbudEditorCheck.exe ; capture relue.
 Critères : terrain visible et collisionnable, édition annulable, tests verts, zéro warning.
 Rapport : fichiers, commandes, résultats, limites, aucun commit.
 ```
@@ -1896,21 +1896,21 @@ Critères : LOD et culling actifs, scène de stress mesurée, aucun mensonge dan
 Rapport : fichiers, commandes, mesures CPU/GPU, limites, aucun commit.
 ```
 
-### Prompt 44 — Tranche verticale ApexShowcase, CTest et audit final
+### Prompt 44 — Tranche verticale RenderbudShow, CTest et audit final
 
 ```text
 Contexte : les prompts 31–43 ajoutent des briques séparées. Il faut une démonstration qui les assemble, une suite de tests unique et un audit honnête des limites.
-Objectif : une tranche verticale jouable ApexShowcase, CTest pour tous les checkers, documentation et baseline à jour, audit final.
+Objectif : une tranche verticale jouable RenderbudShow, CTest pour tous les checkers, documentation et baseline à jour, audit final.
 Contraintes : zéro dépendance tierce, C++20, -Wall -Wextra -Werror, pas de commit ni de push sans demande.
 Fichiers : src/showcase/ (nouveau), CMakeLists.txt, .github/workflows/*, docs/, baseline.txt, README*.md, FAQ.md, llms.txt, PLAN.md.
 Tâches :
-1. Créer ApexShowcase : un petit monde à cellules streamées, un personnage glTF cuit avec squelette, animation et machine à états, de la physique (colliders + ragdoll ou fracturation), de l'audio (musique/effets 3D), quelques agents de navigation et une démo réseau loopback désactivable.
-2. Vérifier que la scène s'ouvre dans ApexEditor, que le personnage et le terrain s'éditent, et que la sauvegarde/rechargement fonctionne.
-3. Ajouter enable_testing() et les add_test pour tous les checkers existants et nouveaux (ApexToolsCheck, ApexAssetCheck, ApexAnimationCheck, ApexPhysicsCheck, ApexScriptCheck, ApexUiCheck, ApexGameCheck, ApexSceneCheck, ApexSceneV2Check, ApexEditorCheck, ApexRuntimeAssetCheck, ApexRuntimeAnimCheck, ApexServicesCheck, ApexStreamCheck, ApexSimCheck, ApexNavCheck, ApexNetCheck, ApexMaterialCheck, ApexTerrainCheck, et le smoke test de ApexShowcase sans fenêtre).
+1. Créer RenderbudShow : un petit monde à cellules streamées, un personnage glTF cuit avec squelette, animation et machine à états, de la physique (colliders + ragdoll ou fracturation), de l'audio (musique/effets 3D), quelques agents de navigation et une démo réseau loopback désactivable.
+2. Vérifier que la scène s'ouvre dans Renderbud Editor, que le personnage et le terrain s'éditent, et que la sauvegarde/rechargement fonctionne.
+3. Ajouter enable_testing() et les add_test pour tous les checkers existants et nouveaux (ApexToolsCheck, ApexAssetCheck, ApexAnimationCheck, ApexPhysicsCheck, ApexScriptCheck, ApexUiCheck, ApexGameCheck, ApexSceneCheck, ApexSceneV2Check, ApexEditorCheck, ApexRuntimeAssetCheck, ApexRuntimeAnimCheck, ApexServicesCheck, ApexStreamCheck, ApexSimCheck, ApexNavCheck, ApexNetCheck, ApexMaterialCheck, ApexTerrainCheck, et le smoke test de RenderbudShow sans fenêtre).
 4. Mettre à jour la CI pour lancer le build Release et ctest sur Windows, Linux et macOS.
-5. Capturer ApexShowcase et l'éditeur (docs/), mettre à jour README (EN/FR au minimum), FAQ, llms.txt, baseline.txt et PLAN.md (critères cochés, écarts listés). Lancer l'audit final : ce qui marche, ce qui manque, ce qui est hors-périmètre, prochaines priorités.
-Vérification : cmake --build build -j 4 ; ctest --test-dir build --output-on-failure ; ./build/ApexShowcase.exe avec APEX_BENCH=200 ; captures relues.
-Critères : ApexShowcase joue et s'édite, CTest vert, docs cohérentes, limites chiffrées, aucun commit/push.
+5. Capturer RenderbudShow et l'éditeur (docs/), mettre à jour README (EN/FR au minimum), FAQ, llms.txt, baseline.txt et PLAN.md (critères cochés, écarts listés). Lancer l'audit final : ce qui marche, ce qui manque, ce qui est hors-périmètre, prochaines priorités.
+Vérification : cmake --build build -j 4 ; ctest --test-dir build --output-on-failure ; ./build/RenderbudShow.exe avec APEX_BENCH=200 ; captures relues.
+Critères : RenderbudShow joue et s'édite, CTest vert, docs cohérentes, limites chiffrées, aucun commit/push.
 Rapport : résultats complets, écarts, limites, prochaines étapes, aucun commit.
 ```
 
@@ -2005,3 +2005,74 @@ Les trois prochaines actions, dans l'ordre :
 3. **Ouvrir les plateformes** : fenêtres natives Linux et macOS, puis GPU optionnel.
 
 Le reste suivra, phase par phase, avec une règle simple : **on ne passe à la suite que lorsque la phase courante est prouvée par des tests, des mesures et des captures.**
+
+---
+
+## 17. Audit final — tranche verticale RenderbudShow (17 décembre 2026)
+
+### 17.1 Critères du prompt 44
+
+| Critère | Statut | Preuve |
+| --- | --- | --- |
+| RenderbudShow joue (world streamé, héros glTF animé, physique + ragdoll, audio, nav, réseau loopback désactivable) | ✅ | `RenderbudShowSmoke` vert, 180 trames hors écran : `ok: cells=4 props=12 hero=animating bodies=26 ragdoll=7 nav=4/4 audio=null net=connected/2 snapshots steps=106` ; `APEX_SHOWCASE_NET=0` donne `net=off/0` |
+| RenderbudShow s'édite (scène, personnage, terrain, sauvegarde/rechargement) | ✅ | `ApexEditorCheck` (`testShowcaseScene`) : ouverture, rig sidecar, transform/nom du héros, sculpt terrain, save/load temporaire ; capture `docs/editor_showcase.png` relue |
+| CTest pour tous les checkers + smoke | ✅ | `enable_testing()` + 20 tests dans `CMakeLists.txt` ; **20/20 verts** localement sous Windows (43,7 s) |
+| CI Release + CTest Windows/Linux/macOS | ⚠️ écrit, non exécuté hors Windows | `.github/workflows/ci.yml` (matrix Windows MSYS2 UCRT64, Ubuntu, macOS) ; `installers.yml` lance aussi `ctest` Linux/macOS ; seules les commandes Windows ont tourné ici |
+| Captures relues | ✅ | `docs/showcase.png` (640×360, trame 90) et `docs/editor_showcase.png` (1280×720, 12 trames), BMP supprimés |
+| Docs cohérentes | ✅ | `docs/showcase.md` (nouveau), `README.md`, `README.fr.md`, `FAQ.md` (155 questions), `llms.txt`, `baseline.txt` section 9, `PLAN.md` section 17 |
+| Limites chiffrées | ✅ | 17,08 ms médian / 59 fps en 640×360 (17,07 / 17,08 / 17,81 ms), ~2 100 triangles, 29 dessins → 22, 29 instances, 2 lots, 3–4 cellules résidentes, 26 corps, 7 joints ragdoll, 4/4 agents, 2 snapshots sur 180 trames |
+| Aucun commit/push | ✅ | Tout reste en modifications locales ; aucun commit ni push effectué |
+
+### 17.2 État des prompts 31–44
+
+| Prompt | Sujet | État | Preuve |
+| --- | --- | --- | --- |
+| 31 | Registre d'assets runtime, rendu des modèles cuits | ✅ | `ApexRuntimeAssetCheck` vert |
+| 32 | Personnages skinés animés dans `Engine` | ✅ | `ApexRuntimeAnimCheck` vert |
+| 33 | Services runtime (physique, scripts, audio) sur le pas fixe | ✅ | `ApexServicesCheck` vert |
+| 34 | Streaming de cellules asynchrone | ✅ | `ApexStreamCheck` vert (~18,7 s, > 100 000 entités, plafond résident) |
+| 35 | Simulation déterministe 50 000 unités | ✅ | `ApexSimCheck` vert (~15,1 s, état identique 1/4 threads) |
+| 36 | Colliders composés, ragdoll, fracturation | ✅ | `ApexPhysicsCheck` vert ; ragdoll 7 joints utilisé dans RenderbudShow |
+| 37 | Navigation et agents | ✅ | `ApexNavCheck` vert ; 4 agents A* dans RenderbudShow |
+| 38 | Réseau UDP, snapshots, serveur headless | ✅ | `ApexNetCheck` vert ; boucle locale 127.0.0.1 dans RenderbudShow |
+| 39–42 | Outils artistes : éditeur, matériaux, terrain | ✅ | `ApexEditorCheck`, `ApexMaterialCheck`, `ApexTerrainCheck` verts |
+| 43 | LOD, culling, batching, scène de stress | ✅ | `ApexStress` mesuré dans `baseline.txt` section 8 (40 fps CPU, 14 fps GPU intégré : cibles 60 fps manquées et documentées) |
+| 44 | RenderbudShow, CTest, CI, docs, audit | ✅ localement | Cette section ; CI Linux/macOS déclarée mais non exécutée ici |
+
+### 17.3 Ce qui marche (vérifié le 17/12/2026)
+
+- Build complet Release `-Wall -Wextra -Werror` : 0 erreur, 0 avertissement.
+- `ctest --test-dir build --output-on-failure` : 20/20 verts.
+- `RenderbudShow` hors écran avec auto-vérifications : streaming 4 cellules / 12 entités / 1 handle, héros animé, physique 26 corps, ragdoll 7 joints, nav 4/4, audio backend nul, réseau connecté + 2 snapshots, 106 pas fixes sur 180 trames.
+- Bench CPU 640×360, FXAA, ombres low 512 (2 cascades, PCF 3×3), audio nul : médiane 17,08 ms / 59 fps.
+- Éditeur : ouverture de `scenes/showcase.apex` avec rig et terrain, édition héros/terrain, sauvegarde et rechargement via `ApexEditorCheck` ; capture de la scène dans l'éditeur.
+- Écart corrigé : `ApexSceneV2Check` débordait la pile Windows (1 Mio) à cause d'un `CommandBuffer` local de ~2 Mio ; buffer placé en stockage statique dans le test, assertions inchangées.
+
+### 17.4 Écarts et limites (chiffrés)
+
+- **Performance** : 59 fps médian (56 au pire passage), cible 60 fps manquée de peu ; non mesuré en 720p ni en ombres medium.
+- **Audio** : backend nul et `APEX_AUDIO=0` dans tous les essais headless ; aucune écoute réelle, musique procédurale seulement (pas de WAV cuit).
+- **Ragdoll** : 7 marqueurs visibles, mais la pose n'est pas réappliquée au maillage skiné ; le héros continue son animation.
+- **Streaming** : 9 cellules, 27 props, 3–4 cellules résidentes ; recopie manuelle vers `Engine::world` ; zéro allocation par frame prouvé dans `ApexStreamCheck`, pas remesuré dans RenderbudShow.
+- **Réseau** : loopback même processus, 2 snapshots sur 180 trames, pas de joueur distant ni d'interpolation.
+- **Éditeur** : pas de session GUI interactive rejouée ; seuls le core headless et une capture hors écran sont vérifiés.
+- **CI** : workflow Windows/Linux/macOS écrit ; Linux et macOS non exécutés sur ce poste.
+- **Déterminisme** : pas fixe, patrouille et agents déterministes, mais chargement asynchrone et réseau mêlent temps mural et sockets.
+
+### 17.5 Hors-périmètre
+
+- Jeu complet, contenu AAA, monde ouvert de grande taille, sauvegarde de partie.
+- Streaming de textures, audio long, occlusion/Doppler avancés, tissu, corps mous, fracturation dynamique généralisée, ragdoll skinné.
+- Réseau étendu (relais, NAT, prédiction client, anti-triche), MMO.
+- Éditeur multiplateforme complet, débogueur visuel, compilation de shaders, ray tracing, Nanite/Lumen, graphe de shaders, DCC intégré.
+
+### 17.6 Prochaines priorités
+
+1. Brancher `StreamingWorld` directement dans le rendu et la physique du moteur, puis remesurer zéro allocation par frame dans RenderbudShow.
+2. Appliquer `readRagdollPose` au maillage skiné et basculer animation → ragdoll sur événement.
+3. Lire de vrais sons cuits `.apxa`/WAV et vérifier la sortie sur un périphérique audio réel.
+4. Exécuter la CI sur Linux et macOS, corriger les écarts, ajouter un test d'édition interactif de l'éditeur.
+5. Reprofiler RenderbudShow (29 dessins → 22) pour passer sous 16,6 ms constants, puis mesurer 720p et ombres medium.
+6. Étendre la démo réseau : second personnage répliqué, interpolation des snapshots, test à deux processus.
+
+**Aucun commit, aucun push.**
