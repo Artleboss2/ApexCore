@@ -147,6 +147,7 @@ struct Engine::Impl {
     platform::Window window;
     renderer::Geometry geometry;
     assets::RuntimeAssets runtimeAssets;
+    animation::RuntimeAnimator runtimeAnimations;
     renderer::Renderer renderer;
     // Tessellated Bezier patches, cached across frames.
     renderer::PatchScene patches;
@@ -386,6 +387,12 @@ bool Engine::init(const Config &config) noexcept
         return false;
     }
     impl->runtimeAssets.attachGeometry(impl->geometry);
+    if (!impl->runtimeAnimations.init(impl->geometry)) {
+        std::fprintf(stderr, "[Renderbud] animation system init failed\n");
+        impl->window.destroy();
+        delete impl;
+        return false;
+    }
 
     impl->atlas = renderer::buildTextureAtlas(impl->arena);
     if (impl->atlas == nullptr) {
@@ -529,6 +536,7 @@ void Engine::shutdown() noexcept
         impl_->gpu->destroy();
     }
     impl_->gpuActive = false;
+    impl_->runtimeAnimations.shutdown();
     impl_->runtimeAssets.shutdown();
     impl_->audioSystem.shutdown();
     impl_->window.destroy();
@@ -571,6 +579,7 @@ bool Engine::run(Game &game) noexcept
         while (engine.timestep.nextStep()) {
             engine.world.beginStep();
             game.onFixedUpdate(*this, engine.timestep.stepSeconds());
+            engine.runtimeAnimations.fixedUpdate(engine.timestep.stepSeconds(), engine.world);
         }
 
         const f32 alpha = engine.timestep.alpha();
@@ -579,8 +588,9 @@ bool Engine::run(Game &game) noexcept
         // ---- Frame: build the command buffer, then execute it.
         const auto profileStart = std::chrono::steady_clock::now();
         engine.renderer.begin(engine.clearColor);
-        const Mat4 viewProjection = engine.camera.viewProjection();
         engine.world.updateRenderTransforms(alpha);
+        const Mat4 viewProjection = engine.camera.viewProjection();
+        engine.runtimeAnimations.prepareRender(engine.world, viewProjection);
         const u32 count = engine.world.count();
 
         for (u32 i = 0; i < count; ++i) {
@@ -618,6 +628,47 @@ bool Engine::run(Game &game) noexcept
                                      assetError.message);
                     }
                 }
+            }
+            const scene::SkinnedAnimationComponent *skinned =
+                engine.world.skinnedAnimationAt(engine.world.entityAt(i));
+            const animation::RuntimeAnimHandle animHandle =
+                skinned != nullptr && skinned->animatorToken != 0u
+                    ? animation::RuntimeAnimHandle::fromToken(skinned->animatorToken)
+                    : animation::RuntimeAnimHandle{};
+            if (animHandle.valid()) {
+                if (!engine.runtimeAnimations.isVisible(animHandle)) {
+                    continue;
+                }
+                const u32 animParts = engine.runtimeAnimations.partCount(animHandle);
+                const u32 assetParts = assetToken != 0u
+                                           ? engine.runtimeAssets.partCountForToken(assetToken)
+                                           : 0u;
+                for (u32 p = 0u; p < animParts; ++p) {
+                    animation::RuntimeAnimPartRange range;
+                    if (!engine.runtimeAnimations.partRange(animHandle, p, range)) {
+                        continue;
+                    }
+                    u32 texture = static_cast<u32>(renderer::TextureId::White);
+                    u32 color = 0xCCCCCCu;
+                    renderer::Material material;
+                    bool doubleSided = false;
+                    if (assetToken != 0u && p < assetParts) {
+                        const assets::RuntimeDrawPart *part =
+                            engine.runtimeAssets.partAt(assetToken, p);
+                        if (part != nullptr) {
+                            texture = part->texture;
+                            color = packColor(part->baseColor);
+                            material = renderer::Material{part->roughness, part->metallic,
+                                                          part->emissive};
+                            doubleSided = part->doubleSided;
+                        }
+                    }
+                    engine.renderer.drawImported(range.firstVertex, range.firstIndex,
+                                                 range.indexCount, texture, color,
+                                                 Mat4::identity(), viewProjection, material,
+                                                 doubleSided);
+                }
+                continue;
             }
             if (assetToken != 0u) {
                 const u32 partCount = engine.runtimeAssets.partCountForToken(assetToken);
@@ -911,6 +962,11 @@ assets::RuntimeAssets &Engine::assets() noexcept
     return impl_->runtimeAssets;
 }
 
+animation::RuntimeAnimator &Engine::animations() noexcept
+{
+    return impl_->runtimeAnimations;
+}
+
 Entity Engine::spawnModel(const char *path, Vec3 position, Vec3 scale,
                           assets::AssetError *error) noexcept
 {
@@ -941,6 +997,47 @@ Entity Engine::spawnModel(assets::RuntimeModelHandle handle, Vec3 position,
     if (!entity.valid()) {
         (void)impl_->runtimeAssets.releaseModel(handle);
     }
+    return entity;
+}
+
+Entity Engine::spawnAnimatedModel(const char *path, Vec3 position, Vec3 scale,
+                                  assets::AssetError *error) noexcept
+{
+    if (impl_ == nullptr) {
+        return Entity::invalid();
+    }
+    const assets::RuntimeModelHandle handle =
+        impl_->runtimeAssets.loadModel(path, error);
+    if (!handle.valid()) {
+        return Entity::invalid();
+    }
+    const assets::ModelData *data = impl_->runtimeAssets.modelData(handle);
+    const Entity entity = impl_->world.spawnModelAsset(path, handle.token(), position, scale);
+    if (data == nullptr || !entity.valid()) {
+        (void)impl_->runtimeAssets.releaseModel(handle);
+        if (entity.valid()) {
+            impl_->world.destroyEntity(entity);
+        }
+        return Entity::invalid();
+    }
+    const animation::RuntimeAnimHandle anim =
+        impl_->runtimeAnimations.bind(entity.index, entity.generation, *data);
+    if (!anim.valid()) {
+        impl_->world.destroyEntity(entity);
+        (void)impl_->runtimeAssets.releaseModel(handle);
+        if (error != nullptr) {
+            assets::clearAssetError(error);
+            assets::setAssetError(error, assets::AssetErrorCode::Validation, path,
+                                  "animation: model has no skinned mesh or skin");
+        }
+        return Entity::invalid();
+    }
+    scene::SkinnedAnimationComponent component;
+    component.animatorToken = anim.token();
+    component.loop = true;
+    component.speed = 1.0f;
+    component.applyRootMotion = true;
+    impl_->world.setSkinnedAnimation(entity, component);
     return entity;
 }
 
