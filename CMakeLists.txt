@@ -134,6 +134,7 @@ add_library(renderbud STATIC
   src/physics/gjk.cpp
   src/physics/broadphase.cpp
   src/physics/physics_world.cpp
+  src/physics/deformation.cpp
   src/physics/scene_bridge.cpp
   src/physics/character.cpp
   src/nav/navigation.cpp
