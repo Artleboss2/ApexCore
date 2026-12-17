@@ -471,6 +471,24 @@ void testCharacter() noexcept
     }
     check(climber.position.x > 1.2f, "character climbs step");
     check(maxY > 1.15f, "character rises on step");
+
+    // A dynamic crate blocks the character too: the hero cannot walk through it.
+    PhysicsWorld crateWorld;
+    (void)crateWorld.init();
+    (void)crateWorld.addBody(staticBox(Vec3(20.0f, 0.5f, 20.0f), Vec3(0.0f, -0.5f, 0.0f)));
+    BodyDesc crateDesc;
+    crateDesc.type = BodyType::Dynamic;
+    crateDesc.shape = Shape::box(Vec3(0.4f, 0.4f, 0.4f));
+    crateDesc.position = Vec3(1.2f, 0.4f, 0.0f);
+    crateDesc.mass = 4.0f;
+    (void)crateWorld.addBody(crateDesc);
+    CharacterController blocked;
+    blocked.setCapsule(0.4f, 0.6f);
+    blocked.setPosition(Vec3(0.0f, 1.0f, 0.0f));
+    for (int i = 0; i < 90; ++i) {
+        blocked.step(crateWorld, Vec3(4.0f, 0.0f, 0.0f), false, 1.0f / 60.0f);
+    }
+    check(blocked.position.x < 0.8f, "character stops at a dynamic crate");
 }
 
 void testRaycasts() noexcept
