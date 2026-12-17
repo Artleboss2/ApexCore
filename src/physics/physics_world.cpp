@@ -530,8 +530,31 @@ void PhysicsWorld::clear() noexcept
     contacts_.clear();
     triggerEvents_.clear();
     activeTriggers_.clear();
+    proxiesScratch_.clear();
+    pairsScratch_.clear();
+    triggerScratch_.clear();
+    meshFoundScratch_.clear();
     broadphaseValid_ = false;
     aliveCount_ = 0;
+}
+
+void PhysicsWorld::reserve(u32 bodyCapacity) noexcept
+{
+    if (bodyCapacity == 0u) {
+        return;
+    }
+    bodies_.reserve(bodyCapacity);
+    freeIds_.reserve(bodyCapacity);
+    constraints_.reserve(bodyCapacity);
+    freeConstraintIds_.reserve(bodyCapacity);
+    contacts_.reserve(static_cast<usize>(bodyCapacity) * 8u);
+    triggerEvents_.reserve(static_cast<usize>(bodyCapacity) * 4u);
+    activeTriggers_.reserve(static_cast<usize>(bodyCapacity) * 4u);
+    proxiesScratch_.reserve(bodyCapacity);
+    pairsScratch_.reserve(static_cast<usize>(bodyCapacity) * 8u);
+    triggerScratch_.reserve(static_cast<usize>(bodyCapacity) * 4u);
+    meshFoundScratch_.reserve(64u);
+    broadphase_.reserve(bodyCapacity);
 }
 
 void PhysicsWorld::setConfig(const PhysicsConfig &config) noexcept
@@ -794,8 +817,10 @@ const Constraint *PhysicsWorld::constraint(ConstraintId id) const noexcept
 
 void PhysicsWorld::rebuildBroadphase() noexcept
 {
-    std::vector<BroadphaseProxy> proxies;
-    proxies.reserve(aliveCount_);
+    proxiesScratch_.clear();
+    if (proxiesScratch_.capacity() < aliveCount_) {
+        proxiesScratch_.reserve(aliveCount_);
+    }
     for (Body &b : bodies_) {
         if (!b.alive) {
             continue;
@@ -804,11 +829,11 @@ void PhysicsWorld::rebuildBroadphase() noexcept
         BroadphaseProxy proxy;
         proxy.id = b.id;
         proxy.aabb = b.aabb;
-        proxies.push_back(proxy);
+        proxiesScratch_.push_back(proxy);
     }
     broadphase_.setMode(config_.broadphase);
     broadphase_.setCellSize(config_.cellSize);
-    broadphase_.build(proxies);
+    broadphase_.build(proxiesScratch_);
     broadphaseValid_ = true;
 }
 
@@ -871,7 +896,8 @@ bool PhysicsWorld::contactBetween(const Body &a, const Body &b, Contact &out) no
 bool PhysicsWorld::contactWithMesh(const Body &meshBody, const Body &other, bool meshIsA,
                                    std::vector<Contact> &out) noexcept
 {
-    std::vector<Contact> found;
+    std::vector<Contact> &found = meshFoundScratch_;
+    found.clear();
     for (const Triangle &tri : meshBody.shape.triangles) {
         const Vec3 a = meshBody.position + rotate(meshBody.rotation, tri.a);
         const Vec3 b = meshBody.position + rotate(meshBody.rotation, tri.b);
@@ -936,10 +962,9 @@ bool PhysicsWorld::contactWithMesh(const Body &meshBody, const Body &other, bool
 void PhysicsWorld::detectContacts() noexcept
 {
     rebuildBroadphase();
-    std::vector<BroadphasePair> pairs;
-    broadphase_.pairs(pairs);
+    broadphase_.pairs(pairsScratch_);
     contacts_.clear();
-    for (const BroadphasePair &pair : pairs) {
+    for (const BroadphasePair &pair : pairsScratch_) {
         Body *a = body(pair.a);
         Body *b = body(pair.b);
         if (a == nullptr || b == nullptr) {
@@ -1102,10 +1127,10 @@ void PhysicsWorld::updateTriggers() noexcept
         return;
     }
     rebuildBroadphase();
-    std::vector<BroadphasePair> pairs;
-    broadphase_.pairs(pairs);
-    std::vector<u64> current;
-    for (const BroadphasePair &pair : pairs) {
+    broadphase_.pairs(pairsScratch_);
+    std::vector<u64> &current = triggerScratch_;
+    current.clear();
+    for (const BroadphasePair &pair : pairsScratch_) {
         Body *a = body(pair.a);
         Body *b = body(pair.b);
         if (a == nullptr || b == nullptr) {
@@ -1151,7 +1176,7 @@ void PhysicsWorld::updateTriggers() noexcept
                   if (x.other != y.other) return x.other < y.other;
                   return static_cast<u32>(x.type) < static_cast<u32>(y.type);
               });
-    activeTriggers_ = std::move(current);
+    activeTriggers_.assign(current.begin(), current.end());
 }
 
 void PhysicsWorld::step(f32 dt) noexcept
