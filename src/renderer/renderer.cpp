@@ -12,6 +12,166 @@
 
 namespace apex::renderer {
 
+const char *alphaModeName(AlphaMode mode) noexcept
+{
+    switch (mode) {
+    case AlphaMode::Mask:
+        return "mask";
+    case AlphaMode::Blend:
+        return "blend";
+    case AlphaMode::Opaque:
+    default:
+        return "opaque";
+    }
+}
+
+bool parseAlphaMode(const char *name, AlphaMode &out) noexcept
+{
+    if (name == nullptr) {
+        return false;
+    }
+    if (std::strcmp(name, "opaque") == 0) {
+        out = AlphaMode::Opaque;
+    } else if (std::strcmp(name, "mask") == 0) {
+        out = AlphaMode::Mask;
+    } else if (std::strcmp(name, "blend") == 0) {
+        out = AlphaMode::Blend;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+const char *materialPresetName(MaterialPreset preset) noexcept
+{
+    switch (preset) {
+    case MaterialPreset::Foliage:
+        return "foliage";
+    case MaterialPreset::Water:
+        return "water";
+    case MaterialPreset::Emissive:
+        return "emissive";
+    case MaterialPreset::Glass:
+        return "glass";
+    case MaterialPreset::DefaultPbr:
+    default:
+        return "default";
+    }
+}
+
+bool parseMaterialPreset(const char *name, MaterialPreset &out) noexcept
+{
+    if (name == nullptr) {
+        return false;
+    }
+    if (std::strcmp(name, "default") == 0 || std::strcmp(name, "pbr") == 0) {
+        out = MaterialPreset::DefaultPbr;
+    } else if (std::strcmp(name, "foliage") == 0) {
+        out = MaterialPreset::Foliage;
+    } else if (std::strcmp(name, "water") == 0) {
+        out = MaterialPreset::Water;
+    } else if (std::strcmp(name, "emissive") == 0) {
+        out = MaterialPreset::Emissive;
+    } else if (std::strcmp(name, "glass") == 0) {
+        out = MaterialPreset::Glass;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+Material materialPreset(MaterialPreset preset) noexcept
+{
+    Material m;
+    m.preset = preset;
+    switch (preset) {
+    case MaterialPreset::Foliage:
+        m.roughness = 0.82f;
+        m.metallic = 0.0f;
+        m.alphaMode = AlphaMode::Mask;
+        m.alphaCutoff = 0.5f;
+        m.opacity = 1.0f;
+        m.doubleSided = true;
+        m.emissiveIntensity = 1.0f;
+        break;
+    case MaterialPreset::Water:
+        m.roughness = 0.08f;
+        m.metallic = 0.15f;
+        m.alphaMode = AlphaMode::Blend;
+        m.alphaCutoff = 0.5f;
+        m.opacity = 0.72f;
+        m.doubleSided = true;
+        m.emissiveIntensity = 1.0f;
+        break;
+    case MaterialPreset::Emissive:
+        m.roughness = 0.45f;
+        m.metallic = 0.0f;
+        m.emissive = Vec3(1.0f, 0.72f, 0.32f);
+        m.emissiveIntensity = 4.0f;
+        m.alphaMode = AlphaMode::Opaque;
+        break;
+    case MaterialPreset::Glass:
+        m.roughness = 0.05f;
+        m.metallic = 0.0f;
+        m.alphaMode = AlphaMode::Blend;
+        m.opacity = 0.35f;
+        m.doubleSided = true;
+        m.emissiveIntensity = 1.0f;
+        break;
+    case MaterialPreset::DefaultPbr:
+    default:
+        m.roughness = 0.65f;
+        m.metallic = 0.0f;
+        m.alphaMode = AlphaMode::Opaque;
+        m.opacity = 1.0f;
+        m.emissiveIntensity = 1.0f;
+        break;
+    }
+    return m;
+}
+
+void TexturePageRegistry::clear() noexcept
+{
+    count_ = 0;
+    for (TexturePage &page : pages_) {
+        page = TexturePage{};
+    }
+}
+
+bool TexturePageRegistry::add(const TexturePage &page) noexcept
+{
+    if (page.id == 0u || page.width == 0u || page.height == 0u || page.mipCount == 0u ||
+        page.pixels == nullptr) {
+        return false;
+    }
+    for (u32 i = 0; i < count_; ++i) {
+        if (pages_[i].id == page.id) {
+            pages_[i] = page;
+            return true;
+        }
+    }
+    if (count_ >= kMaxTexturePages) {
+        return false;
+    }
+    pages_[count_++] = page;
+    return true;
+}
+
+const TexturePage *TexturePageRegistry::find(u32 id) const noexcept
+{
+    for (u32 i = 0; i < count_; ++i) {
+        if (pages_[i].id == id) {
+            return &pages_[i];
+        }
+    }
+    return nullptr;
+}
+
+const TexturePage *TexturePageRegistry::at(u32 index) const noexcept
+{
+    return index < count_ ? &pages_[index] : nullptr;
+}
+
 namespace {
 
 // Exact sRGB transfer function, input side: 8-bit sRGB in, linear light out.
@@ -185,13 +345,96 @@ LinearAtlas *buildLinearAtlas(memory::ArenaAllocator &arena, const u32 *srgbAtla
     return atlas;
 }
 
-bool Renderer::init(memory::ArenaAllocator &arena, u32 maxCommands) noexcept
+namespace {
+
+bool boxCulledByFrustum(const Vec3 &mn, const Vec3 &mx, const Mat4 &mvp) noexcept
 {
+    bool outLeft = true;
+    bool outRight = true;
+    bool outBottom = true;
+    bool outTop = true;
+    bool outBehind = true;
+    for (u32 c = 0u; c < 8u; ++c) {
+        const Vec3 p((c & 1u) != 0u ? mx.x : mn.x, (c & 2u) != 0u ? mx.y : mn.y,
+                     (c & 4u) != 0u ? mx.z : mn.z);
+        const Vec4 clip = transform(mvp, Vec4(p.x, p.y, p.z, 1.0f));
+        if (clip.x + clip.w >= 0.0f) {
+            outLeft = false;
+        }
+        if (clip.w - clip.x >= 0.0f) {
+            outRight = false;
+        }
+        if (clip.y + clip.w >= 0.0f) {
+            outBottom = false;
+        }
+        if (clip.w - clip.y >= 0.0f) {
+            outTop = false;
+        }
+        if (clip.w > 0.001f) {
+            outBehind = false;
+        }
+    }
+    return outLeft || outRight || outBottom || outTop || outBehind;
+}
+
+// Fraction of the screen covered by the projected local bounding box, in
+// [0, 1] where 1 covers the full width or height. A box partly behind the eye
+// counts as full screen so the highest LOD stays active near the camera.
+f32 projectedBoxFraction(const Vec3 &mn, const Vec3 &mx, const Mat4 &mvp) noexcept
+{
+    f32 minX = 1e30f;
+    f32 maxX = -1e30f;
+    f32 minY = 1e30f;
+    f32 maxY = -1e30f;
+    for (u32 c = 0u; c < 8u; ++c) {
+        const Vec3 p((c & 1u) != 0u ? mx.x : mn.x, (c & 2u) != 0u ? mx.y : mn.y,
+                     (c & 4u) != 0u ? mx.z : mn.z);
+        const Vec4 clip = transform(mvp, Vec4(p.x, p.y, p.z, 1.0f));
+        if (clip.w <= 0.001f) {
+            return 1.0f;
+        }
+        const f32 nx = clip.x / clip.w;
+        const f32 ny = clip.y / clip.w;
+        minX = nx < minX ? nx : minX;
+        maxX = nx > maxX ? nx : maxX;
+        minY = ny < minY ? ny : minY;
+        maxY = ny > maxY ? ny : maxY;
+    }
+    const f32 w = maxX - minX;
+    const f32 h = maxY - minY;
+    const f32 extent = w > h ? w : h;
+    return extent * 0.5f;
+}
+
+} // namespace
+
+bool Renderer::init(memory::ArenaAllocator &arena, u32 maxCommands, u32 maxInstances) noexcept
+{
+    if (maxCommands == 0u) {
+        return false;
+    }
+    if (maxInstances == 0u) {
+        maxInstances = maxCommands;
+    }
     commands_ = arena.allocateArray<RenderCommand>(maxCommands);
-    if (commands_ == nullptr) {
+    instances_ = arena.allocateArray<InstanceTransform>(maxInstances);
+    hashSize_ = 16u;
+    while (hashSize_ < maxCommands * 2u) {
+        hashSize_ <<= 1u;
+    }
+    hashTable_ = arena.allocateArray<u32>(hashSize_);
+    batchRep_ = arena.allocateArray<u32>(maxCommands);
+    batchCount_ = arena.allocateArray<u32>(maxCommands);
+    batchOffset_ = arena.allocateArray<u32>(maxCommands);
+    batchCursor_ = arena.allocateArray<u32>(maxCommands);
+    commandBatch_ = arena.allocateArray<u32>(maxCommands);
+    if (commands_ == nullptr || instances_ == nullptr || hashTable_ == nullptr ||
+        batchRep_ == nullptr || batchCount_ == nullptr || batchOffset_ == nullptr ||
+        batchCursor_ == nullptr || commandBatch_ == nullptr) {
         return false;
     }
     maxCommands_ = maxCommands;
+    maxInstances_ = maxInstances;
     return true;
 }
 
@@ -200,6 +443,7 @@ void Renderer::begin(Vec3 clearColor) noexcept
     count_ = 0;
     overflowed_ = false;
     clearColor_ = packColor(clearColor);
+    stats_ = RenderStats{};
 
     RenderCommand &clear = commands_[count_++];
     clear = RenderCommand{};
@@ -233,36 +477,17 @@ void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u3
 
     const Mat4 mvp = viewProjection * model;
 
-    // View culling: the entity centre must land inside the clip volume. Huge
-    // objects (a 400 m ground plane) skip the test: their centre is usually far
-    // outside the view even when they cover the screen.
-    const f32 columnX = std::sqrt(model.m[0] * model.m[0] + model.m[1] * model.m[1] +
-                                  model.m[2] * model.m[2]);
-    const f32 columnY = std::sqrt(model.m[4] * model.m[4] + model.m[5] * model.m[5] +
-                                  model.m[6] * model.m[6]);
-    const f32 columnZ = std::sqrt(model.m[8] * model.m[8] + model.m[9] * model.m[9] +
-                                  model.m[10] * model.m[10]);
-    const f32 maxScale = std::fmax(columnX, std::fmax(columnY, columnZ));
-
-    // The mesh knows its own size: the entity scale alone says nothing about a
-    // baked mesh (the track is 50 m across and has a scale of 1).
-    const f32 meshRadius = geometry.meshRadius[meshIndex] > 0.0f
-                               ? geometry.meshRadius[meshIndex]
-                               : 1.0f;
-    const f32 extent = maxScale * meshRadius;
-    if (extent <= 24.0f) {
-        const Vec4 centre = transform(mvp, Vec4(0.0f, 0.0f, 0.0f, 1.0f));
-        // Margin in clip space: the full bounding radius, so an object near the
-        // edge of the screen is never rejected before its pixels are tested.
-        const f32 radius = extent;
-        if (centre.w <= 0.001f || centre.x < -(centre.w + radius) ||
-            centre.x > (centre.w + radius) || centre.y < -(centre.w + radius) ||
-            centre.y > (centre.w + radius) || centre.z < -(centre.w + radius) ||
-            centre.z > (centre.w + radius)) {
-            return;
-        }
+    // Box culling: transform the 8 corners of the local mesh bounding box and
+    // reject the draw only when the whole box is outside one clip plane (left,
+    // right, bottom, top) or fully behind the eye. A centre-only test would
+    // reject a huge ground plane whose centre is off screen even when it still
+    // covers the view.
+    if (boxCulledByFrustum(geometry.meshBoundsMin[meshIndex],
+                           geometry.meshBoundsMax[meshIndex], mvp)) {
+        ++stats_.culledBoxes;
+        return;
     }
-
+    ++stats_.drawsSubmitted;
     RenderCommand &command = commands_[count_++];
     command = RenderCommand{};
     command.type = static_cast<u32>(CommandType::DrawIndexed);
@@ -275,14 +500,30 @@ void Renderer::draw(const Geometry &geometry, MeshId mesh, TextureId texture, u3
     command.firstVertex = 0;
     command.instanceCount = 1;
     command.flags = 0;
-    command.uvScaleX = uvScale.x > 0.0f ? uvScale.x : 1.0f;
-    command.uvScaleY = uvScale.y > 0.0f ? uvScale.y : 1.0f;
+    command.uvScaleX = (uvScale.x > 0.0f ? uvScale.x : 1.0f) *
+                      (material.uvScale.x > 0.0f ? material.uvScale.x : 1.0f);
+    command.uvScaleY = (uvScale.y > 0.0f ? uvScale.y : 1.0f) *
+                      (material.uvScale.y > 0.0f ? material.uvScale.y : 1.0f);
     command.uvMeters = uvMeters > 0.01f ? uvMeters : 1.0f;
     command.roughness = material.roughness;
     command.metallic = material.metallic;
     command.emissiveR = material.emissive.x;
     command.emissiveG = material.emissive.y;
     command.emissiveB = material.emissive.z;
+    command.alphaMode = static_cast<u32>(material.alphaMode);
+    command.preset = static_cast<u32>(material.preset);
+    command.alphaCutoff = material.alphaCutoff;
+    command.opacity = material.opacity;
+    command.emissiveIntensity = material.emissiveIntensity;
+    command.animTime = material.time;
+    if (material.alphaMode == AlphaMode::Mask) {
+        command.flags |= kRenderAlphaMask;
+    } else if (material.alphaMode == AlphaMode::Blend) {
+        command.flags |= kRenderAlphaBlend;
+    }
+    if (material.doubleSided) {
+        command.flags |= kRenderDoubleSided;
+    }
     materialPolygonOffset(texture, command.polygonOffsetFactor, command.polygonOffsetUnits);
     for (u32 i = 0; i < 16; ++i) {
         command.mvp[i] = mvp.m[i];
@@ -302,6 +543,7 @@ void Renderer::drawRange(u32 firstVertex, u32 firstIndex, u32 indexCount, Textur
     }
 
     const Mat4 mvp = viewProjection * model;
+    ++stats_.drawsSubmitted;
 
     RenderCommand &command = commands_[count_++];
     command = RenderCommand{};
@@ -341,6 +583,7 @@ void Renderer::drawImported(u32 firstVertex, u32 firstIndex, u32 indexCount, u32
         return;
     }
     const Mat4 mvp = viewProjection * model;
+    ++stats_.drawsSubmitted;
     RenderCommand &command = commands_[count_++];
     command = RenderCommand{};
     command.type = static_cast<u32>(CommandType::DrawIndexed);
@@ -352,14 +595,14 @@ void Renderer::drawImported(u32 firstVertex, u32 firstIndex, u32 indexCount, u32
     command.firstVertex = firstVertex;
     command.instanceCount = 1;
     command.flags = kRenderImportedMesh | kRenderKeepUv;
-    if (doubleSided) {
+    if (doubleSided || material.doubleSided) {
         command.flags |= kRenderDoubleSided;
     }
     if (isRuntimeTexture(texture)) {
         command.flags |= kRenderRuntimeTexture;
     }
-    command.uvScaleX = 1.0f;
-    command.uvScaleY = 1.0f;
+    command.uvScaleX = material.uvScale.x > 0.0f ? material.uvScale.x : 1.0f;
+    command.uvScaleY = material.uvScale.y > 0.0f ? material.uvScale.y : 1.0f;
     command.uvMeters = 1.0f;
     command.polygonOffsetFactor = 0.0f;
     command.polygonOffsetUnits = 0.0f;
@@ -368,14 +611,255 @@ void Renderer::drawImported(u32 firstVertex, u32 firstIndex, u32 indexCount, u32
     command.emissiveR = material.emissive.x;
     command.emissiveG = material.emissive.y;
     command.emissiveB = material.emissive.z;
+    command.alphaMode = static_cast<u32>(material.alphaMode);
+    command.preset = static_cast<u32>(material.preset);
+    command.alphaCutoff = material.alphaCutoff;
+    command.opacity = material.opacity;
+    command.emissiveIntensity = material.emissiveIntensity;
+    command.animTime = material.time;
+    if (material.alphaMode == AlphaMode::Mask) {
+        command.flags |= kRenderAlphaMask;
+    } else if (material.alphaMode == AlphaMode::Blend) {
+        command.flags |= kRenderAlphaBlend;
+    }
+    if (material.doubleSided) {
+        command.flags |= kRenderDoubleSided;
+    }
     for (u32 i = 0; i < 16; ++i) {
         command.mvp[i] = mvp.m[i];
         command.model[i] = model.m[i];
     }
 }
 
+void Renderer::drawImportedLod(const LodRange *lods, u32 lodCount, u32 texture, u32 color,
+                               const Mat4 &model, const Mat4 &viewProjection,
+                               const Material &material, bool doubleSided) noexcept
+{
+    if (lods == nullptr || lodCount == 0u) {
+        return;
+    }
+    const Mat4 mvp = viewProjection * model;
+    const u32 level = selectLod(lods[0].boundsMin, lods[0].boundsMax, model,
+                                viewProjection, lodCount);
+    if (boxCulledByFrustum(lods[level].boundsMin, lods[level].boundsMax, mvp)) {
+        ++stats_.culledBoxes;
+        return;
+    }
+    ++stats_.lodSelected[level < 4u ? level : 3u];
+    if (count_ + 2 >= maxCommands_) {
+        overflowed_ = true;
+        return;
+    }
+    const LodRange &range = lods[level];
+    if (range.indexCount == 0u) {
+        return;
+    }
+    ++stats_.drawsSubmitted;
+    RenderCommand &command = commands_[count_++];
+    command = RenderCommand{};
+    command.type = static_cast<u32>(CommandType::DrawIndexed);
+    command.mesh = 0;
+    command.texture = texture;
+    command.color = color;
+    command.indexCount = range.indexCount;
+    command.firstIndex = range.firstIndex;
+    command.firstVertex = range.firstVertex;
+    command.instanceCount = 1;
+    command.flags = kRenderImportedMesh | kRenderKeepUv;
+    if (doubleSided || material.doubleSided) {
+        command.flags |= kRenderDoubleSided;
+    }
+    if (isRuntimeTexture(texture)) {
+        command.flags |= kRenderRuntimeTexture;
+    }
+    command.uvScaleX = material.uvScale.x > 0.0f ? material.uvScale.x : 1.0f;
+    command.uvScaleY = material.uvScale.y > 0.0f ? material.uvScale.y : 1.0f;
+    command.uvMeters = 1.0f;
+    command.roughness = material.roughness;
+    command.metallic = material.metallic;
+    command.emissiveR = material.emissive.x;
+    command.emissiveG = material.emissive.y;
+    command.emissiveB = material.emissive.z;
+    command.alphaMode = static_cast<u32>(material.alphaMode);
+    command.preset = static_cast<u32>(material.preset);
+    command.alphaCutoff = material.alphaCutoff;
+    command.opacity = material.opacity;
+    command.emissiveIntensity = material.emissiveIntensity;
+    command.animTime = material.time;
+    if (material.alphaMode == AlphaMode::Mask) {
+        command.flags |= kRenderAlphaMask;
+    } else if (material.alphaMode == AlphaMode::Blend) {
+        command.flags |= kRenderAlphaBlend;
+    }
+    for (u32 i = 0; i < 16; ++i) {
+        command.mvp[i] = mvp.m[i];
+        command.model[i] = model.m[i];
+    }
+}
+
+u32 Renderer::selectLod(const Vec3 &boundsMin, const Vec3 &boundsMax, const Mat4 &model,
+                         const Mat4 &viewProjection, u32 lodCount) noexcept
+{
+    if (lodCount <= 1u) {
+        return 0u;
+    }
+    const Mat4 mvp = viewProjection * model;
+    const f32 fraction = projectedBoxFraction(boundsMin, boundsMax, mvp);
+    if (fraction < kLodScreenSize0) {
+        if (lodCount > 2u && fraction < kLodScreenSize1) {
+            return lodCount > 3u ? 2u : lodCount - 1u;
+        }
+        return 1u;
+    }
+    return 0u;
+}
+
+bool Renderer::sameBatchState(const RenderCommand &a, const RenderCommand &b) noexcept
+{
+    return a.mesh == b.mesh && a.texture == b.texture && a.color == b.color &&
+           a.indexCount == b.indexCount && a.firstIndex == b.firstIndex &&
+           a.firstVertex == b.firstVertex && a.flags == b.flags &&
+           a.uvScaleX == b.uvScaleX && a.uvScaleY == b.uvScaleY &&
+           a.uvMeters == b.uvMeters && a.polygonOffsetFactor == b.polygonOffsetFactor &&
+           a.polygonOffsetUnits == b.polygonOffsetUnits && a.roughness == b.roughness &&
+           a.metallic == b.metallic && a.emissiveR == b.emissiveR &&
+           a.emissiveG == b.emissiveG && a.emissiveB == b.emissiveB &&
+           a.alphaMode == b.alphaMode && a.preset == b.preset &&
+           a.materialId == b.materialId && a.alphaCutoff == b.alphaCutoff &&
+           a.opacity == b.opacity && a.emissiveIntensity == b.emissiveIntensity &&
+           a.animTime == b.animTime;
+}
+
+void Renderer::batchCommands() noexcept
+{
+    if (commands_ == nullptr || hashTable_ == nullptr || maxCommands_ == 0u) {
+        return;
+    }
+    std::memset(hashTable_, 0xFF, static_cast<usize>(hashSize_) * sizeof(u32));
+    u32 batchTotal = 0u;
+    u32 instanceTotal = 0u;
+    auto hashCommand = [](const RenderCommand &c) noexcept -> u32 {
+        u32 h = 2166136261u;
+        auto mix = [&h](u32 v) noexcept {
+            h ^= v;
+            h *= 16777619u;
+        };
+        auto mixFloat = [&mix](f32 v) noexcept {
+            u32 bits = 0u;
+            std::memcpy(&bits, &v, sizeof(bits));
+            mix(bits);
+        };
+        mix(c.mesh);
+        mix(c.texture);
+        mix(c.color);
+        mix(c.indexCount);
+        mix(c.firstIndex);
+        mix(c.firstVertex);
+        mix(c.flags);
+        mixFloat(c.uvScaleX);
+        mixFloat(c.uvScaleY);
+        mixFloat(c.uvMeters);
+        mixFloat(c.polygonOffsetFactor);
+        mixFloat(c.polygonOffsetUnits);
+        mixFloat(c.roughness);
+        mixFloat(c.metallic);
+        mixFloat(c.emissiveR);
+        mixFloat(c.emissiveG);
+        mixFloat(c.emissiveB);
+        mix(c.alphaMode);
+        mix(c.preset);
+        mix(c.materialId);
+        mixFloat(c.alphaCutoff);
+        mixFloat(c.opacity);
+        mixFloat(c.emissiveIntensity);
+        mixFloat(c.animTime);
+        return h;
+    };
+    for (u32 i = 0u; i < count_; ++i) {
+        RenderCommand &c = commands_[i];
+        commandBatch_[i] = 0xFFFFFFFFu;
+        if (static_cast<CommandType>(c.type) != CommandType::DrawIndexed ||
+            c.indexCount == 0u || c.instanceCount != 1u || c.instances != nullptr ||
+            c.alphaMode != static_cast<u32>(AlphaMode::Opaque)) {
+            continue;
+        }
+        if (instanceTotal >= maxInstances_) {
+            continue;
+        }
+        const u32 mask = hashSize_ - 1u;
+        u32 slot = hashCommand(c) & mask;
+        u32 found = 0xFFFFFFFFu;
+        while (hashTable_[slot] != 0xFFFFFFFFu) {
+            const u32 b = hashTable_[slot];
+            if (sameBatchState(commands_[batchRep_[b]], c)) {
+                found = b;
+                break;
+            }
+            slot = (slot + 1u) & mask;
+        }
+        if (found == 0xFFFFFFFFu) {
+            if (batchTotal >= maxCommands_) {
+                continue;
+            }
+            const u32 b = batchTotal++;
+            batchRep_[b] = i;
+            batchCount_[b] = 1u;
+            hashTable_[slot] = b;
+            commandBatch_[i] = b;
+        } else {
+            ++batchCount_[found];
+            commandBatch_[i] = found;
+        }
+        ++instanceTotal;
+    }
+    u32 offset = 0u;
+    for (u32 b = 0u; b < batchTotal; ++b) {
+        batchOffset_[b] = offset;
+        batchCursor_[b] = 0u;
+        offset += batchCount_[b];
+    }
+    for (u32 i = 0u; i < count_; ++i) {
+        const u32 b = commandBatch_[i];
+        if (b == 0xFFFFFFFFu) {
+            continue;
+        }
+        const u32 slot = batchOffset_[b] + batchCursor_[b]++;
+        std::memcpy(instances_[slot].mvp, commands_[i].mvp, sizeof(instances_[slot].mvp));
+        std::memcpy(instances_[slot].model, commands_[i].model, sizeof(instances_[slot].model));
+    }
+    u32 outCount = 0u;
+    u32 drawCalls = 0u;
+    u32 submittedInstances = 0u;
+    u32 batched = 0u;
+    for (u32 i = 0u; i < count_; ++i) {
+        const u32 b = commandBatch_[i];
+        if (b != 0xFFFFFFFFu && i != batchRep_[b]) {
+            continue;
+        }
+        RenderCommand cmd = commands_[i];
+        if (b != 0xFFFFFFFFu) {
+            const u32 count = batchCount_[b];
+            cmd.instanceCount = count;
+            cmd.instances = count > 1u ? &instances_[batchOffset_[b]] : nullptr;
+            if (count > 1u) {
+                ++batched;
+            }
+        }
+        commands_[outCount++] = cmd;
+        if (static_cast<CommandType>(cmd.type) == CommandType::DrawIndexed) {
+            ++drawCalls;
+            submittedInstances += cmd.instanceCount;
+        }
+    }
+    count_ = outCount;
+    stats_.drawCalls = drawCalls;
+    stats_.instances = submittedInstances;
+    stats_.batches = batched;
+}
+
 void Renderer::end() noexcept
 {
+    batchCommands();
     if (count_ < maxCommands_) {
         RenderCommand &present = commands_[count_++];
         present = RenderCommand{};
