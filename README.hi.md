@@ -56,9 +56,9 @@ CPU पर बनता है। Windows पर यह Direct3D 11 या Vulka
 
 | एक्ज़ीक्यूटेबल | प्रकार | नियंत्रण |
 | --- | --- | --- |
-| `ApexPlatformer` | 2D प्लेटफ़ॉर्मर, ऑर्थोग्राफ़िक कैमरा, AABB टकराव, गुरुत्व, छलांग, सिक्के, फ़िनिश फ़्लैग | A/D या तीर, छलांग के लिए Space, फिर से शुरू करने के लिए R |
-| `ApexAimTrainer` | फ़र्स्ट-पर्सन निशाना ट्रेनर: सामने बंदूक, शूटिंग रेंज पर लक्ष्य, 60 सेकंड का सेशन | निशाना लगाने के लिए माउस, गोली चलाने के लिए बायाँ क्लिक, फिर से शुरू करने के लिए R, पॉइंटर छोड़ने के लिए Escape |
-| `ApexDrive` | 3D ड्राइविंग सिम्युलेटर: बाइसिकल मॉडल (व्हीलबेस, स्टीयरिंग, इंजन बल, ड्रैग), अंडाकार ट्रैक, कर्ब, ब्रेक लाइट, लैप टाइमर | तेज़ और ब्रेक के लिए W/S, मोड़ने के लिए A/D, फिर से शुरू करने के लिए R |
+| `Renderbud Platformer` | 2D प्लेटफ़ॉर्मर, ऑर्थोग्राफ़िक कैमरा, AABB टकराव, गुरुत्व, छलांग, सिक्के, फ़िनिश फ़्लैग | A/D या तीर, छलांग के लिए Space, फिर से शुरू करने के लिए R |
+| `Renderbud Aim Trainer` | फ़र्स्ट-पर्सन निशाना ट्रेनर: सामने बंदूक, शूटिंग रेंज पर लक्ष्य, 60 सेकंड का सेशन | निशाना लगाने के लिए माउस, गोली चलाने के लिए बायाँ क्लिक, फिर से शुरू करने के लिए R, पॉइंटर छोड़ने के लिए Escape |
+| `Renderbud Drive` | 3D ड्राइविंग सिम्युलेटर: बाइसिकल मॉडल (व्हीलबेस, स्टीयरिंग, इंजन बल, ड्रैग), अंडाकार ट्रैक, कर्ब, ब्रेक लाइट, लैप टाइमर | तेज़ और ब्रेक के लिए W/S, मोड़ने के लिए A/D, फिर से शुरू करने के लिए R |
 
 प्लेटफ़ॉर्मर का पात्र सात टेक्सचर वाले बॉक्स का जोड़ है (धड़, सिर, टोपी,
 बाज़ू, टाँगें) जो घुमाव से एनिमेट होते हैं। निशाना ट्रेनर की बंदूक कैमरे से जुड़े
@@ -78,7 +78,7 @@ CPU पर बनता है। Windows पर यह Direct3D 11 या Vulka
 
 ## एडिटर
 
-`ApexEditor` वह विंडो है जहाँ आप कोड, सीन या पूरा गेम लिखते हैं। दायाँ पैनल छह
+`Renderbud Editor` वह विंडो है जहाँ आप कोड, सीन या पूरा गेम लिखते हैं। दायाँ पैनल छह
 फ़ाइलें टैब में रखता है: एक `.apex` एंटिटी रखता है, एक `.cpp` गेम का लॉजिक
 रखता है। हाथ से कोई फ़ाइल खोलने की ज़रूरत नहीं: आप टेक्स्ट लिखते हैं, **F5**
 दबाते हैं, सीन फिर पढ़ा जाता है या प्रोजेक्ट फिर बनता है, और बाईं ओर रेंडर
@@ -160,7 +160,7 @@ CPU पर बनता है। Windows पर यह Direct3D 11 या Vulka
   प्लेन टेस्ट से गुज़रता है।
 
 `APEX_PROFILE=1` कैश की सेहत छापता है: `patches 0 tesselles, 2 en cache`, यानी
-सबूत कि रुकी तस्वीर कुछ नहीं चुकाती। `ApexDrive` में अंडाकार ट्रैक की दो
+सबूत कि रुकी तस्वीर कुछ नहीं चुकाती। `Renderbud Drive` में अंडाकार ट्रैक की दो
 पहाड़ियाँ दो पैच हैं।
 
 सीन हर एंटिटी के लिए एक लाइन है:
@@ -192,8 +192,8 @@ sphere 5.5 1.5 3 3 3 3 metal .85 .86 .95
 दोनों में साझा है। इसलिए सीन शुरू में ही खोला जा सकता है:
 
 ```sh
-./build/ApexEditor.exe scenes/courtyard.apex
-APEX_SCENE=scenes/courtyard.apex ./build/ApexEditor.exe
+./build/Renderbud Editor.exe scenes/courtyard.apex
+APEX_SCENE=scenes/courtyard.apex ./build/Renderbud Editor.exe
 ```
 
 ![एडिटर में दूसरा सीन](docs/editor-courtyard.png)
@@ -229,7 +229,7 @@ scenes/courtyard.apex: 20 entities, 33 lines, 0 malformed
 
 क्रेट एक पैरामीट्रिक सोर्स (`models/crate.scad`) है, वही पुर्ज़ा STL के रूप में,
 और बेकर का लिखा C++ हेडर। बेक किया मेश C++ में `Mesh::Prop` और सीन में `crate`
-नाम से मिलता है; `ApexDrive` शुरुआती लाइन के पास तीन रखता है और
+नाम से मिलता है; `Renderbud Drive` शुरुआती लाइन के पास तीन रखता है और
 `scenes/courtyard.apex` आँगन में तीन रखता है। हेडर के बिना भी इंजन बनता है, और
 prop बस कुछ नहीं बनाता। ब्यौरा: [models/README.md](models/README.md)।
 
@@ -277,13 +277,13 @@ pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/Renderbud.exe        # demo
-./build/ApexEditor.exe      # editor: code on the right, render on the left
-./build/ApexEditor.exe scenes/courtyard.apex
+./build/Renderbud Editor.exe      # editor: code on the right, render on the left
+./build/Renderbud Editor.exe scenes/courtyard.apex
 ./build/ApexSceneCheck.exe scenes/courtyard.apex   # parser, without a window
 ./build/ApexGameCheck.exe   # गेम के नियम, स्क्रिप्ट किए गए इनपुट, बिना विंडो
-./build/ApexPlatformer.exe
-./build/ApexAimTrainer.exe
-./build/ApexDrive.exe
+./build/Renderbud Platformer.exe
+./build/Renderbud Aim Trainer.exe
+./build/Renderbud Drive.exe
 ```
 
 पाँचों एक्ज़ीक्यूटेबल डबल-क्लिक पर भी चलते हैं। ये विंडो प्रोग्राम के रूप में
@@ -314,9 +314,9 @@ cmake --build build
 दोहराई जा सकने वाली कैप्चर के लिए (डॉक्युमेंटेशन, टेस्ट):
 
 ```sh
-APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe
-APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/ApexDrive.exe   # time per phase
-APEX_THREADS=1 ./build/ApexDrive.exe                                            # one thread only
+APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/Renderbud Drive.exe
+APEX_PROFILE=1 APEX_SHOT=frame.bmp APEX_SHOT_FRAMES=60 ./build/Renderbud Drive.exe   # time per phase
+APEX_THREADS=1 ./build/Renderbud Drive.exe                                            # one thread only
 ```
 
 इंजन 60 फ़्रेम रेंडर करता है, `frame.bmp` (24 बिट) लिखता है और बंद हो जाता है:
@@ -405,7 +405,7 @@ CPU और GPU बैकएंड **वही ढाँचा** पढ़ते 
 करनी है।
 
 ```text
-APEX_BENCH=200 ./build/ApexDrive.exe
+APEX_BENCH=200 ./build/Renderbud Drive.exe
 [bench] 200 frames | build 0.02 ms | raster 7.45 ms | total 7.48 ms |
         134 fps render | 2159 triangles, 273409 pixels |
         render 640x360, 4 threads
@@ -415,9 +415,9 @@ APEX_BENCH=200 ./build/ApexDrive.exe
 
 | सीन | त्रिभुज | पिक्सल | फ़्रेम | रेंडर fps |
 | --- | --- | --- | --- | --- |
-| `ApexDrive` | 2 159 | 273 409 | 7.45 ms | 134 |
-| `ApexAimTrainer` | 2 597 | 173 364 | 4.98 ms | 200 |
-| `ApexPlatformer` | 114 | 18 531 | 0.56 ms | 1 730 |
+| `Renderbud Drive` | 2 159 | 273 409 | 7.45 ms | 134 |
+| `Renderbud Aim Trainer` | 2 597 | 173 364 | 4.98 ms | 200 |
+| `Renderbud Platformer` | 114 | 18 531 | 0.56 ms | 1 730 |
 | `Renderbud` डेमो (96 वस्तुएँ) | 9 517 | 228 575 | 12.05 ms | 83 |
 
 60 fps के एक फ़्रेम में 16.6 ms हैं। ड्राइविंग सीन 5.6 ms लेता है: उसके पास 3 गुना
@@ -578,7 +578,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
 - एडिटर संदेशों से जाँचा गया, पॉइंटर छुए बिना: कोड पैनल में लाइन 6 कॉलम 8 पर
   क्लिक, फिर `नीचे तीर`, स्टेटस बार में `Ligne 7, Col 8` देता है (विंडो
   स्क्रीनशॉट)।
-- कोड एडिटर संदेशों से जाँचा गया: `ApexEditor.exe src/games/Drive.cpp`
+- कोड एडिटर संदेशों से जाँचा गया: `Renderbud Editor.exe src/games/Drive.cpp`
   `Drive.cpp` को उसके टैब में खोलता है, viewport में डिफ़ॉल्ट सीन रखता है (7
   एंटिटी), `Ctrl+S` फ़ाइल फिर लिखता है और `F5` बिल्ड शुरू करता है (स्टेटस बार
   में `build ok`, `build.log` = `ninja: no work to do`)।
@@ -589,7 +589,7 @@ target_link_libraries(MyGame PRIVATE renderbud)
   मिलता है, `Ctrl+Home` कर्सर को फ़ाइल के शुरू में रखता है।
 - पैच जाँचे गए: `APEX_PROFILE=1` रुकी तस्वीर पर `0 tesselles, 2 en cache` छापता
   है, और ड्राइविंग की कैप्चर दोनों चिकनी पहाड़ियाँ दिखाती है।
-- आइकन जाँचा गया: `ApexDrive.exe` पर `ExtractAssociatedIcon` सियान त्रिभुज
+- आइकन जाँचा गया: `Renderbud Drive.exe` पर `ExtractAssociatedIcon` सियान त्रिभुज
   लौटाता है, हर आकार के कोने पारदर्शी हैं, और छह एक्ज़ीक्यूटेबल GUI सबसिस्टम में
   हैं सिवाय `ApexSceneCheck` (कंसोल टूल) के।
 - चुपचाप बिल्ड जाँचा गया: एडिटर में F5 `build.log` में `ninja: no work to do.`
