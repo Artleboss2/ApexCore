@@ -106,6 +106,8 @@ struct alignas(16) DrawConstants {
     f32 emissive[4]; // rgb, normalMapEnabled
     f32 uv[4];       // uvScaleX, uvScaleY, uvMeters, textureSlice
     f32 misc[4];     // debugView, exposure, 0, 0
+    f32 alpha[4];    // alphaMode, cutoff, opacity, doubleSided
+    f32 preset[4];   // preset, animTime, 0, 0
 };
 
 struct alignas(16) GpuLightData {
@@ -169,6 +171,8 @@ cbuffer DrawCB : register(b0)
     float4 gEmissive;
     float4 gUv;
     float4 gMisc;
+    float4 gAlpha;
+    float4 gPreset;
 };
 
 struct GpuLight
@@ -383,14 +387,19 @@ float3 acesToneMap(float3 x)
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
-float4 psMain(VSOut i) : SV_Target
+float4 psMain(VSOut i, bool frontFace : SV_IsFrontFace) : SV_Target
 {
     float3 gn = normalize(i.normal);
+    if (gAlpha.w > 0.5 && !frontFace)
+    {
+        gn = -gn;
+    }
     float3 dnx = ddx(i.normal);
     float3 dny = ddy(i.normal);
     bool flat = max(length(dnx), length(dny)) < 1e-3;
     float2 uv;
-    if (flat)
+    bool keepUv = (((int)(gMisc.z + 0.5)) & 2) != 0;
+    if (flat && !keepUv)
     {
         float3 an = abs(gn);
         float invMeters = 1.0 / max(gUv.z, 0.01);
@@ -416,8 +425,26 @@ float4 psMain(VSOut i) : SV_Target
     float2 dx = ddx(uv) * mipScale;
     float2 dy = ddy(uv) * mipScale;
     float slice = gUv.w;
-    float4 tex = gAtlas.SampleGrad(gSampler, float3(uv, slice), dx, dy);
+    float2 uvSample = uv;
+    float2 uvNormal = uv;
+    if (gPreset.x > 1.5 && gPreset.x < 2.5)
+    {
+        uvSample += float2(gPreset.y * 0.05, gPreset.y * 0.08);
+        uvNormal += float2(-gPreset.y * 0.11, gPreset.y * 0.04);
+    }
+    float4 tex = gAtlas.SampleGrad(gSampler, float3(uvSample, slice), dx, dy);
     float3 albedo = gBaseColor.rgb * tex.rgb;
+    if (gPreset.x > 0.5 && gPreset.x < 1.5)
+    {
+        float variation = 0.85 + 0.30 * (0.5 + 0.5 * sin(i.worldPos.x * 3.1 + i.worldPos.y * 2.3 + i.worldPos.z * 1.7));
+        albedo *= variation;
+    }
+    float texAlpha = tex.a * gAlpha.z;
+    if (gAlpha.x > 0.5 && gAlpha.x < 1.5 && texAlpha < gAlpha.y)
+    {
+        discard;
+    }
+    float outAlpha = gAlpha.x > 1.5 ? texAlpha : 1.0;
     float metallic = clamp(gMaterial.y, 0.0, 1.0);
     float rough = clamp(gMaterial.x, 0.045, 1.0);
     int debugView = (int)(gMisc.x + 0.5);
@@ -435,7 +462,7 @@ float4 psMain(VSOut i) : SV_Target
     float3 n = gn;
     if (gEmissive.w > 0.5)
     {
-        float4 nm = gNormalAtlas.SampleGrad(gSampler, float3(uv, slice), dx, dy);
+        float4 nm = gNormalAtlas.SampleGrad(gSampler, float3(uvNormal, slice), dx, dy);
         float3 mrgb = nm.rgb;
         float3 t = normalize(i.tangent);
         t = t - n * dot(t, n);
@@ -558,9 +585,9 @@ float4 psMain(VSOut i) : SV_Target
     }
     if (debugView == 1)
     {
-        return float4(encodeSrgb(color * exposure), 1.0);
+        return float4(encodeSrgb(color * exposure), outAlpha);
     }
-    return float4(encodeSrgb(acesToneMap(color * exposure)), 1.0);
+    return float4(encodeSrgb(acesToneMap(color * exposure)), outAlpha);
 }
 )HLSL";
 
@@ -647,6 +674,8 @@ private:
     ID3D11RasterizerState *rasterState_ = nullptr;
     ID3D11DepthStencilState *depthState_ = nullptr;
     ID3D11BlendState *blendState_ = nullptr;
+    ID3D11BlendState *blendStateBlend_ = nullptr;
+    ID3D11DepthStencilState *depthStateBlend_ = nullptr;
     ID3D11SamplerState *samplerState_ = nullptr;
     ID3D11SamplerState *blitSampler_ = nullptr;
 
@@ -909,6 +938,26 @@ bool D3D11Backend::createDeviceResources() noexcept
     bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (FAILED(device_->CreateBlendState(&bd, &blendState_))) {
+        return false;
+    }
+    D3D11_BLEND_DESC bdB{};
+    bdB.RenderTarget[0].BlendEnable = TRUE;
+    bdB.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bdB.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bdB.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bdB.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bdB.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bdB.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bdB.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device_->CreateBlendState(&bdB, &blendStateBlend_))) {
+        return false;
+    }
+    D3D11_DEPTH_STENCIL_DESC dsB{};
+    dsB.DepthEnable = TRUE;
+    dsB.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dsB.DepthFunc = D3D11_COMPARISON_LESS;
+    dsB.StencilEnable = FALSE;
+    if (FAILED(device_->CreateDepthStencilState(&dsB, &depthStateBlend_))) {
         return false;
     }
 
@@ -1370,17 +1419,28 @@ void D3D11Backend::renderShadowPass(const GpuFrame &frame, u32 cascadeCount, u32
             if (geometry.meshes[command.mesh].indexCount == 0u) {
                 continue;
             }
-            const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
-            const Mat4 mvp = multiply(cascadeMat_[cascade], model);
-            D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(context_->Map(drawCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                return;
+            const u32 instanceCount =
+                (command.instanceCount > 1u && command.instances != nullptr)
+                    ? command.instanceCount
+                    : 1u;
+            for (u32 inst = 0u; inst < instanceCount; ++inst) {
+                const f32 *srcModel = instanceCount > 1u ? command.instances[inst].model
+                                                        : command.model;
+                Mat4 model{};
+                std::memcpy(model.m, srcModel, sizeof(model.m));
+                const Mat4 mvp = multiply(cascadeMat_[cascade], model);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (FAILED(context_->Map(drawCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                    return;
+                }
+                DrawConstants *c = static_cast<DrawConstants *>(mapped.pData);
+                std::memset(c, 0, sizeof(DrawConstants));
+                std::memcpy(c->mvp, mvp.m, sizeof(c->mvp));
+                std::memcpy(c->model, model.m, sizeof(c->model));
+                context_->Unmap(drawCB_, 0);
+                context_->DrawIndexed(command.indexCount, command.firstIndex,
+                                      command.firstVertex);
             }
-            DrawConstants *c = static_cast<DrawConstants *>(mapped.pData);
-            std::memset(c, 0, sizeof(DrawConstants));
-            std::memcpy(c->mvp, mvp.m, sizeof(c->mvp));
-            context_->Unmap(drawCB_, 0);
-            context_->DrawIndexed(command.indexCount, command.firstIndex, command.firstVertex);
         }
     }
     ID3D11RenderTargetView *rtv = sceneRTV_;
@@ -1496,42 +1556,65 @@ void D3D11Backend::renderMainPass(const GpuFrame &frame, u32 cascadeCount, u32 p
         if (command.indexCount == 0u) {
             continue;
         }
-        D3D11_MAPPED_SUBRESOURCE map{};
-        if (FAILED(context_->Map(drawCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
-            return;
+        const u32 instanceCount =
+            (command.instanceCount > 1u && command.instances != nullptr)
+                ? command.instanceCount
+                : 1u;
+        const bool blend = command.alphaMode == static_cast<u32>(renderer::AlphaMode::Blend);
+        context_->OMSetBlendState(blend ? blendStateBlend_ : blendState_, nullptr, 0xFFFFFFFFu);
+        context_->OMSetDepthStencilState(blend ? depthStateBlend_ : depthState_, 0);
+        for (u32 inst = 0u; inst < instanceCount; ++inst) {
+            const f32 *srcMvp = instanceCount > 1u ? command.instances[inst].mvp : command.mvp;
+            const f32 *srcModel =
+                instanceCount > 1u ? command.instances[inst].model : command.model;
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (FAILED(context_->Map(drawCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+                return;
+            }
+            DrawConstants *c = static_cast<DrawConstants *>(map.pData);
+            std::memset(c, 0, sizeof(DrawConstants));
+            std::memcpy(c->mvp, srcMvp, sizeof(c->mvp));
+            std::memcpy(c->model, srcModel, sizeof(c->model));
+            c->baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
+            c->baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
+            c->baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
+            c->baseColor[3] = 1.0f;
+            const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
+            const f32 normalStrength =
+                normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
+            c->material[0] = command.roughness;
+            c->material[1] = command.metallic;
+            c->material[2] = normalStrength;
+            c->material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
+            c->emissive[0] = command.emissiveR;
+            c->emissive[1] = command.emissiveG;
+            c->emissive[2] = command.emissiveB;
+            c->emissive[3] = (normalStrength > 0.0f && normalSRV_ != nullptr) ? 1.0f : 0.0f;
+            c->uv[0] = command.uvScaleX;
+            c->uv[1] = command.uvScaleY;
+            c->uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
+            c->uv[3] = static_cast<f32>(command.texture);
+            c->misc[0] = static_cast<f32>(frame.debugView);
+            c->misc[1] = frame.exposure;
+            c->misc[2] = static_cast<f32>(command.flags);
+            c->misc[3] = 0.0f;
+            c->alpha[0] = static_cast<f32>(command.alphaMode);
+            c->alpha[1] = command.alphaCutoff;
+            c->alpha[2] = command.opacity;
+            c->alpha[3] = (command.flags & renderer::kRenderDoubleSided) != 0u ? 1.0f : 0.0f;
+            c->preset[0] = static_cast<f32>(command.preset);
+            c->preset[1] = command.animTime;
+            c->emissive[0] *= command.emissiveIntensity;
+            c->emissive[1] *= command.emissiveIntensity;
+            c->emissive[2] *= command.emissiveIntensity;
+            context_->Unmap(drawCB_, 0);
+            context_->DrawIndexed(command.indexCount, command.firstIndex, command.firstVertex);
+            ++stats_.drawCalls;
+            stats_.triangles += command.indexCount / 3u;
         }
-        DrawConstants *c = static_cast<DrawConstants *>(map.pData);
-        std::memset(c, 0, sizeof(DrawConstants));
-        std::memcpy(c->mvp, command.mvp, sizeof(c->mvp));
-        std::memcpy(c->model, command.model, sizeof(c->model));
-        c->baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
-        c->baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
-        c->baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
-        c->baseColor[3] = 1.0f;
-        const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
-        const f32 normalStrength =
-            normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
-        c->material[0] = command.roughness;
-        c->material[1] = command.metallic;
-        c->material[2] = normalStrength;
-        c->material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
-        c->emissive[0] = command.emissiveR;
-        c->emissive[1] = command.emissiveG;
-        c->emissive[2] = command.emissiveB;
-        c->emissive[3] = (normalStrength > 0.0f && normalSRV_ != nullptr) ? 1.0f : 0.0f;
-        c->uv[0] = command.uvScaleX;
-        c->uv[1] = command.uvScaleY;
-        c->uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
-        c->uv[3] = static_cast<f32>(command.texture);
-        c->misc[0] = static_cast<f32>(frame.debugView);
-        c->misc[1] = frame.exposure;
-        c->misc[2] = 0.0f;
-        c->misc[3] = 0.0f;
-        context_->Unmap(drawCB_, 0);
-        context_->DrawIndexed(command.indexCount, command.firstIndex, command.firstVertex);
-        ++stats_.drawCalls;
-        stats_.triangles += command.indexCount / 3u;
     }
+    context_->OMSetBlendState(blendState_, nullptr, 0xFFFFFFFFu);
+    context_->OMSetDepthStencilState(depthState_, 0);
 }
 
 bool D3D11Backend::copyTarget(const GpuFrame &frame) noexcept
@@ -1776,6 +1859,8 @@ void D3D11Backend::releaseDeviceResources() noexcept
     releaseCom(blitSampler_);
     releaseCom(samplerState_);
     releaseCom(blendState_);
+    releaseCom(blendStateBlend_);
+    releaseCom(depthStateBlend_);
     releaseCom(depthState_);
     releaseCom(rasterState_);
     releaseCom(frameCB_);
@@ -1920,7 +2005,7 @@ const GpuBackend *d3d11Backend() noexcept
 {
     static const GpuBackend backend{"Direct3D 11", backendCreate, backendExecute,
                                     backendPresent, backendResize, backendDestroy,
-                                    backendStats};
+                                    backendStats, true};
     return &backend;
 }
 
@@ -5789,12 +5874,21 @@ bool VulkanBackend::execute(const GpuFrame &frame) noexcept
                 if (frame.geometry->meshes[command.mesh].indexCount == 0u) {
                     continue;
                 }
-                const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
-                const Mat4 mvp = multiply(cascadeMat_[cascade], model);
-                api_.CmdPushConstants(cmd_, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                                      sizeof(mvp.m), mvp.m);
-                api_.CmdDrawIndexed(cmd_, command.indexCount, 1, command.firstIndex,
-                                    static_cast<i32>(command.firstVertex), 0);
+                const u32 instanceCount =
+                    (command.instanceCount > 1u && command.instances != nullptr)
+                        ? command.instanceCount
+                        : 1u;
+                for (u32 inst = 0u; inst < instanceCount; ++inst) {
+                    const f32 *srcModel =
+                        instanceCount > 1u ? command.instances[inst].model : command.model;
+                    Mat4 model{};
+                    std::memcpy(model.m, srcModel, sizeof(model.m));
+                    const Mat4 mvp = multiply(cascadeMat_[cascade], model);
+                    api_.CmdPushConstants(cmd_, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                                          0, sizeof(mvp.m), mvp.m);
+                    api_.CmdDrawIndexed(cmd_, command.indexCount, 1, command.firstIndex,
+                                        static_cast<i32>(command.firstVertex), 0);
+                }
             }
             api_.CmdEndRenderPass(cmd_);
         }
@@ -5849,43 +5943,59 @@ bool VulkanBackend::execute(const GpuFrame &frame) noexcept
         if (command.indexCount == 0u) {
             continue;
         }
-        DrawConstants *c = reinterpret_cast<DrawConstants *>(
-            static_cast<u8 *>(drawUBOMapped_) + static_cast<usize>(drawIndex) * drawStride_);
-        std::memset(c, 0, sizeof(DrawConstants));
-        std::memcpy(c->mvp, command.mvp, sizeof(c->mvp));
-        std::memcpy(c->model, command.model, sizeof(c->model));
-        c->baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
-        c->baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
-        c->baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
-        c->baseColor[3] = 1.0f;
-        const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
-        const f32 normalStrength =
-            normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
-        c->material[0] = command.roughness;
-        c->material[1] = command.metallic;
-        c->material[2] = normalStrength;
-        c->material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
-        c->emissive[0] = command.emissiveR;
-        c->emissive[1] = command.emissiveG;
-        c->emissive[2] = command.emissiveB;
-        c->emissive[3] = (normalStrength > 0.0f && normalView_ != VK_NULL_HANDLE) ? 1.0f : 0.0f;
-        c->uv[0] = command.uvScaleX;
-        c->uv[1] = command.uvScaleY;
-        c->uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
-        c->uv[3] = static_cast<f32>(command.texture);
-        c->misc[0] = static_cast<f32>(frame.debugView);
-        c->misc[1] = frame.exposure;
-        c->misc[2] = 0.0f;
-        c->misc[3] = 0.0f;
-        const u32 offsets[2] = {static_cast<u32>(static_cast<usize>(drawIndex) * drawStride_),
-                                0u};
-        api_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1,
-                                   &descriptorSet_, 2, offsets);
-        api_.CmdDrawIndexed(cmd_, command.indexCount, 1, command.firstIndex,
-                            static_cast<i32>(command.firstVertex), 0);
-        ++stats_.drawCalls;
-        stats_.triangles += command.indexCount / 3u;
-        ++drawIndex;
+        const u32 instanceCount =
+            (command.instanceCount > 1u && command.instances != nullptr)
+                ? command.instanceCount
+                : 1u;
+        for (u32 inst = 0u; inst < instanceCount && drawIndex < kMaxDraws; ++inst) {
+            const f32 *srcMvp = instanceCount > 1u ? command.instances[inst].mvp : command.mvp;
+            const f32 *srcModel =
+                instanceCount > 1u ? command.instances[inst].model : command.model;
+            DrawConstants *c = reinterpret_cast<DrawConstants *>(
+                static_cast<u8 *>(drawUBOMapped_) + static_cast<usize>(drawIndex) * drawStride_);
+            std::memset(c, 0, sizeof(DrawConstants));
+            std::memcpy(c->mvp, srcMvp, sizeof(c->mvp));
+            std::memcpy(c->model, srcModel, sizeof(c->model));
+            c->baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
+            c->baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
+            c->baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
+            c->baseColor[3] = 1.0f;
+            const renderer::TextureId texId = static_cast<renderer::TextureId>(command.texture);
+            const f32 normalStrength =
+                normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
+            c->material[0] = command.roughness;
+            c->material[1] = command.metallic;
+            c->material[2] = normalStrength;
+            c->material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
+            c->emissive[0] = command.emissiveR * command.emissiveIntensity;
+            c->emissive[1] = command.emissiveG * command.emissiveIntensity;
+            c->emissive[2] = command.emissiveB * command.emissiveIntensity;
+            c->emissive[3] =
+                (normalStrength > 0.0f && normalView_ != VK_NULL_HANDLE) ? 1.0f : 0.0f;
+            c->uv[0] = command.uvScaleX;
+            c->uv[1] = command.uvScaleY;
+            c->uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
+            c->uv[3] = static_cast<f32>(command.texture);
+            c->misc[0] = static_cast<f32>(frame.debugView);
+            c->misc[1] = frame.exposure;
+            c->misc[2] = static_cast<f32>(command.flags);
+            c->misc[3] = 0.0f;
+            c->alpha[0] = static_cast<f32>(command.alphaMode);
+            c->alpha[1] = command.alphaCutoff;
+            c->alpha[2] = command.opacity;
+            c->alpha[3] = (command.flags & renderer::kRenderDoubleSided) != 0u ? 1.0f : 0.0f;
+            c->preset[0] = static_cast<f32>(command.preset);
+            c->preset[1] = command.animTime;
+            const u32 offsets[2] = {
+                static_cast<u32>(static_cast<usize>(drawIndex) * drawStride_), 0u};
+            api_.CmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0,
+                                       1, &descriptorSet_, 2, offsets);
+            api_.CmdDrawIndexed(cmd_, command.indexCount, 1, command.firstIndex,
+                                static_cast<i32>(command.firstVertex), 0);
+            ++stats_.drawCalls;
+            stats_.triangles += command.indexCount / 3u;
+            ++drawIndex;
+        }
     }
     api_.CmdEndRenderPass(cmd_);
 
@@ -6202,6 +6312,8 @@ struct DrawConstants {
     float4 emissive;
     float4 uv;
     float4 misc;
+    float4 alpha;
+    float4 preset;
 };
 
 struct GpuLight {
@@ -6408,6 +6520,7 @@ float3 acesToneMap(float3 x)
 }
 
 fragment float4 psMain(VertexOut in [[stage_in]],
+                       bool frontFacing [[front_facing]],
                        constant DrawConstants &draw [[buffer(0)]],
                        constant FrameConstants &frame [[buffer(1)]],
                        texture2d_array<float> atlasTex [[texture(0)]],
@@ -6417,11 +6530,15 @@ fragment float4 psMain(VertexOut in [[stage_in]],
                        sampler shadowSamp [[sampler(1)]])
 {
     float3 gn = normalize(in.normal);
+    if (draw.alpha.w > 0.5 && !frontFacing) {
+        gn = -gn;
+    }
     float3 dnx = dfdx(in.normal);
     float3 dny = dfdy(in.normal);
     bool flat = max(length(dnx), length(dny)) < 1e-3;
     float2 uv = in.uv;
-    if (flat) {
+    bool keepUv = (((int)(draw.misc.z + 0.5)) & 2) != 0;
+    if (flat && !keepUv) {
         float3 an = abs(gn);
         float invMeters = 1.0 / max(draw.uv.z, 0.01);
         if (an.x >= an.y && an.x >= an.z) {
@@ -6437,8 +6554,23 @@ fragment float4 psMain(VertexOut in [[stage_in]],
     float2 dx = dfdx(uv) * mipScale;
     float2 dy = dfdy(uv) * mipScale;
     uint slice = uint(draw.uv.w + 0.5);
-    float4 tex = atlasTex.sample(samp, uv, slice, gradient2d(dx, dy));
+    float2 uvSample = uv;
+    float2 uvNormal = uv;
+    if (draw.preset.x > 1.5 && draw.preset.x < 2.5) {
+        uvSample += float2(draw.preset.y * 0.05, draw.preset.y * 0.08);
+        uvNormal += float2(-draw.preset.y * 0.11, draw.preset.y * 0.04);
+    }
+    float4 tex = atlasTex.sample(samp, uvSample, slice, gradient2d(dx, dy));
     float3 albedo = draw.baseColor.rgb * tex.rgb;
+    if (draw.preset.x > 0.5 && draw.preset.x < 1.5) {
+        float variation = 0.85 + 0.30 * (0.5 + 0.5 * sin(in.worldPos.x * 3.1 + in.worldPos.y * 2.3 + in.worldPos.z * 1.7));
+        albedo *= variation;
+    }
+    float texAlpha = tex.a * draw.alpha.z;
+    if (draw.alpha.x > 0.5 && draw.alpha.x < 1.5 && texAlpha < draw.alpha.y) {
+        discard_fragment();
+    }
+    float outAlpha = draw.alpha.x > 1.5 ? texAlpha : 1.0;
     float metallic = clamp(draw.material.y, 0.0, 1.0);
     float rough = clamp(draw.material.x, 0.045, 1.0);
     int debugView = (int)(draw.misc.x + 0.5);
@@ -6453,7 +6585,7 @@ fragment float4 psMain(VertexOut in [[stage_in]],
 
     float3 n = gn;
     if (draw.emissive.w > 0.5) {
-        float4 nm = normalAtlas.sample(samp, uv, slice, gradient2d(dx, dy));
+        float4 nm = normalAtlas.sample(samp, uvNormal, slice, gradient2d(dx, dy));
         float3 mrgb = nm.rgb;
         float3 t = normalize(in.tangent);
         t = t - n * dot(t, n);
@@ -6561,9 +6693,9 @@ fragment float4 psMain(VertexOut in [[stage_in]],
         color = color + (frame.sky.rgb - color) * fog;
     }
     if (debugView == 1) {
-        return float4(encodeSrgb(color * exposure), 1.0);
+        return float4(encodeSrgb(color * exposure), outAlpha);
     }
-    return float4(encodeSrgb(acesToneMap(color * exposure)), 1.0);
+    return float4(encodeSrgb(acesToneMap(color * exposure)), outAlpha);
 }
 
 struct PresentOut {
@@ -7472,18 +7604,27 @@ bool MetalBackend::execute(const GpuFrame &frame) noexcept
                     if (frame.geometry->meshes[command.mesh].indexCount == 0u) {
                         continue;
                     }
-                    const Mat4 model = *reinterpret_cast<const Mat4 *>(command.model);
-                    const Mat4 mvp = multiply(cascadeMat_[cascade], model);
-                    [enc setVertexBytes:mvp.m length:sizeof(mvp.m) atIndex:0];
-                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                     indexCount:command.indexCount
-                                      indexType:MTLIndexTypeUInt32
-                                   indexBuffer:indexBuffer_
-                             indexBufferOffset:static_cast<NSUInteger>(command.firstIndex) *
-                                               sizeof(u32)
-                                 instanceCount:1
-                                    baseVertex:command.firstVertex
-                                  baseInstance:0];
+                    const u32 instanceCount =
+                        (command.instanceCount > 1u && command.instances != nullptr)
+                            ? command.instanceCount
+                            : 1u;
+                    for (u32 inst = 0u; inst < instanceCount; ++inst) {
+                        const f32 *srcModel =
+                            instanceCount > 1u ? command.instances[inst].model : command.model;
+                        Mat4 model{};
+                        std::memcpy(model.m, srcModel, sizeof(model.m));
+                        const Mat4 mvp = multiply(cascadeMat_[cascade], model);
+                        [enc setVertexBytes:mvp.m length:sizeof(mvp.m) atIndex:0];
+                        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                         indexCount:command.indexCount
+                                          indexType:MTLIndexTypeUInt32
+                                       indexBuffer:indexBuffer_
+                                 indexBufferOffset:static_cast<NSUInteger>(command.firstIndex) *
+                                                   sizeof(u32)
+                                     instanceCount:1
+                                        baseVertex:command.firstVertex
+                                      baseInstance:0];
+                    }
                 }
                 [enc endEncoding];
             }
@@ -7532,47 +7673,67 @@ bool MetalBackend::execute(const GpuFrame &frame) noexcept
                 if (command.indexCount == 0u) {
                     continue;
                 }
-                DrawConstants dc{};
-                std::memcpy(dc.mvp, command.mvp, sizeof(dc.mvp));
-                std::memcpy(dc.model, command.model, sizeof(dc.model));
-                dc.baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
-                dc.baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
-                dc.baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
-                dc.baseColor[3] = 1.0f;
-                const renderer::TextureId texId =
-                    static_cast<renderer::TextureId>(command.texture);
-                const f32 normalStrength =
-                    normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
-                dc.material[0] = command.roughness;
-                dc.material[1] = command.metallic;
-                dc.material[2] = normalStrength;
-                dc.material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
-                dc.emissive[0] = command.emissiveR;
-                dc.emissive[1] = command.emissiveG;
-                dc.emissive[2] = command.emissiveB;
-                dc.emissive[3] =
-                    (normalStrength > 0.0f && normalTexture_ != nil) ? 1.0f : 0.0f;
-                dc.uv[0] = command.uvScaleX;
-                dc.uv[1] = command.uvScaleY;
-                dc.uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
-                dc.uv[3] = static_cast<f32>(command.texture);
-                dc.misc[0] = static_cast<f32>(frame.debugView);
-                dc.misc[1] = frame.exposure;
-                dc.misc[2] = 0.0f;
-                dc.misc[3] = 0.0f;
-                [enc setVertexBytes:&dc length:sizeof(dc) atIndex:0];
-                [enc setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
-                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                 indexCount:command.indexCount
-                                  indexType:MTLIndexTypeUInt32
-                               indexBuffer:indexBuffer_
-                         indexBufferOffset:static_cast<NSUInteger>(command.firstIndex) *
-                                           sizeof(u32)
-                             instanceCount:1
-                                baseVertex:command.firstVertex
-                              baseInstance:0];
-                ++stats_.drawCalls;
-                stats_.triangles += command.indexCount / 3u;
+                const u32 instanceCount =
+                    (command.instanceCount > 1u && command.instances != nullptr)
+                        ? command.instanceCount
+                        : 1u;
+                for (u32 inst = 0u; inst < instanceCount; ++inst) {
+                    const f32 *srcMvp =
+                        instanceCount > 1u ? command.instances[inst].mvp : command.mvp;
+                    const f32 *srcModel =
+                        instanceCount > 1u ? command.instances[inst].model : command.model;
+                    DrawConstants dc{};
+                    std::memcpy(dc.mvp, srcMvp, sizeof(dc.mvp));
+                    std::memcpy(dc.model, srcModel, sizeof(dc.model));
+                    dc.baseColor[0] = decodeSrgbByte((command.color >> 16) & 0xFFu);
+                    dc.baseColor[1] = decodeSrgbByte((command.color >> 8) & 0xFFu);
+                    dc.baseColor[2] = decodeSrgbByte(command.color & 0xFFu);
+                    dc.baseColor[3] = 1.0f;
+                    const renderer::TextureId texId =
+                        static_cast<renderer::TextureId>(command.texture);
+                    const f32 normalStrength =
+                        normalMapsEnabled ? renderer::materialNormalStrength(texId) : 0.0f;
+                    dc.material[0] = command.roughness;
+                    dc.material[1] = command.metallic;
+                    dc.material[2] = normalStrength;
+                    dc.material[3] = std::pow(2.0f, renderer::materialMipBias(texId));
+                    dc.emissive[0] = command.emissiveR;
+                    dc.emissive[1] = command.emissiveG;
+                    dc.emissive[2] = command.emissiveB;
+                    dc.emissive[3] =
+                        (normalStrength > 0.0f && normalTexture_ != nil) ? 1.0f : 0.0f;
+                    dc.uv[0] = command.uvScaleX;
+                    dc.uv[1] = command.uvScaleY;
+                    dc.uv[2] = command.uvMeters > 0.01f ? command.uvMeters : 1.0f;
+                    dc.uv[3] = static_cast<f32>(command.texture);
+                    dc.misc[0] = static_cast<f32>(frame.debugView);
+                    dc.misc[1] = frame.exposure;
+                    dc.misc[2] = static_cast<f32>(command.flags);
+                    dc.misc[3] = 0.0f;
+                    dc.alpha[0] = static_cast<f32>(command.alphaMode);
+                    dc.alpha[1] = command.alphaCutoff;
+                    dc.alpha[2] = command.opacity;
+                    dc.alpha[3] =
+                        (command.flags & renderer::kRenderDoubleSided) != 0u ? 1.0f : 0.0f;
+                    dc.preset[0] = static_cast<f32>(command.preset);
+                    dc.preset[1] = command.animTime;
+                    dc.emissive[0] *= command.emissiveIntensity;
+                    dc.emissive[1] *= command.emissiveIntensity;
+                    dc.emissive[2] *= command.emissiveIntensity;
+                    [enc setVertexBytes:&dc length:sizeof(dc) atIndex:0];
+                    [enc setFragmentBytes:&dc length:sizeof(dc) atIndex:0];
+                    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                     indexCount:command.indexCount
+                                      indexType:MTLIndexTypeUInt32
+                                   indexBuffer:indexBuffer_
+                             indexBufferOffset:static_cast<NSUInteger>(command.firstIndex) *
+                                               sizeof(u32)
+                                 instanceCount:1
+                                    baseVertex:command.firstVertex
+                                  baseInstance:0];
+                    ++stats_.drawCalls;
+                    stats_.triangles += command.indexCount / 3u;
+                }
             }
             [enc endEncoding];
         }
