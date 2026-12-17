@@ -6,6 +6,7 @@
 #include "core/types.h"
 #include "renderer/renderer.h"
 #include "scene/components.h"
+#include "terrain/terrain.h"
 
 namespace apex::memory {
 class ArenaAllocator;
@@ -31,6 +32,22 @@ struct Entity {
         return index == other.index && generation == other.generation;
     }
     constexpr bool operator!=(Entity other) const noexcept { return !(*this == other); }
+};
+
+// Bounded serialized entity state used by network snapshots. Floats are stored
+// as little-endian IEEE-754 bit patterns; rotations are Euler YXZ radians.
+inline constexpr u32 kWorldStateMagic = 0x53575041u; // bytes A P W S
+inline constexpr u16 kWorldStateVersion = 1u;
+inline constexpr u32 kWorldStateHeaderBytes = 16u;
+inline constexpr u32 kWorldStateEntityBytes = 40u;
+
+struct WorldEntityState {
+    u32 slot = 0u;
+    u32 generation = 0u;
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Vec3 rotation{0.0f, 0.0f, 0.0f};
+    u32 animationClip = 0u;
+    f32 animationTime = 0.0f;
 };
 
 // Scene storage: structure of arrays for the hot data, plus a hierarchy,
@@ -70,6 +87,21 @@ public:
     [[nodiscard]] bool isAlive(u32 slot) const noexcept;
     [[nodiscard]] Entity entityAt(u32 slot) const noexcept;
     void clear() noexcept;
+
+    // Simple per-entity animation state carried by network snapshots.
+    void setSimpleAnimation(Entity entity, u32 clip, f32 time) noexcept;
+    [[nodiscard]] u32 simpleAnimationClip(Entity entity) const noexcept;
+    [[nodiscard]] f32 simpleAnimationTime(Entity entity) const noexcept;
+
+    // Binary state serialization: header (magic, version, flags, tick, count)
+    // followed by alive entities in slot order. Every operation is bounded by
+    // the caller capacity or maxEntities; invalid data is rejected.
+    [[nodiscard]] u32 serializeState(u8 *out, u32 capacity, u32 tick) const noexcept;
+    bool deserializeState(const u8 *data, u32 size, u32 *outTick = nullptr) noexcept;
+    [[nodiscard]] static bool parseState(const u8 *data, u32 size, u32 &outTick,
+                                         WorldEntityState *outEntities, u32 maxEntities,
+                                         u32 &outCount) noexcept;
+    [[nodiscard]] bool applyState(const WorldEntityState *entities, u32 count) noexcept;
 
     // ---- Hierarchy --------------------------------------------------------
     // parent == Entity::invalid() detaches the child to the root.
@@ -349,6 +381,13 @@ public:
     [[nodiscard]] const renderer::Light &lightAt(u32 index) const noexcept;
     void buildLightBuffer(Vec3 viewPosition, renderer::LightBuffer &out) const noexcept;
 
+    // Optional scene heightmap terrain (one per scene).
+    [[nodiscard]] bool hasTerrain() const noexcept { return terrain_.valid(); }
+    [[nodiscard]] terrain::Terrain &terrain() noexcept { return terrain_; }
+    [[nodiscard]] const terrain::Terrain &terrain() const noexcept { return terrain_; }
+    void setTerrain(const terrain::Terrain &terrain) noexcept { terrain_ = terrain; }
+    void clearTerrain() noexcept { terrain_.clear(); }
+
     // Called by the engine once per fixed step, before the game writes.
     void beginStep() noexcept;
 
@@ -426,6 +465,8 @@ private:
     scene::AnimationComponent *animation_ = nullptr;
     scene::SkinnedAnimationComponent *skinnedAnimation_ = nullptr;
     scene::NameComponent *name_ = nullptr;
+    u32 *animClip_ = nullptr;
+    f32 *animTime_ = nullptr;
 
     u32 *mask_ = nullptr;
     u32 *generation_ = nullptr;
@@ -449,6 +490,7 @@ private:
     renderer::Light *lights_ = nullptr;
     u32 lightCount_ = 0;
 
+    terrain::Terrain terrain_;
     u32 capacity_ = 0;
     u32 slotCount_ = 0;
     u32 aliveCount_ = 0;
