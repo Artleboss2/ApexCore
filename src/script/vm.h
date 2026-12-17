@@ -53,6 +53,10 @@ public:
 
     [[nodiscard]] bool call(const char *function, const std::vector<Value> &args,
                             Value &result, ScriptError *error = nullptr);
+    // Allocation-free overload used by the fixed-step host: args live on the
+    // caller stack and the VM reuses its internal stack/frame scratch.
+    [[nodiscard]] bool call(const char *function, const Value *args, usize argc,
+                            Value &result, ScriptError *error = nullptr);
     [[nodiscard]] bool call(const char *function, Value &result,
                             ScriptError *error = nullptr);
     [[nodiscard]] bool call(const char *function, ScriptError *error = nullptr);
@@ -104,8 +108,9 @@ private:
         std::vector<Value> locals;
     };
 
-    [[nodiscard]] bool execute(const Function &function, const std::vector<Value> &args,
+    [[nodiscard]] bool execute(const Function &function, const Value *args, usize argc,
                                Value &result, ScriptError &error);
+    void prepareScratch() noexcept;
     [[nodiscard]] u32 internString(const std::string &text) noexcept;
     [[nodiscard]] bool tableLookup(const ScriptTable &table, const Value &key,
                                    Value &out) const noexcept;
@@ -127,6 +132,9 @@ private:
     u64 rngState_ = 0x9E3779B97F4A7C15ULL;
     u32 reloadCount_ = 0;
     bool loaded_ = false;
+    std::vector<Value> stackScratch_;
+    std::vector<Frame> frameScratch_;
+    u32 frameCount_ = 0u;
 };
 
 } // namespace apex::script
