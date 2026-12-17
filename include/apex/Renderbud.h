@@ -115,6 +115,9 @@ struct Config {
     u32 renderWidth = 640;
     u32 renderHeight = 360;
     u32 entityCapacity = 1024;
+    // Anti-aliasing mode: 0 off, 1 FXAA, 2 MSAA 2x, 3 MSAA 4x. 0xFFFFFFFF
+    // keeps the default FXAA (APEX_AA still overrides the environment).
+    u32 antiAliasing = 0xFFFFFFFFu;
     // Cascaded shadow maps for the strongest directional light.
     // shadowQuality: 0 off, 1 low (2 cascades, PCF 3x3), 2 medium (3 cascades,
     // PCF 3x3), 3 high (4 cascades, PCF 5x5).
@@ -274,6 +277,8 @@ public:
     [[nodiscard]] usize arenaUsedBytes() const noexcept;
     [[nodiscard]] const char *renderMode() const noexcept;
     [[nodiscard]] const Config &config() const noexcept;
+    // Counters of the last rendered frame: draws, batching, box culling, LOD.
+    [[nodiscard]] renderer::RenderStats renderStats() const noexcept;
 
 private:
     struct Impl;
