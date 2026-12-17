@@ -83,3 +83,49 @@ Tests    : ApexGameCheck, ApexEditorCheck, ApexSceneV2Check verts
 Captures : 3/3 images jeu remplacees dans docs/ et relues
 Mesures  : Drive 208-213 fps (cible >= 140 tenue), Aim 178-179 fps, Platformer 452-465 fps, Demo 117 fps
 Code     : modifications locales non commitees, aucun commit/push effectue
+
+7. Streaming par cellules (17/12/2026)
+----------------------------------------
+Commande : cmake --build build --target ApexStreamCheck ApexSceneV2Check -j 4
+Resultat : code de sortie 0, 0 avertissement, 0 erreur.
+Tests    : ApexSceneV2Check.exe : "[scene check] ... all rules ok" (code 0)
+           ApexStreamCheck.exe : "[stream check] OK: 51 checks passed" (code 0)
+
+Monde genere : 128 cellules (grille 16 x 8), 1024 entites par cellule,
+131 072 entites au total (> 100 000). Cellule (0,0) en texte .apexcell,
+127 cellules en binaire .apexb ; une dependance source tex.png cuite par le
+chargeur hors thread principal.
+Trajet camera : serpentin par les 128 centres de cellules, budget 256 entites
+appliquees par frame, rayon de chargement 34 unites (cellSize 32).
+
+Resultats ApexStreamCheck :
+  entites distinctes traversees          : 131 072 (128 cellules visitees)
+  pic resident                           : 9 216 entites (cap 16 384, jamais depasse)
+  etat residuel vs reference synchrone   : identique a chaque point (slots, noms,
+                                           transforms, parents, composants)
+  ordre des cellules                     : deterministe (z, x), independant du
+                                           budget d'application (essai 64 vs 1024)
+  rechargement cellule + refcount assets : verifies (loadCount et reloadCount +1,
+                                           handle maintenu puis libere/invalide)
+  plafond de capacite (essai 2048)       : 2 048 residents max, cellules en
+                                           exces partielles/en attente
+  chargement asynchrone                  : 13,47 s de streaming (65922 updates,
+                                           4064 updates de trajet, 0,204 ms/update
+                                           moyen), 3,03 s de controles de reference
+  pic memoire                            : arene residente 67 174 400 octets,
+                                           tas suivi 17 387 087 octets,
+                                           pic streaming 84 561 487 octets
+                                           (payload+monde 31 160 568 octets)
+  regime stable                          : 4 096 residents, 120 frames,
+                                           0 allocation sur le chemin principal
+  cellules terminees / dechargees        : 325 / 324
+  entites appliquees (cumul)             : 332 800
+  cellules manquantes ou en echec        : aucune cellule generee en echec ;
+                                           les cellules hors grille demandees
+                                           par le rayon sont marquees missing
+
+Limites : maxCellEntities 1024 (<= 16 384), budget 256 entites/frame,
+maxResidentEntities <= World::kMaxEntities, 16 dependances par cellule,
+96 octets par chemin, 64 handles d'assets simultanes. Disque lent : le thread
+principal ne bloque jamais ; cellules vides/partielles ou missing, rechargement
+en echec conserve l'ancien contenu. Detail dans docs/streaming.md.
