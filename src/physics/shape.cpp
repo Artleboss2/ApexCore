@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "physics/physics_math.h"
 
@@ -44,6 +45,31 @@ Shape Shape::mesh(const std::vector<Triangle> &triangles) noexcept
     return s;
 }
 
+Shape Shape::compound(std::vector<CompoundPart> parts) noexcept
+{
+    Shape s;
+    s.type = ShapeType::Compound;
+    s.parts = std::move(parts);
+    s.updateAabb();
+    return s;
+}
+
+Shape shapeFromPart(const CompoundPart &part) noexcept
+{
+    switch (part.type) {
+    case ShapeType::Box:
+        return Shape::box(part.boxHalfExtents);
+    case ShapeType::Sphere:
+        return Shape::sphere(part.sphereRadius);
+    case ShapeType::Capsule:
+        return Shape::capsule(part.capsuleRadius, part.capsuleHalfHeight);
+    case ShapeType::Mesh:
+    case ShapeType::Compound:
+        break;
+    }
+    return Shape::box(part.boxHalfExtents);
+}
+
 void Shape::updateAabb() noexcept
 {
     switch (type) {
@@ -71,6 +97,26 @@ void Shape::updateAabb() noexcept
             localAabb.expand(t.a);
             localAabb.expand(t.b);
             localAabb.expand(t.c);
+        }
+        break;
+    }
+    case ShapeType::Compound: {
+        if (parts.empty()) {
+            localAabb.min = Vec3(0.0f, 0.0f, 0.0f);
+            localAabb.max = Vec3(0.0f, 0.0f, 0.0f);
+            break;
+        }
+        bool first = true;
+        for (const CompoundPart &part : parts) {
+            const Shape child = shapeFromPart(part);
+            const Aabb box = child.worldAabb(part.localPosition, part.localRotation);
+            if (first) {
+                localAabb = box;
+                first = false;
+            } else {
+                localAabb.expand(box.min);
+                localAabb.expand(box.max);
+            }
         }
         break;
     }
@@ -125,6 +171,28 @@ Aabb Shape::worldAabb(Vec3 position, Quat rotation) const noexcept
         }
         break;
     }
+    case ShapeType::Compound: {
+        if (parts.empty()) {
+            out.min = position;
+            out.max = position;
+            break;
+        }
+        bool first = true;
+        for (const CompoundPart &part : parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = position + rotate(rotation, part.localPosition);
+            const Quat childRot = quatMultiply(rotation, part.localRotation);
+            const Aabb box = child.worldAabb(childPos, childRot);
+            if (first) {
+                out = box;
+                first = false;
+            } else {
+                out.expand(box.min);
+                out.expand(box.max);
+            }
+        }
+        break;
+    }
     }
     return out;
 }
@@ -176,6 +244,27 @@ Vec3 Shape::support(Vec3 position, Quat rotation, Vec3 direction) const noexcept
         }
         return best;
     }
+    case ShapeType::Compound: {
+        if (parts.empty()) {
+            return position;
+        }
+        bool first = true;
+        Vec3 best = position;
+        f32 bestDot = 0.0f;
+        for (const CompoundPart &part : parts) {
+            const Shape child = shapeFromPart(part);
+            const Vec3 childPos = position + rotate(rotation, part.localPosition);
+            const Quat childRot = quatMultiply(rotation, part.localRotation);
+            const Vec3 point = child.support(childPos, childRot, direction);
+            const f32 d = dot(point, direction);
+            if (first || d > bestDot) {
+                best = point;
+                bestDot = d;
+                first = false;
+            }
+        }
+        return best;
+    }
     }
     return position;
 }
@@ -192,6 +281,17 @@ f32 Shape::minExtent() const noexcept
         return std::fmax(0.01f, std::fmin(capsuleRadius, capsuleHalfHeight));
     case ShapeType::Mesh:
         return 0.05f;
+    case ShapeType::Compound: {
+        if (parts.empty()) {
+            return 0.05f;
+        }
+        f32 result = 1.0e9f;
+        for (const CompoundPart &part : parts) {
+            const Shape child = shapeFromPart(part);
+            result = std::fmin(result, child.minExtent());
+        }
+        return std::fmax(0.01f, result);
+    }
     }
     return 0.05f;
 }
@@ -235,7 +335,69 @@ void Shape::massProperties(f32 density, f32 &mass, Vec3 &inertia) const noexcept
     }
     case ShapeType::Mesh:
         break;
+    case ShapeType::Compound: {
+        f32 totalMass = 0.0f;
+        Vec3 totalInertia(0.0f, 0.0f, 0.0f);
+        for (const CompoundPart &part : parts) {
+            const Shape child = shapeFromPart(part);
+            f32 childMass = 0.0f;
+            Vec3 childInertia(0.0f, 0.0f, 0.0f);
+            child.massProperties(density, childMass, childInertia);
+            if (childMass <= 0.0f) {
+                continue;
+            }
+            const Vec3 c0 = rotate(part.localRotation, Vec3(1.0f, 0.0f, 0.0f));
+            const Vec3 c1 = rotate(part.localRotation, Vec3(0.0f, 1.0f, 0.0f));
+            const Vec3 c2 = rotate(part.localRotation, Vec3(0.0f, 0.0f, 1.0f));
+            const f32 rxx = childInertia.x * c0.x * c0.x + childInertia.y * c1.x * c1.x +
+                            childInertia.z * c2.x * c2.x;
+            const f32 ryy = childInertia.x * c0.y * c0.y + childInertia.y * c1.y * c1.y +
+                            childInertia.z * c2.y * c2.y;
+            const f32 rzz = childInertia.x * c0.z * c0.z + childInertia.y * c1.z * c1.z +
+                            childInertia.z * c2.z * c2.z;
+            const Vec3 d = part.localPosition;
+            totalInertia.x += rxx + childMass * (d.y * d.y + d.z * d.z);
+            totalInertia.y += ryy + childMass * (d.x * d.x + d.z * d.z);
+            totalInertia.z += rzz + childMass * (d.x * d.x + d.y * d.y);
+            totalMass += childMass;
+        }
+        mass = totalMass;
+        inertia = totalInertia;
+        break;
     }
+    }
+}
+
+FractureTemplate cookFractureBox(Vec3 halfExtents, u32 divisionsX, u32 divisionsY,
+                                 u32 divisionsZ, f32 density) noexcept
+{
+    FractureTemplate result;
+    if (halfExtents.x <= 0.0f || halfExtents.y <= 0.0f || halfExtents.z <= 0.0f ||
+        divisionsX == 0u || divisionsY == 0u || divisionsZ == 0u || density <= 0.0f) {
+        return result;
+    }
+    const Vec3 pieceHalf(halfExtents.x / static_cast<f32>(divisionsX),
+                         halfExtents.y / static_cast<f32>(divisionsY),
+                         halfExtents.z / static_cast<f32>(divisionsZ));
+    const Shape pieceShape = Shape::box(pieceHalf);
+    const u32 total = divisionsX * divisionsY * divisionsZ;
+    result.pieces.reserve(total);
+    for (u32 z = 0u; z < divisionsZ; ++z) {
+        for (u32 y = 0u; y < divisionsY; ++y) {
+            for (u32 x = 0u; x < divisionsX; ++x) {
+                FracturePieceDesc piece;
+                piece.shape = pieceShape;
+                piece.localPosition =
+                    Vec3(-halfExtents.x + pieceHalf.x * (2.0f * static_cast<f32>(x) + 1.0f),
+                         -halfExtents.y + pieceHalf.y * (2.0f * static_cast<f32>(y) + 1.0f),
+                         -halfExtents.z + pieceHalf.z * (2.0f * static_cast<f32>(z) + 1.0f));
+                piece.localRotation = Quat(0.0f, 0.0f, 0.0f, 1.0f);
+                piece.density = density;
+                result.pieces.push_back(piece);
+            }
+        }
+    }
+    return result;
 }
 
 } // namespace apex::physics
