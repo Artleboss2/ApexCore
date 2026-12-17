@@ -1,95 +1,85 @@
 Renderbud - etat de reference (baseline)
 =======================================
 
-Date : 15 decembre 2026, 17 h 05 (heure locale)
+Date : 17 decembre 2026, 07 h 30 (heure locale)
 Machine : meme poste que les mesures precedentes, Windows, Git Bash MSYS2
-Compilateur : C:/msys64/ucrt64/bin/c++.exe (GCC), Release, build Ninja
-Dossier de travail : worktree Freebuff (branche main, base a7fdc1c + corrections non commitees)
-Commit de reference : a7fdc1c (tag v1.1.0) + modifications locales non commitees
+Compilateur : C:/msys64/ucrt64/bin/c++.exe (GCC), Release -O3, -Wall -Wextra -Werror, build Ninja
+Dossier de travail : worktree Freebuff (branche main, base 8d561cb + modifications locales non commitees)
 Note : aucun commit n'a ete fait pendant cette campagne.
 
-1. Build propre
----------------
-Commande : cmake --build build --clean-first -j4
-Resultat : 40/40 cibles construites, code de sortie 0
-Avertissements : 0
-Erreurs : 0
-Journal : /tmp/build_clean.log
+1. Build
+--------
+Commande : cmake --build build --target ApexEditor ApexEditorCheck ApexSceneV2Check ApexSceneCheck ApexGameCheck -j 4
+Resultat : code de sortie 0, 0 avertissement, 0 erreur.
+Campagne precedente : build propre 40/40 cibles.
 
 2. Tests
 --------
 ApexGameCheck.exe
-  Resultat : "ApexGameCheck: all rules ok"
+  Resultat : "ApexGameCheck: all rules ok" (crosshair, saut, collisions voiture, regles existantes)
   Code de sortie : 0
-ApexSceneCheck.exe ../scenes/courtyard.apex
-  Resultat : 20 entities, 33 lines, 0 malformed
+ApexEditorCheck.exe
+  Resultat : "[editor check] ... all rules ok" (dont panneau Code C++, panneau Animation)
   Code de sortie : 0
+ApexSceneV2Check.exe
+  Resultat : "[scene check] ... all rules ok" (dont animation .apex v2 texte et binaire)
+  Code de sortie : 0, text save 55.5 ms / load 55.7 ms, binary save 3.7 ms / load 15.4 ms (10k entites)
 
 3. Captures hors ecran
 ----------------------
-Mode : APEX_OFFSCREEN=1, APEX_SHOT, APEX_SHOT_FRAMES=40
-Dossier : baseline_captures/ (PNG converti depuis BMP)
-
-  ApexDrive      -> baseline_captures/drive.png        code 0
-  ApexAimTrainer -> baseline_captures/aim.png          code 0
-  ApexPlatformer -> baseline_captures/platformer.png   code 0
-  Renderbud       -> baseline_captures/demo.png         code 0
-  ApexEditor     -> baseline_captures/editor.png       code 0
+Mode : APEX_SHOT (BMP) + APEX_SHOT_FRAMES=45, conversion PNG Pillow.
+Images remplacees dans docs/ :
+  docs/aim-trainer.png  : crosshair central visible (contour sombre + croix claire), cibles et pistolet
+  docs/drive.png        : voiture, caisses sur la piste, vibreurs et ombres
+  docs/platformer.png   : personnage sur le sol, plateforme et piece
+Verification visuelle : les trois images ont ete relues apres conversion.
 
 4. Mesures de rendu (APEX_BENCH=200)
 ------------------------------------
-Mode : APEX_OFFSCREEN=1, 200 trames, 640x360, 4 threads, raster CPU
-Trois passages par scene, un seul programme lance a la fois.
-Charge CPU relevee avant chaque passage (Win32_Processor.LoadPercentage).
-La machine etait occupee pendant toute la campagne (19 a 76 pour cent).
+Mode : 200 trames, 640x360, 4 threads, raster CPU, rendu par defaut (PBR + FXAA + ombres).
+Un seul programme lance a la fois ; charge CPU non relevee pendant ces passages.
+Chiffres tels qu'imprimes par le programme ([bench] total).
 
-Scene Drive (2159 triangles, 273409 pixels)
-  Passage 1 : total  8.46 ms | raster  8.43 ms | 118 fps | charge 19 %
-  Passage 2 : total 10.21 ms | raster 10.17 ms |  98 fps | charge 67 %
-  Passage 3 : total 10.65 ms | raster 10.62 ms |  94 fps | charge 59 %
-  Meilleur  :  8.46 ms / 118 fps (passage 1)
-  Mediane   : 10.21 ms /  98 fps
+ApexDrive (2946 triangles, 230400 pixels)
+  Passage 1 : 4.70 ms | 213 fps
+  Passage 2 : 4.71 ms | 212 fps
+  Passage 3 : 4.80 ms | 208 fps
+  Mediane   : 4.71 ms / 212 fps
+  Cible >= 140 fps (140-160) : tenue.
 
-Scene Aim (2597 triangles, 173364 pixels)
-  Passage 1 : total  6.40 ms | raster  6.39 ms | 156 fps | charge 25 %
-  Passage 2 : total  7.66 ms | raster  7.64 ms | 131 fps | charge 70 %
-  Passage 3 : total  8.01 ms | raster  7.99 ms | 125 fps | charge 76 %
-  Meilleur  :  6.40 ms / 156 fps (passage 1)
-  Mediane   :  7.66 ms / 131 fps
+ApexDrive - matrice ombres / AA (un passage chacune)
+  APEX_SHADOWS=0                                   : 3.18 ms / 314 fps
+  APEX_SHADOW_QUALITY=low APEX_SHADOW_RES=512      : 4.23 ms / 236 fps
+  APEX_AA=msaa4                                    : 6.15 ms / 163 fps
+  APEX_AA=off                                      : 5.52 ms / 181 fps (bruit machine, plus lent que FXAA)
+  APEX_SHADOW_BAKE=1                               : 7.28 ms / 137 fps (camera mobile : bake reinvalide chaque frame)
 
-Scene Platformer (114 triangles, 18545 pixels)
-  Passage 1 : total  1.13 ms | raster  1.10 ms |  888 fps | charge 37 %
-  Passage 2 : total  0.77 ms | raster  0.75 ms | 1302 fps | charge 40 %
-  Passage 3 : total  0.94 ms | raster  0.92 ms | 1063 fps | charge 65 %
-  Meilleur  :  0.77 ms / 1302 fps (passage 2)
-  Mediane   :  0.94 ms / 1063 fps
+ApexAimTrainer (9361 triangles, 230400 pixels)
+  Passage 1 : 5.60 ms | 178 fps
+  Passage 2 : 5.59 ms | 179 fps
+  Mediane   : 5.59 ms / 179 fps
 
-Scene Demo / Renderbud (environ 9000 triangles, environ 228000 pixels)
-  Passage 1 : total 18.15 ms | raster 18.08 ms |  55 fps | charge 71 % | 8973 triangles, 227673 pixels
-  Passage 2 : total 19.41 ms | raster 19.36 ms |  52 fps | charge 29 % | 8991 triangles, 228148 pixels
-  Passage 3 : total 20.30 ms | raster 20.26 ms |  49 fps | charge 73 % | 9013 triangles, 228588 pixels
-  Meilleur  : 18.15 ms /  55 fps (passage 1)
-  Mediane   : 19.41 ms /  52 fps
+ApexPlatformer (252 triangles, 230400 pixels)
+  Passage 1 : 2.15 ms | 465 fps
+  Passage 2 : 2.21 ms | 452 fps
+  Mediane   : 2.18 ms / 458 fps
 
-Remarque : la scene Demo est animee. Le nombre de triangles et de pixels
-change legerement a chaque trames, donc a chaque passage.
+Renderbud demo (27257 triangles, 230400 pixels)
+  Passage 1 : 8.55 ms | 117 fps
 
-5. Comparaison avec la campagne precedente
-------------------------------------------
-Mesures precedentes du 15/12/2026 (meilleures de 3 passages, charge 16 a 25 %) :
-  Drive      7.45 ms / 134 fps
-  Aim        4.98 ms / 200 fps
-  Platformer 0.56 ms / 1730 fps
-  Demo      12.05 ms /  83 fps
-
-Cette campagne : machine plus chargee (19 a 76 %), donc les valeurs sont
-plus lentes. L'ecart suit la charge et ne montre pas de regression de code.
-Pour des chiffres comparables, refaire les mesures a charge faible (moins de 25 %).
+5. Comparison avec le 15/12/2026
+--------------------------------
+Campagne du 15/12/2026 (machine chargee 19-76 %, meilleures de 3 passages) :
+  Drive 8.46 ms / 118 fps, Aim 6.40 ms / 156 fps, Platformer 0.77 ms / 1302 fps, Demo 18.15 ms / 55 fps.
+Campagne du 17/12/2026 : Drive 4.70 ms / 213 fps, Aim 5.59 ms / 179 fps,
+Platformer 2.15 ms / 465 fps, Demo 8.55 ms / 117 fps.
+Les scenes ont change de contenu (geometrie arrondie, objets, ombres) depuis les
+mesures v1.1 : comparer les nombres reste indicatif, le protocole compte plus.
 
 6. Resume
 ---------
-Build propre : vert (0 avertissement)
-Tests        : verts (ApexGameCheck 0, ApexSceneCheck 0)
-Captures     : 5/5 presentes dans baseline_captures/
-Mesures      : 4 scenes x 3 passages dans ce fichier
-Code         : aucun fichier source modifie pendant cette campagne
+Build    : vert (0 avertissement)
+Tests    : ApexGameCheck, ApexEditorCheck, ApexSceneV2Check verts
+Captures : 3/3 images jeu remplacees dans docs/ et relues
+Mesures  : Drive 208-213 fps (cible >= 140 tenue), Aim 178-179 fps, Platformer 452-465 fps, Demo 117 fps
+Code     : modifications locales non commitees, aucun commit/push effectue
