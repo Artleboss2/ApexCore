@@ -15,7 +15,7 @@ BUILD="${APEX_BUILD_DIR:-$ROOT/build}"
 CXX="${CXX:-g++}"
 WINDRES="${WINDRES:-windres}"
 
-APPS=(Renderbud ApexEditor ApexDrive ApexPlatformer ApexAimTrainer ApexSceneCheck apex)
+APPS=(Renderbud RenderbudEditor RenderbudDrive RenderbudPlatformer RenderbudAimTrainer RenderbudShow ApexSceneCheck apex)
 
 for app in "${APPS[@]}"; do
   if [ ! -f "$BUILD/$app.exe" ]; then
@@ -33,6 +33,8 @@ for app in "${APPS[@]}"; do
   items+=("$app.exe=$BUILD/$app.exe")
 done
 items+=("README.md=$ROOT/README.md")
+items+=("assets/runtime_character.apxb=$ROOT/assets/runtime_character.apxb")
+items+=("assets/runtime_crate.apxb=$ROOT/assets/runtime_crate.apxb")
 "$BUILD/packer.exe" "$BUILD/payload.apxb" "${items[@]}"
 
 echo "3/3 installer"
