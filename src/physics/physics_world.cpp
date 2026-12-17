@@ -1667,6 +1667,59 @@ bool PhysicsWorld::raycast(Vec3 origin, Vec3 direction, f32 maxDistance, Raycast
     return found;
 }
 
+bool PhysicsWorld::raycastStatic(Vec3 origin, Vec3 direction, f32 maxDistance, RaycastHit &hit,
+                                 u32 layerMask) const noexcept
+{
+    hit = RaycastHit{};
+    const f32 dirLength = length(direction);
+    if (dirLength < 1e-8f || maxDistance <= 0.0f) {
+        return false;
+    }
+    direction = direction / dirLength;
+    bool found = false;
+    f32 bestDistance = maxDistance + 1.0f;
+    for (const Body &b : bodies_) {
+        if (!b.alive || b.type != BodyType::Static || b.trigger) {
+            continue;
+        }
+        if ((b.layer & layerMask) == 0u) {
+            continue;
+        }
+        RaycastHit candidate;
+        if (!raycastBody(b, origin, direction, maxDistance, candidate)) {
+            continue;
+        }
+        if (!found || candidate.distance < bestDistance ||
+            (candidate.distance == bestDistance && candidate.body < hit.body)) {
+            found = true;
+            bestDistance = candidate.distance;
+            hit = candidate;
+        }
+    }
+    return found;
+}
+
+bool PhysicsWorld::overlapStatic(const Shape &shape, Vec3 position, Quat rotation,
+                                 u32 layerMask) const noexcept
+{
+    const Aabb query = shape.worldAabb(position, rotation);
+    for (const Body &b : bodies_) {
+        if (!b.alive || b.type != BodyType::Static || b.trigger) {
+            continue;
+        }
+        if ((b.layer & layerMask) == 0u) {
+            continue;
+        }
+        if (!b.aabb.overlaps(query)) {
+            continue;
+        }
+        if (overlapShapesAt(shape, position, rotation, b.shape, b.position, b.rotation)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool PhysicsWorld::overlapSphere(Vec3 center, f32 radius, std::vector<BodyId> &out,
                                  u32 layerMask, bool includeTriggers) noexcept
 {
