@@ -25,6 +25,47 @@ class ArenaAllocator;
 
 namespace apex::backend {
 
+// ---- Portable 2D overlay ----------------------------------------------------
+// Software primitives for the HUD and the immediate UI. They write 0x00RRGGBB
+// pixels straight into the frame buffer with alpha blending, so the overlay is
+// identical on every platform and never calls GDI, X11 or Cocoa. Coordinates
+// are in back-buffer pixels; the clip rectangle limits every write.
+namespace overlay {
+
+struct Clip {
+    i32 x = 0;
+    i32 y = 0;
+    i32 w = 0;
+    i32 h = 0;
+};
+
+[[nodiscard]] u32 blendRgb(u32 dst, u32 src, u32 alpha) noexcept;
+
+void fillRect(u32 *target, u32 width, u32 height, const Clip &clip, f32 x, f32 y, f32 w,
+              f32 h, u32 rgb, u32 alpha) noexcept;
+
+// Rounded rectangle with optional border. radius <= 0 gives sharp corners.
+void fillRoundedRect(u32 *target, u32 width, u32 height, const Clip &clip, f32 x, f32 y,
+                     f32 w, f32 h, f32 radius, u32 fillRgb, u32 fillAlpha, u32 borderRgb,
+                     u32 borderAlpha, f32 borderWidth) noexcept;
+
+void fillCircle(u32 *target, u32 width, u32 height, const Clip &clip, f32 cx, f32 cy,
+                f32 radius, u32 rgb, u32 alpha) noexcept;
+
+// Thick line with round caps, used for check marks and separators.
+void fillSegment(u32 *target, u32 width, u32 height, const Clip &clip, f32 x0, f32 y0,
+                 f32 x1, f32 y1, f32 thickness, u32 rgb, u32 alpha) noexcept;
+
+// Signed-distance-field glyph. The destination quad (x0,y0)-(x1,y1) maps the
+// full atlas cell, whose texels store: 0.5 + signedDistance / (2 * spread),
+// with signedDistance in atlas texels (positive inside the glyph).
+void drawSdfGlyph(u32 *target, u32 width, u32 height, const Clip &clip, f32 x0, f32 y0,
+                  f32 x1, f32 y1, const u8 *atlas, u32 atlasWidth, u32 atlasHeight,
+                  u32 cellX, u32 cellY, u32 cellW, u32 cellH, f32 spread, f32 scale,
+                  u32 rgb, u32 alpha, bool bold) noexcept;
+
+} // namespace overlay
+
 // ---- Portable 4-lane float vector -------------------------------------------
 // The quad path of rasterizeSpan shades the four pixels of a 2x2 block at once:
 // lane 0 = (x, y), lane 1 = (x + 1, y), lane 2 = (x, y + 1),
