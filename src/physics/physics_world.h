@@ -1,10 +1,12 @@
 #pragma once
 
-// Deterministic fixed-step rigid body world: box, sphere, capsule and static
-// mesh colliders, GJK/EPA contacts, sequential impulse solver, distance/hinge/
-// slider/fixed constraints, grid/BVH broadphase, raycasts, triggers and a
-// character controller. Bodies and constraints are visited in id order, so a
-// run is reproducible for a fixed thread count.
+// Deterministic fixed-step rigid body world: box, sphere, capsule, static
+// mesh and compound colliders, GJK/EPA contacts, sequential impulse solver,
+// distance/hinge/slider/fixed constraints, grid/BVH broadphase, raycasts,
+// triggers, a character controller and precomputed fracture (breakable bodies
+// replaced by cooked dynamic pieces). Bodies, compound parts and constraints
+// are visited in deterministic id/part order, so a run is reproducible for a
+// fixed thread count.
 
 #include <vector>
 
@@ -126,6 +128,26 @@ struct RaycastHit {
     f32 fraction = 0.0f;
 };
 
+using FractureTemplateId = u32;
+inline constexpr FractureTemplateId kInvalidFractureTemplate = 0xFFFFFFFFu;
+
+struct BreakableDesc {
+    BodyDesc body;
+    FractureTemplateId fractureTemplate = kInvalidFractureTemplate;
+    f32 impulseThreshold = 1.0f; // breaks only when impulse magnitude is strictly greater
+    f32 scatterScale = 0.25f;
+    f32 spinScale = 0.5f;
+    f32 inheritedVelocityScale = 1.0f;
+};
+
+struct BreakableInfo {
+    BodyId body = kInvalidBody;
+    FractureTemplateId fractureTemplate = kInvalidFractureTemplate;
+    f32 impulseThreshold = 0.0f;
+    bool broken = false;
+    u32 pieceCount = 0;
+};
+
 struct PhysicsConfig {
     Vec3 gravity{0.0f, -9.81f, 0.0f};
     u32 solverIterations = 8;
@@ -194,6 +216,20 @@ public:
 
     void moveCharacter(CharacterController &controller, Vec3 displacement) noexcept;
 
+    // Precomputed fracture: templates hold cooked local pieces; a breakable
+    // body references one template. An impulse above the threshold removes the
+    // original body and spawns dynamic pieces inheriting its motion.
+    FractureTemplateId addFractureTemplate(const FractureTemplate &tmpl) noexcept;
+    [[nodiscard]] const FractureTemplate *fractureTemplate(FractureTemplateId id) const noexcept;
+    BodyId addBreakable(const BreakableDesc &desc) noexcept;
+    bool applyBreakableImpulse(BodyId id, Vec3 impulse, Vec3 worldPoint) noexcept;
+    bool breakBreakable(BodyId id, Vec3 impulse, Vec3 worldPoint) noexcept;
+    [[nodiscard]] bool isBreakable(BodyId id) const noexcept;
+    [[nodiscard]] const BreakableInfo *breakableInfo(BodyId id) const noexcept;
+    [[nodiscard]] u32 brokenPieceCount(BodyId id) const noexcept;
+    [[nodiscard]] BodyId brokenPieceBody(BodyId id, u32 index) const noexcept;
+    [[nodiscard]] u32 breakableCount() const noexcept;
+
 private:
     void rebuildBroadphase() noexcept;
     void updateBodyDerived(Body &body) noexcept;
@@ -205,6 +241,9 @@ private:
     void updateTriggers() noexcept;
     bool shapeOverlap(const Body &a, const Body &b) noexcept;
     bool contactBetween(const Body &a, const Body &b, Contact &out) noexcept;
+    void collectContacts(const Body &a, const Shape &shapeA, Vec3 posA, Quat rotA,
+                         const Body &b, const Shape &shapeB, Vec3 posB, Quat rotB,
+                         std::vector<Contact> &out) noexcept;
     bool contactWithMesh(const Body &meshBody, const Body &other, bool meshIsA,
                          std::vector<Contact> &out) noexcept;
     bool raycastBody(const Body &body, Vec3 origin, Vec3 direction, f32 maxDistance,
@@ -225,6 +264,15 @@ private:
     std::vector<BroadphasePair> pairsScratch_;
     std::vector<u64> triggerScratch_;
     std::vector<Contact> meshFoundScratch_;
+    std::vector<FractureTemplate> fractureTemplates_;
+    struct BreakableState {
+        BreakableInfo info;
+        f32 scatterScale = 0.25f;
+        f32 spinScale = 0.5f;
+        f32 inheritedVelocityScale = 1.0f;
+        std::vector<BodyId> pieces;
+    };
+    std::vector<BreakableState> breakables_;
     Broadphase broadphase_;
     bool broadphaseValid_ = false;
     u32 aliveCount_ = 0;
