@@ -466,7 +466,7 @@ int main() {
 | 元素 | 作用 |
 | --- | --- |
 | `apex::Config` | 标题、窗口大小、内部分辨率、容量、arena 大小 |
-| `apex::Game` | `onStart`、`onFixedUpdate`、`onOverlay`（HUD）、`onShutdown` |
+| `apex::Game` | `onStart`、`onFixedUpdate`、`onFrame`（渲染帧插值）、`onOverlay`（HUD）、`onShutdown` |
 | `apex::Engine` | `init`、`run`、`shutdown`、`quit`、`isKeyDown`、`nextChar`、`setMouseCaptured`、`mouseDelta`、`mousePosition`、`mouseClickPosition`、`isMouseDown`、`mouseClicked`、`world`、`camera`、`setClearColor`、`setStatus`、`setViewport`、`fillRect`、`drawText`、`textWidth`、`fps`、`frameMs`、`arenaUsedBytes` |
 | `apex::World` | `spawn(mesh, position, size)`、`setPosition`、`setScale`、`setRotationX/Y/Z`、`setColor`、`setTexture`、`count` |
 | `apex::Camera` | `lookFrom(position, target)`、`setPerspective(fov)`、`setOrthographic(halfHeight)` |
