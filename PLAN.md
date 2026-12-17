@@ -25,7 +25,8 @@
 12. Qualité, tests et ingénierie
 13. Feuille de route par phases
 14. Prompt Pack : les prompts à donner à l'agent
-15. Bibliographie et sources
+15. Cap AAA : constat, jalons et prompts 31–44
+16. Bibliographie et sources
 
 ---
 
@@ -1539,79 +1540,397 @@ Critères : parcours complet en moins de 5 minutes, docs à jour.
 ### Prompt 26 — Tests, CI et images de référence
 
 ```text
-Contexte : deux outils de vérification, pas de CI complète.
-Objectif : pyramide de tests et CI 3 OS.
-Fichiers : tests/*, .github/workflows/*, CMakeLists.txt.
+Contexte : les checkers existants (ApexToolsCheck, ApexGameCheck, ApexSceneCheck, ApexSceneV2Check, ApexEditorCheck, ApexUiCheck, ApexAnimationCheck, ApexScriptCheck, ApexPhysicsCheck, ApexAssetCheck) et CTest sont la base ; la CI n'est pas complète.
+Objectif : pyramide de tests verte sur 3 OS et images de référence tolérantes.
+Fichiers : tests/*, src/**/*Check.cpp, .github/workflows/*, CMakeLists.txt, tools/check_docs.py.
 Tâches :
-1. Tests unitaires maths, arène, monde, parseurs, rasteriseur.
-2. Tests d'intégration scène/assets/physique.
-3. Images de référence CPU, comparaison tolérante.
-4. Benchmarks et baseline.
-5. CI Windows/Linux/macOS, sanitizers, fuzzing.
-Critères : CI verte, régression visuelle détectée, rapport publié.
+1. Partir des checkers existants + CTest : ajouter les tests crosshair (pixels centraux, contour), saut atteignable (apex et portée de chaque plateforme Platformer et template 2D), collisions Drive (caisse, vibreur, bord, glissement, perte de vitesse, pas de traversée), interpolation caméra (onFrame, alpha) et cible Drive 140–160 fps.
+2. Images de référence CPU et comparaison tolérante (seuil par pixels différents) pour Aim, Drive, Platformer et l'éditeur.
+3. CI Windows MSYS2, Linux et macOS : build Release -Wall -Wextra -Werror, CTest, sanitizers, fuzzing du parseur de scène.
+4. Rapport de vérification publié (artefacts : résultats CTest, captures, bench).
+Critères : CI verte sur les trois OS, régression visuelle ou règle cassée détectée, rapport publié.
 ```
 
 ### Prompt 27 — Vérification de la documentation
 
 ```text
-Contexte : les README, la FAQ et llms.txt contiennent des chiffres et des descriptions qui dérivent.
+Contexte : README, FAQ et llms.txt contiennent des chiffres et des descriptions qui dérivent ; la version passe de v1.2.0 à v1.3.0.
 Objectif : une documentation vérifiée automatiquement.
-Fichiers : README*.md, FAQ.md, llms.txt, tools/check_docs.py.
+Fichiers : README*.md, FAQ.md, llms.txt, baseline.txt, tools/check_docs.py.
 Tâches :
-1. Extraire les mesures du dernier bench.
-2. Comparer avec les valeurs documentées (tolérance 10 %).
-3. Vérifier la version, le nombre de pièces du pistolet, les UV, les captures.
+1. Extraire les mesures du dernier bench (ms et fps).
+2. Comparer avec les valeurs documentées dans README, FAQ et llms.txt (tolérance 10 %).
+3. Vérifier la version (v1.2.0 -> v1.3.0), les 10 nœuds du pistolet, les UV, les captures docs/ et les fichiers templates/.
 4. Échouer avec un message clair si une valeur est obsolète.
-5. Intégrer au build et à la CI.
-Critères : script vert, docs cohérentes, captures régénérées.
+5. Intégrer le script au build et à la CI.
+Critères : script vert, docs cohérentes avec le bench, captures régénérées.
 ```
 
 ### Prompt 28 — Release et distribution
 
 ```text
-Contexte : release v1.1.0, installeur Windows, workflow Linux/macOS.
-Objectif : release reproductible et signée.
-Fichiers : CMakeLists.txt, packaging/*, .github/workflows/*.
+Contexte : release v1.2.0 publiée comme base (assets Windows/Linux/macOS) ; la prochaine release est v1.3.0.
+Objectif : release v1.3.0 reproductible et signée (signature optionnelle).
+Fichiers : CMakeLists.txt, CHANGELOG.md, packaging/*, .github/workflows/*, docs/.
 Tâches :
-1. Version sémantique, CHANGELOG.md.
-2. Build reproductible (timestamps, ordre, hash).
-3. Paquets Windows/Linux/macOS, sommes de contrôle.
-4. Signature (optionnelle) et notes de version.
-5. Publication GitHub Releases avec assets et captures.
+1. Version SemVer v1.3.0 et CHANGELOG (correctifs gameplay, onFrame, éditeur Code + animations, perf Drive).
+2. Builds reproductibles (SOURCE_DATE_EPOCH, ordre déterministe, hash).
+3. Paquets Windows ZIP + Setup avec raccourcis Renderbud et ApexAimTrainer, Linux DEB/TGZ, macOS ZIP/DMG, SHA256SUMS.
+4. Signature optionnelle et notes de version avec captures.
+5. Publication GitHub Releases avec assets, sommes de contrôle et captures.
 Critères : release installable sur les trois OS, hash vérifiables, notes claires.
 ```
 
 ### Prompt 29 — Audit de performance
 
 ```text
-Contexte : objectif 60 fps à 720p avec 50k triangles, 32 lumières, ombres.
-Objectif : identifier et corriger les goulets.
-Fichiers : src/backend_cpu/*, src/core/engine.cpp, tools/bench.cpp.
+Contexte : ApexDrive mesuré à ~4,7 ms / 210 fps en 640×360, 4 threads, Release ; objectif ≥140 fps (140–160) à 640×360 CPU 4 threads.
+Objectif : tenir la cible Drive et ≥60 fps pour les autres jeux, documenter les limites.
+Fichiers : src/backend_cpu/*, src/core/engine.cpp, src/games/Drive.cpp, src/games/game_logic.*, tools/bench.cpp, baseline.txt.
 Tâches :
-1. Profiler par phase, par matériau, par tuile.
-2. Mesurer overdraw, cache misses, coût du shading.
-3. Tester SIMD, tuiles, occlusion, early-Z, LOD.
-4. Documenter les gains et les limites.
-Critères : objectif atteint ou limite documentée avec preuves.
+1. Profiler par phase (build, ombres, shading, FXAA, overlay, présentation), par matériau et par tuile via APEX_PROFILE=1 et apex bench.
+2. Mesurer la matrice ombres/AA/PBR sur Drive : défaut, APEX_SHADOWS=0, APEX_SHADOW_QUALITY=low + APEX_SHADOW_RES=512, APEX_AA=off, APEX_AA=msaa4, APEX_SHADOW_BAKE=1.
+3. Optimiser les postes dominants (bake/cache ombres statiques, shading PBR/ombres, overdraw du sol, qualité par défaut de Drive) sans régression visuelle ; SIMD/tuiles/occlusion/early-Z/LOD si utiles.
+4. Documenter les gains et les limites ; mettre à jour baseline.txt et les docs.
+Critères : Drive ≥140 fps (140–160) à 640×360 CPU 4 threads ; autres jeux ≥60 fps ; limites documentées avec mesures ; baseline à jour.
 ```
 
 ### Prompt 30 — Audit final et plan de suite
 
 ```text
-Contexte : fin d'une phase.
-Objectif : vérifier les critères de sortie et préparer la suite.
+Contexte : fin du lot correctifs gameplay, smoothness, éditeur Code + animations et perf Drive.
+Objectif : audit final et priorités de la suite.
 Tâches :
-1. Relire le plan et cocher les critères.
-2. Vérifier build, tests, images, benchmarks, docs.
-3. Lister les écarts et les risques.
-4. Proposer les priorités de la phase suivante.
+1. Vérifier crosshair Aim, collisions Drive (caisse/vibreur/bord), saut Platformer et template 2D, smoothness interpolé (onFrame + alpha), Drive 140–160 fps.
+2. Vérifier l'éditeur : panneau Code C++ (onglets .cpp/.apex/.apexscript, édition, coloration, Ctrl+S, undo/redo, F5 build + erreurs) et panneau Animation (clips, timeline, clés, play/pause/boucle/scrub, aperçu viewport, commandes annulables, sauvegarde/rechargement .apex v2 ; édition squelettique glTF complète hors lot, module existant conservé).
+3. Vérifier tests verts sur les trois OS, docs vérifiées (tools/check_docs.py), release v1.3.0 avec hashes.
+4. Lister les écarts et les risques, proposer les priorités de la phase suivante (skinning squelette glTF, backend GPU/Vulkan, etc.).
 5. Ne rien commiter sans demande.
 Critères : rapport clair, écarts assumés, prochaine étape définie.
 ```
 
 ---
 
-## 15. Bibliographie et sources
+## 15. Cap AAA : constat, jalons et prompts 31–44
+
+### 15.1 Constat vérifié dans le dépôt
+
+Un audit externe résume les obstacles vers le AAA ainsi : le renderer ne fait que 20 % du travail, la physique se limite aux AABB, il n'y a ni audio, ni IA, ni réseau, la mémoire est fixe sans streaming, et les artistes n'ont aucun outil (modèles cuits en C++, textures 64×64, animation de boîtes, shaders figés). Ce constat est en partie faux pour le dépôt actuel. Le tableau ci-dessous sépare ce qui existe déjà, ce qui manque vraiment et ce qui reste hors de portée.
+
+| Affirmation de l'audit externe | Ce qui existe déjà dans le dépôt | Ce qui manque vraiment |
+| --- | --- | --- |
+| Le renderer est le seul vrai morceau | Rasteriseur CPU tuilé et multithread, HDR linéaire, ACES, PBR Cook-Torrance, normal maps, ombres cascadées, FXAA/MSAA, bloom, SSAO, patchs de Bézier ; backends D3D11, Vulkan et Metal avec le même command buffer et repli CPU | La boucle `Engine` ne dessine que les maillages intégrés et 8 textures procédurales de 64 px. Le rendu importé n'est pas branché. Pipeline forward fixe : 16 lumières éclairées par pixel, une seule ombre directionnelle, pas de shader personnalisé, pas de ray tracing |
+| Physique limitée aux AABB et à la voiture | Module de physique déterministe à pas fixe : GJK/EPA, boîtes, sphères, capsules, maillages statiques, contraintes distance/hinge/slider/fixed, triggers, raycasts, character controller, broadphase grille/BVH | Pas de colliders composés, ni ragdoll, ni fracturation, ni tissu. Le module n'est pas relié à la boucle du moteur ni aux composants de scène |
+| Zéro moteur audio | Mixeur logiciel : bus Master/Music/Sfx/Voice/Ui, effets (filtre, drive, delay, réverbération), voix 2D et 3D spatialisées, backends WASAPI/ALSA/CoreAudio et backend nul, anneaux sans verrou | Pas de streaming long pour la musique, ni d'occlusion ou de Doppler avancés. L'audio n'est pas utilisé par les jeux actuels |
+| Pas d'IA et pas de réseau | ApexScript (VM bytecode, bindings monde/entrée/audio/UI, hot reload, sandbox) | Aucun module de navigation, d'agents ou de réseau |
+| Mémoire fixe, aucun streaming | Arène allouée une fois, zéro allocation par frame, `World::kMaxEntities = 16384`, scènes v2 texte/binaire, prefabs | Une seule arène et un monde unique : pas de cellules, pas de chargement asynchrone, pas de déchargement, pas de budget mémoire par zone |
+| Les artistes ne peuvent rien faire | Import glTF 2.0/GLB avec squelettes et animations, PNG/TGA/QOI/WAV, cuiseur incrémental avec manifeste, formats cuits `.apxb/.apxt/.apxa`, bibliothèque squelette/skinning SIMD/blend/state machine/root motion, éditeur docké avec panneaux Console/Code/Animation (clés de transformation) | `Engine` ne dessine ni modèle cuit ni maillage skiné, et les textures runtime restent l'atlas fixe. Pas d'Asset panel, pas de timeline squelettique, pas de machine à états éditable, pas de terrain, pas de matériaux paramétrables ni de shaders personnalisés |
+| Il suffit d'ajouter du ray tracing et des millions de polygones | — | Ce n'est pas la cible. Un rasteriseur à 4 threads sur un portable de référence ne peut pas tenir cela à 60 fps. Le chemin GPU est la voie d'échelle ; le CPU reste la référence de secours |
+
+**Cible réaliste.** Renderbud ne doit pas chercher à battre Unreal. La cible est un moteur crédible pour des jeux **AA stylisés / indépendants en 3D** et pour des **jeux de simulation profonde** (stratégie, usine, essaims de milliers d'unités). Le CPU reste le mode par défaut et la référence de test ; les backends GPU portent les scènes plus lourdes. Chaque promesse doit être mesurée sur une machine nommée, avec un protocole reproductible.
+
+### 15.2 Règles et hors-périmètre
+
+Règles non négociables, identiques au reste du plan :
+
+- C++20, `-fno-exceptions`, `-fno-rtti`, `-Wall -Wextra -Werror`, zéro dépendance tierce au runtime (API système uniquement).
+- Le CPU est le mode par défaut. Le GPU est une accélération optionnelle avec repli CPU et parité vérifiée.
+- Zéro allocation par frame dans la boucle. Toute capacité est fixée ou arène allouée au démarrage.
+- Pas de commit ni de push sans demande explicite.
+- Un prompt se termine par un build propre, des tests verts, une capture relue et une mise à jour de la documentation.
+
+Hors-périmètre explicite de cette feuille de route :
+
+1. **Géométrie virtualisée type Nanite et éclairage global type Lumen.** Trop coûteux en temps et en mémoire, et incompatible avec la cible CPU 4 threads.
+2. **Ray tracing temps réel.** Demande des extensions GPU dédiées et un chemin logiciel de secours ; ce n'est pas la priorité tant que le rendu PBR rastérisé n'est pas relié aux assets et aux outils.
+3. **Remplacement complet d'un outil DCC (Blender, Maya).** Renderbud n'écrit pas de modeleur 3D généraliste ; il consomme des assets glTF et fournit des outils ciblés (terrain, matériaux, animation, scène).
+4. **Compilation de shaders au runtime et éditeur de graphe de shaders.** Le pipeline est figé et ne compile aucun shader. Un graphe personnalisé demanderait un compilateur par backend (D3D11, Vulkan, Metal) plus un interpréteur CPU, ce qui contredit la règle « aucun shader compilé au lancement ». On propose à la place des **matériaux paramétrables et des préréglages** (feuillage, eau, émissif, verre).
+5. **Tissu et corps mous.** Le ragdoll rigide et la fracturation pré-calculée entrent dans le périmètre ; le tissu et les corps mous demandent un solveur dédié et viendront plus tard s'ils sont justifiés.
+6. **Un AAA photoréaliste à plusieurs centaines d'artistes.** Le plan construit une base technique et des outils crédibles, pas une équipe ni un budget de production AAA.
+
+### 15.3 Phases, prompts et portes de sortie
+
+On ne passe pas à la phase suivante tant que tous ses prompts et sa porte de sortie ne sont pas verts.
+
+| Phase | Prompts | Objectif | Porte de sortie mesurable |
+| --- | --- | --- | --- |
+| P1 — Intégration runtime | 31–33 | `Engine` dessine les modèles et textures cuits et les personnages skinés ; physique, scripts et assets sont branchés sur le pas fixe | `ApexRuntimeAssetCheck`, `ApexRuntimeAnimCheck` et `ApexServicesCheck` verts ; capture d'un modèle cuit et d'un personnage animé ; checkers et jeux existants verts |
+| P2 — Échelle et streaming | 34–35 | Streaming de cellules avec chargement asynchrone et budget mémoire ; benchmark de simulation déterministe à 50 000 unités | `ApexStreamCheck` (monde total > 100 000 entités, plafond résident respecté, chargement/déchargement) et `ApexSimCheck` verts ; temps et mémoire mesurés dans `baseline.txt` |
+| P3 — Systèmes de jeu | 36–38 | Colliders composés, ragdoll, fracturation ; navigation et agents ; réseau UDP avec snapshots et serveur headless | `ApexPhysicsCheck`, `ApexNavCheck` et `ApexNetCheck` verts ; déterminisme prouvé ; test loopback ; zéro régression |
+| P4 — Outils artistes | 39–42 | Asset panel, timeline squelettique et machine à états, textures/matériaux paramétrables, terrain | `ApexEditorCheck`, `ApexMaterialCheck` et `ApexTerrainCheck` verts ; captures éditeur et terrain relues |
+| P5 — Échelle et sortie | 43–44 | LOD, culling, batching et scène de stress ; tranche verticale `ApexShowcase`, CTest, CI, docs et audit | `ApexStress` mesuré (CPU et GPU si disponible) ; `ApexShowcase` tourne et s'ouvre dans l'éditeur ; CTest vert ; `baseline.txt` et README à jour ; limites chiffrées |
+
+### 15.4 Prompt Pack : cap AAA (prompts 31–44)
+
+Les prompts suivants reprennent le format des prompts 26–30 : contexte, objectif, contraintes, fichiers, tâches, vérification, critères et rapport. Chaque prompt est autosuffisant et doit être exécuté dans l'ordre. Les chemins sont relatifs à la racine du dépôt. Sauf mention contraire, compiler avec `export PATH="/c/msys64/ucrt64/bin:$PATH"; cmake --build build --target <cible> -j 4`.
+
+### Prompt 31 — Registre d'assets runtime et rendu des modèles cuits
+
+```text
+Contexte : le dépôt importe et cuit des modèles glTF (.apxb), textures (.apxt) et sons (.apxa), mais Engine ne dessine que les maillages intégrés et l'atlas procédural de 8 textures 64 px.
+Objectif : charger, référencer et dessiner les assets cuits dans le monde, sans allocation par frame.
+Contraintes : C++20, -fno-exceptions, -fno-rtti, -Wall -Wextra -Werror, zéro dépendance tierce, CPU référence, aucun commit/push.
+Fichiers : include/apex/Renderbud.h, src/assets/*, src/renderer/renderer.*, src/renderer/mesh.*, src/core/world.*, src/core/engine.cpp, src/scene/scene_format.cpp, CMakeLists.txt, src/games/ ou src/demo/.
+Tâches :
+1. Créer un registre d'assets runtime (handles stables, comptage de références, cache par chemin, chargement de .apxb/.apxt, erreur claire si absent ou corrompu, rechargement à chaud sans casser les handles).
+2. Ajouter un chemin de dessin pour les meshes importés : sous-maillages, matériau PBR (baseColor, metallic, roughness, emissive, double-sided), texture importée avec ses mips. Le command buffer et les backends CPU/GPU gardent le même format de commande.
+3. Ajouter une référence d'asset dans World et dans scene_format (texte et binaire, rétrocompatible avec les scènes existantes) ; exposer une méthode de spawn d'un modèle cuit ; garder les maillages intégrés.
+4. Utiliser un modèle glTF cuit dans la démo ou un jeu, avec capture de contrôle.
+5. Ajouter ApexRuntimeAssetCheck à CMakeLists.txt : chargement, handles, spawn, round-trip scène, asset manquant, contrôle d'absence d'allocation par frame.
+Vérification : cmake --build build --target ApexRuntimeAssetCheck ApexSceneV2Check Renderbud -j 4 ; ./build/ApexRuntimeAssetCheck.exe ; ./build/ApexSceneV2Check.exe ; capture APEX_SHOT=... APEX_SHOT_FRAMES=... puis PNG relu dans docs/.
+Critères : modèle cuit visible avec bonne texture et bon matériau en CPU (et backend GPU s'il existe), tests verts, zéro warning, aucune régression des jeux et checkers existants.
+Rapport : fichiers modifiés, commandes, résultats, limites, mesures, aucun commit.
+```
+
+### Prompt 32 — Animation squelettique dans le runtime
+
+```text
+Contexte : l'import glTF, le squelette, le skinning CPU SIMD, le blend et la machine à états existent dans la bibliothèque d'animation, mais Engine ne dessine aucun personnage skiné.
+Objectif : lier un squelette, des clips et une machine à états à une entité du monde, et dessiner le maillage skiné à chaque frame.
+Contraintes : déterministe au pas fixe, zéro allocation par frame, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : include/apex/Renderbud.h, src/animation/*, src/assets/*, src/renderer/*, src/core/world.*, src/core/engine.cpp, src/scene/components.h, CMakeLists.txt.
+Tâches :
+1. Ajouter un composant ou un registre runtime d'animation par entité : squelette, clips, pose courante, machine à états optionnelle, drapeau de boucle et vitesse.
+2. À chaque pas fixe, avancer la machine à états et calculer la pose ; au rendu, produire les positions et normales skinées (skinMeshCPU existant) dans un buffer préalloué et le convertir en sommets dessinables par le command buffer.
+3. Mettre à jour la boîte englobante utilisée pour le culling à partir des positions skinées, sans allocation par frame.
+4. Brancher les événements d'animation (Clip, StateEnter, StateExit) sur des rappels simples, et appliquer le root motion via le déplacement de l'entité.
+5. Ajouter ApexRuntimeAnimCheck : pose sans animation, clip en boucle, transition de machine à états, root motion, événement, déterminisme à 1 et 4 threads, temps de skinning.
+6. Utiliser un personnage glTF cuit dans une démo ou une scène de test, avec capture de contrôle.
+Vérification : cmake --build build --target ApexRuntimeAnimCheck ApexAnimationCheck Renderbud -j 4 ; ./build/ApexRuntimeAnimCheck.exe ; ./build/ApexAnimationCheck.exe ; capture APEX_SHOT relue.
+Critères : personnage skiné animé et visible, transitions correctes, tests verts, zéro warning, pas de régression des checkers existants.
+Rapport : fichiers, commandes, résultats, mesures, limites, aucun commit.
+```
+
+### Prompt 33 — Pont entre Engine et les services (physique, script, assets)
+
+```text
+Contexte : la physique, les scripts, l'audio, l'UI et les assets existent comme modules, mais la boucle de Engine ne les orchestre pas avec le monde et les composants de scène.
+Objectif : brancher ces services sur le pas fixe de Engine dans un ordre déterministe, sans casser l'API jeu actuelle.
+Contraintes : ordre fixe reproductible, aucune allocation par frame, API publique minimale, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : include/apex/Renderbud.h, src/core/engine.cpp, src/core/world.*, src/physics/*, src/script/*, src/assets/*, src/scene/components.h, CMakeLists.txt.
+Tâches :
+1. Définir l'ordre du pas fixe : entrées → physique → synchronisation des transformations de scène → scripts → animation → audio (listener caméra). Documenter cet ordre dans Renderbud.h.
+2. Ajouter un pont scène ↔ physique : les composants Collider créent et mettent à jour des corps dans un PhysicsWorld optionnel ; les corps dynamiques réécrivent les transformations des entités ; les triggers remontent des événements aux scripts.
+3. Ajouter un hôte de scripts optionnel dans Engine (chargement, update au pas fixe, hot reload) et le sondage du rechargement des assets cuits, sans bloquer la frame.
+4. Exposer ces services via des accesseurs optionnels (physics(), scripts(), assets()) sans changer les callbacks Game existants.
+5. Ajouter ApexServicesCheck : création/suppression de corps, synchronisation transform, trigger vers script, ordre déterministe, hot reload, arrêt propre ; vérifier que ApexPhysicsCheck, ApexScriptCheck, ApexGameCheck et ApexEditorCheck restent verts.
+Vérification : cmake --build build --target ApexServicesCheck ApexPhysicsCheck ApexScriptCheck ApexGameCheck ApexEditorCheck -j 4 ; exécuter les cinq checkers ; lancer un jeu avec APEX_BENCH=200.
+Critères : services intégrés et optionnels, tests verts, zéro warning, aucune régression de performance ou de comportement des jeux.
+Rapport : ordre du pas fixe, fichiers, commandes, résultats, limites, aucun commit.
+```
+
+### Prompt 34 — Streaming de cellules et chargement asynchrone
+
+```text
+Contexte : un seul monde, une seule arène et 16 384 entités maximum ; tout est chargé au démarrage. Un grand monde doit pouvoir dépasser largement cette limite sans tout garder en mémoire.
+Objectif : un système de streaming par cellules, chargé sur un thread de fond, avec budget mémoire et déchargement automatique.
+Contraintes : zéro allocation par frame sur le chemin stable, ordre des entités visible indépendant du moment d'arrivée des chargements, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : src/scene/streaming.h, src/scene/streaming.cpp, src/scene/scene_format.*, src/core/world.*, src/assets/*, CMakeLists.txt, docs/.
+Tâches :
+1. Définir une cellule (limites, fichier de scène ou asset cuit, ensemble d'entités, dépendances) et un format texte/binaire simple, compatible avec le format de scène v2.
+2. Créer un StreamingWorld : grille de cellules, rayon de chargement, file de requêtes, un thread de chargement qui lit et cuit les cellules/assets hors du thread principal, et une passation sans verrou vers le thread principal (budget d'entités appliquées par frame).
+3. Gérer les handles d'assets avec comptage de références, le rechargement et le déchargement des cellules sorties du rayon, et une capacité résidente plafonnée par `World::kMaxEntities`.
+4. Ajouter ApexStreamCheck : monde généré de plus de 100 000 entités réparties en cellules, déplacement d'une caméra le long d'un trajet, comparaison de l'état résident avec un chargement synchrone de référence, pic mémoire, temps de chargement, absence d'allocation par frame en régime stable.
+5. Documenter les limites (taille de cellule, budget, comportement si le disque est lent) et mettre à jour baseline.txt.
+Vérification : cmake --build build --target ApexStreamCheck ApexSceneV2Check -j 4 ; ./build/ApexStreamCheck.exe ; ./build/ApexSceneV2Check.exe.
+Critères : plus de 100 000 entités traversées, jamais plus de 16 384 résidentes, état identique à la référence synchrone, tests verts, chiffres reportés dans baseline.txt.
+Rapport : conception, fichiers, commandes, mesures, limites, aucun commit.
+```
+
+### Prompt 35 — Benchmark de simulation profonde (50 000 unités)
+
+```text
+Contexte : la force de Renderbud pour la stratégie et la simulation est la boucle déterministe à 60 Hz et les tableaux plats ; il manque un module et un banc d'essai pour des dizaines de milliers d'unités.
+Objectif : un module de simulation léger et déterministe (unités, projectiles, machines) avec hachage spatial, mesuré à 50 000 unités.
+Contraintes : déterminisme à nombre de threads fixé, zéro allocation dans la boucle, aucune dépendance au rendu, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : src/sim/ (nouveaux), CMakeLists.txt, src/script/bindings.* (optionnel), docs/, baseline.txt.
+Tâches :
+1. Créer un module de simulation en tableaux de structures : positions, vitesses, équipe, points de vie, ordres ; file d'ordres par tick ; hachage spatial pour les requêtes de voisinage et les collisions simples.
+2. Implémenter un scénario de bataille ou d'usine avec 50 000 unités, projectiles et interactions locales, avançant à pas fixe 1/60 s.
+3. Ajouter ApexSimCheck : deux exécutions donnent un état final identique bit à bit ; test à 1 thread et à nombre de threads fixé ; mesure du temps par pas (moyenne, médiane, pire) et de la mémoire.
+4. Documenter la cible : un pas de simulation ≤ 8 ms sur la machine de test laisse le budget du rendu ; si la cible n'est pas atteinte, documenter le chiffre réel et les limites.
+Vérification : cmake --build build --target ApexSimCheck -j 4 ; ./build/ApexSimCheck.exe ; chiffres dans baseline.txt.
+Critères : 50 000 unités simulées de façon déterministe, tests verts, temps et mémoire mesurés et documentés.
+Rapport : scénario, fichiers, commandes, mesures, limites, aucun commit.
+```
+
+### Prompt 36 — Physique : colliders composés, ragdoll et fracturation
+
+```text
+Contexte : la physique gère les convexes simples, les contraintes et le character controller, mais pas les personnages ragdoll ni les objets destructibles.
+Objectif : ajouter les colliders composés, le ragdoll construit depuis un squelette et la fracturation par échange de pièces pré-calculées.
+Contraintes : déterminisme à nombre de threads fixé, pas de dépendance tierce, C++20, -Wall -Wextra -Werror.
+Fichiers : src/physics/shape.*, src/physics/physics_world.*, src/physics/character.*, src/animation/*, CMakeLists.txt.
+Tâches :
+1. Ajouter les formes composées (liste de sous-formes locales) : boîte englobante, test de contact, raycast et calcul de masse/inertie.
+2. Ajouter un utilitaire ragdoll : depuis un squelette, créer un corps par os, une contrainte par articulation et un mappage os ↔ corps ; appliquer une impulsion et lire la pose.
+3. Ajouter la fracturation pré-calculée : une entité cassable référence des pièces cuites ; au-delà d'un seuil d'impulsion, elle disparaît et les pièces deviennent des corps dynamiques avec vitesses héritées.
+4. Étendre ApexPhysicsCheck : chute d'un composé, stabilité d'un ragdoll, seuil de fracture, déterminisme à 1 et 4 threads, nombre de contacts et temps.
+Vérification : cmake --build build --target ApexPhysicsCheck -j 4 ; ./build/ApexPhysicsCheck.exe.
+Critères : nouveaux scénarios déterministes verts, aucune régression des scénarios existants, zéro warning.
+Rapport : fichiers, commandes, résultats, limites (tissu hors périmètre), aucun commit.
+```
+
+### Prompt 37 — Navigation et agents IA
+
+```text
+Contexte : aucun module de navigation ou d'IA n'existe. Les jeux de stratégie et les jeux stylisés ont besoin de déplacement d'agents sur des grilles ou des maillages.
+Objectif : un module de navigation déterministe (grille ou navmesh simplifié), recherche de chemin et évitement local d'agents.
+Contraintes : zéro allocation dans la boucle de pas fixe (capacités préallouées), C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : src/nav/ (nouveaux), src/physics/physics_world.* (lecture des colliders statiques), CMakeLists.txt, docs/.
+Tâches :
+1. Construire une grille de navigation à partir des colliders statiques d'un PhysicsWorld (cellules bloquées, pentes, taille de cellule configurable), avec construction d'un navmesh simple à partir des composantes connexes.
+2. Implémenter A* déterministe avec tas binaire et lissage par line-of-sight, puis un agent (position, vitesse, rayon, chemin) avec séparation locale et évitement d'obstacles.
+3. Préallouer les tampons de requête et de chemin ; gérer les demandes en attente et le nombre maximal d'agents.
+4. Ajouter ApexNavCheck : couloir avec obstacle, contournement, cible inatteignable, 256 agents autour d'un obstacle sans chevauchement, déterminisme, temps de construction et de requête.
+Vérification : cmake --build build --target ApexNavCheck -j 4 ; ./build/ApexNavCheck.exe ; chiffres dans baseline.txt.
+Critères : chemins valides, agents déterministes, tests verts, limites documentées.
+Rapport : conception, fichiers, commandes, mesures, limites, aucun commit.
+```
+
+### Prompt 38 — Réseau : transport UDP, snapshots et serveur headless
+
+```text
+Contexte : aucun réseau n'existe. Un module optionnel est nécessaire pour le multijoueur et les tests de synchronisation, sans bibliothèque tierce.
+Objectif : transport UDP sur sockets système, paquets binaires bornés, canaux fiable et non fiable, snapshots et boucle de serveur headless.
+Contraintes : uniquement les sockets système (Winsock2 sous Windows, sockets POSIX ailleurs), validation stricte des paquets, aucun paquet non borné, C++20, -Wall -Wextra -Werror, aucun commit.
+Fichiers : src/net/ (nouveaux), CMakeLists.txt (lier ws2_32 sous Windows), src/core/world.* (sérialisation d'état), docs/.
+Tâches :
+1. Créer un transport abstrait et son implémentation UDP (adresse, envoi, réception non bloquante, résolution locale), avec une implémentation mémoire pour les tests de perte et de réordonnancement.
+2. Ajouter un écrivain/lecteur de paquets avec bornes, version de protocole, identifiant de séquence et contrôle de taille.
+3. Ajouter une connexion : handshake, heartbeat, délai d'expiration, canal non fiable (snapshots) et canal fiable ordonné (accusés, renvoi, déduplication).
+4. Ajouter les snapshots : état sérialisé des entités (position, rotation, animation simple), numéro de tick, application avec tampon d'interpolation ; prévoir la prédiction locale minimale côté client.
+5. Ajouter ApexNetCheck : deux piles réseau en loopback sur des ports locaux, handshake, snapshot livré, perte simulée et renvoi fiable, réordonnancement, paquet corrompu rejeté, serveur headless sans fenêtre.
+Vérification : cmake --build build --target ApexNetCheck -j 4 ; ./build/ApexNetCheck.exe.
+Critères : boucle loopback complète, paquets invalides sans crash, tests verts, module optionnel sans impact sur les jeux solo.
+Rapport : protocole, fichiers, commandes, résultats, limites (pas de matchmaking), aucun commit.
+```
+
+### Prompt 39 — Éditeur : panneau Asset et import dans la scène
+
+```text
+Contexte : l'éditeur a les panneaux Hiérarchie, Inspecteur, Console, Code et Animation, mais aucun navigateur d'assets ni import de modèle cuit dans la scène.
+Objectif : un panneau Asset (parcourir, cuire, placer) et l'ajout d'un modèle importé dans la scène, avec undo/redo et sauvegarde.
+Contraintes : interface dessinée par l'UI existante, aucune allocation par frame dans la boucle de l'éditeur, C++20, -Wall -Wextra -Werror.
+Fichiers : src/editor/EditorLayout.*, src/editor/EditorCore.*, src/editor/Editor.cpp, src/editor/EditorCommands.*, src/editor/EditorCheck.cpp, src/assets/*, docs/.
+Tâches :
+1. Ajouter PanelId::Asset à la disposition par défaut (onglet du bas ou dock droit) et adapter les tests de layout.
+2. Lister les assets du dossier du projet via Cooker/scan, afficher le type et l'état cuit, lancer la cuisson d'un fichier ou du dossier depuis le panneau, afficher les erreurs.
+3. Ajouter une commande annulable « placer un modèle » qui crée une entité avec référence d'asset dans la scène, la sélectionne et l'ajoute à l'historique ; permettre de remplacer l'asset d'une entité existante.
+4. Étendre EditorCore et ApexEditorCheck : ouvrir un projet avec assets, cuire, placer, annuler/rétablir, sauvegarder/recharger la scène avec la référence d'asset.
+5. Capture de l'éditeur avec le panneau Asset et un modèle placé dans le viewport (APEX_SHOT), relue dans docs/.
+Vérification : cmake --build build --target ApexEditor ApexEditorCheck -j 4 ; ./build/ApexEditorCheck.exe ; capture APEX_SHOT.
+Critères : panneau utilisable, placement annulable, scène sauvegardée avec asset, tests verts, zéro warning.
+Rapport : fichiers, commandes, résultats, capture, limites, aucun commit.
+```
+
+### Prompt 40 — Éditeur : timeline squelettique et machine à états
+
+```text
+Contexte : le panneau Animation édite les clés de transformation par nœud (2 clips × 8 clés) et l'aperçu dans le viewport, mais pas les squelettes, les clips importés ni les transitions de machine à états.
+Objectif : éditer et prévisualiser une animation squelettique dans l'éditeur, et éditer une machine à états simple, avec sauvegarde/rechargement.
+Contraintes : réutiliser la bibliothèque d'animation (Skeleton, AnimationClip, AnimationMixer, StateMachine), commandes annulables, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : src/editor/Editor.cpp, src/editor/EditorCore.*, src/editor/EditorDocument.*, src/editor/EditorCommands.*, src/editor/EditorCheck.cpp, src/animation/*, docs/.
+Tâches :
+1. Définir un format d'asset de rig/clips sauvegardable (squelette, clips, événements) et son chargement/écriture ; l'utiliser pour un modèle glTF importé.
+2. Ajouter dans le panneau Animation un mode squelette : liste des os, pistes de position/rotation/échelle, clés éditables (temps, valeur), ajout/suppression/déplacement de clé, lecture/pause/boucle/scrub, aperçu de la pose dans le viewport.
+3. Ajouter l'édition d'une machine à états simple (états, clip associé, transitions, durée de fondu, déclencheur) avec sauvegarde dans la scène ou l'asset de rig.
+4. Chaque édition passe par une commande annulable ; l'aperçu ne salit pas la scène et l'arrêt restaure la pose d'édition.
+5. Étendre ApexEditorCheck : édition d'une clé, ajout/suppression, undo/redo, sauvegarde/rechargement, transition, aperçu, et capture de l'éditeur avec le rig animé.
+Vérification : cmake --build build --target ApexEditor ApexEditorCheck ApexRuntimeAnimCheck -j 4 ; ./build/ApexEditorCheck.exe ; ./build/ApexRuntimeAnimCheck.exe ; capture relue.
+Critères : rig importé éditable et prévisualisé, machine à états sauvegardée, tests verts, zéro warning.
+Rapport : format, fichiers, commandes, résultats, limites, aucun commit.
+```
+
+### Prompt 41 — Matériaux : pages de textures, alpha et préréglages
+
+```text
+Contexte : le rendu runtime utilise un atlas fixe de 8 textures 64 px et un pipeline PBR figé. Les modèles importés et les jeux stylisés ont besoin de textures variées et de matériaux paramétrables.
+Objectif : un registre de textures runtime (pages), les modes alpha et les préréglages de matériaux, sur CPU et GPU.
+Contraintes : command buffer et backends CPU/GPU cohérents, zéro compilation de shader au runtime, zéro allocation par frame, C++20, -Wall -Wextra -Werror.
+Fichiers : src/renderer/renderer.*, src/renderer/mesh.*, src/backend_cpu/cpu_raster.*, src/backend_gpu/gpu_backend.cpp, src/assets/*, CMakeLists.txt.
+Tâches :
+1. Ajouter un registre de pages de textures runtime (identifiant de matériau/texture, dimensions, mips, normale éventuelle) sans casser l'atlas procédural existant.
+2. Ajouter au matériau : mode alpha (opaque, masque avec seuil, mélange trié), double face, intensité émissive, UV scale, et un petit choix de préréglages codés en dur : défaut PBR, feuillage (mask + variation), eau (animation simple de normale/UV), émissif, verre.
+3. Implémenter les mêmes formules dans le rasteriseur CPU et dans les backends GPU, avec ordre de tri déterministe pour le mélange.
+4. Étendre le format de scène et les assets cuits pour référencer ces matériaux.
+5. Ajouter ApexMaterialCheck : alpha mask, alpha blend, double face, pages de textures, préréglages, comparaison d'image CPU de référence et captures docs/.
+Vérification : cmake --build build --target ApexMaterialCheck ApexRuntimeAssetCheck -j 4 ; ./build/ApexMaterialCheck.exe ; captures relues.
+Critères : matériaux corrects en CPU, parité GPU si disponible, tests verts, préréglages documentés.
+Rapport : fichiers, commandes, captures, limites (pas de graphe de shaders), aucun commit.
+```
+
+### Prompt 42 — Terrain : heightmap, collisions et outils minimaux
+
+```text
+Contexte : les scènes sont composées de maillages et de patchs de Bézier ; il n'y a pas de terrain éditable, alors que les jeux 3D stylisés en ont besoin.
+Objectif : un terrain heightmap avec maillage par chunks, LOD, collider de hauteur, sauvegarde et outils de sculpture/peinture minimaux dans l'éditeur.
+Contraintes : zéro allocation par frame une fois construit, déterminisme, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : src/terrain/ (nouveaux), src/physics/shape.*, src/physics/physics_world.*, src/editor/Editor.cpp, src/editor/EditorCore.*, src/scene/scene_format.*, CMakeLists.txt, docs/.
+Tâches :
+1. Définir un terrain : taille, résolution, hauteur en float, texture(s) de couche, origine ; générer des chunks de maillage avec normales et UV, et un LOD par distance avec hysteresis.
+2. Ajouter un collider heightfield au module physique (requête de hauteur, contact simple, raycast).
+3. Sauvegarder et recharger le terrain (paramètres + données de hauteur, texte ou binaire) dans la scène, avec référence de matériau.
+4. Ajouter dans l'éditeur un outil minimal : sélectionner le terrain, sculpter (monter, baisser, lisser) et peindre une couche ; chaque modification passe par une commande annulable.
+5. Ajouter ApexTerrainCheck : génération, hauteur aux nœuds, normales, LOD, raycast/collision, sauvegarde/rechargement, puis capture de contrôle.
+Vérification : cmake --build build --target ApexTerrainCheck ApexEditorCheck -j 4 ; ./build/ApexTerrainCheck.exe ; ./build/ApexEditorCheck.exe ; capture relue.
+Critères : terrain visible et collisionnable, édition annulable, tests verts, zéro warning.
+Rapport : fichiers, commandes, résultats, limites, aucun commit.
+```
+
+### Prompt 43 — Échelle du renderer : LOD, culling, batching et scène de stress
+
+```text
+Contexte : le rendu PBR tient les jeux actuels, mais aucune scène de stress ne mesure le passage à l'échelle avec modèles importés, LOD, culling et instanciation.
+Objectif : ajouter les LOD de modèle, le culling par volume et le batching, puis mesurer honnêtement une scène de stress sur CPU et GPU.
+Contraintes : CPU reste le chemin de référence, aucune régression visuelle sur les jeux existants, C++20, -Wall -Wextra -Werror, zéro dépendance tierce.
+Fichiers : src/assets/cooked.*, src/assets/cooker.*, src/renderer/renderer.*, src/backend_cpu/cpu_raster.*, src/backend_gpu/gpu_backend.cpp, src/tools/, CMakeLists.txt, baseline.txt, docs/.
+Tâches :
+1. Générer des LOD de maillage dans le cuiseur (simplification par clustering de sommets ou décimation simple) et les stocker dans le format cuit avec version incrémentée.
+2. Ajouter au renderer le choix de LOD par taille projetée sur l'écran, le culling par boîte englobante (pas seulement le centre) et le batching/instanciation des dessins identiques.
+3. Créer la scène ApexStress : 50 000 triangles, 32 lumières, ombres, plusieurs modèles et instances, caméra en mouvement ; ajouter une cible de bench au projet.
+4. Mesurer sur la machine de test : CPU 640×360 (défaut, ombres désactivées, AA désactivé) et GPU 1080p si un backend GPU est disponible (défaut, ombres désactivées). Cible à documenter : CPU ≥ 60 fps à 640×360 pour 50 000 triangles, 16 lumières éclairées et ombres ; GPU ≥ 60 fps à 1080p pour 250 000 triangles si le matériel le permet. Si une cible est manquée, publier le chiffre réel, la configuration et les limites au lieu de l'arrondir.
+5. Mettre à jour baseline.txt, README et docs avec les mesures datées et les captures avant/après si pertinent.
+Vérification : cmake --build build --target ApexStress ApexAssetCheck ApexGameCheck -j 4 ; ./build/ApexStress.exe avec APEX_BENCH=200 ; ./build/ApexAssetCheck.exe ; ./build/ApexGameCheck.exe.
+Critères : LOD et culling actifs, scène de stress mesurée, aucun mensonge dans les chiffres, tests verts, zéro warning.
+Rapport : fichiers, commandes, mesures CPU/GPU, limites, aucun commit.
+```
+
+### Prompt 44 — Tranche verticale ApexShowcase, CTest et audit final
+
+```text
+Contexte : les prompts 31–43 ajoutent des briques séparées. Il faut une démonstration qui les assemble, une suite de tests unique et un audit honnête des limites.
+Objectif : une tranche verticale jouable ApexShowcase, CTest pour tous les checkers, documentation et baseline à jour, audit final.
+Contraintes : zéro dépendance tierce, C++20, -Wall -Wextra -Werror, pas de commit ni de push sans demande.
+Fichiers : src/showcase/ (nouveau), CMakeLists.txt, .github/workflows/*, docs/, baseline.txt, README*.md, FAQ.md, llms.txt, PLAN.md.
+Tâches :
+1. Créer ApexShowcase : un petit monde à cellules streamées, un personnage glTF cuit avec squelette, animation et machine à états, de la physique (colliders + ragdoll ou fracturation), de l'audio (musique/effets 3D), quelques agents de navigation et une démo réseau loopback désactivable.
+2. Vérifier que la scène s'ouvre dans ApexEditor, que le personnage et le terrain s'éditent, et que la sauvegarde/rechargement fonctionne.
+3. Ajouter enable_testing() et les add_test pour tous les checkers existants et nouveaux (ApexToolsCheck, ApexAssetCheck, ApexAnimationCheck, ApexPhysicsCheck, ApexScriptCheck, ApexUiCheck, ApexGameCheck, ApexSceneCheck, ApexSceneV2Check, ApexEditorCheck, ApexRuntimeAssetCheck, ApexRuntimeAnimCheck, ApexServicesCheck, ApexStreamCheck, ApexSimCheck, ApexNavCheck, ApexNetCheck, ApexMaterialCheck, ApexTerrainCheck, et le smoke test de ApexShowcase sans fenêtre).
+4. Mettre à jour la CI pour lancer le build Release et ctest sur Windows, Linux et macOS.
+5. Capturer ApexShowcase et l'éditeur (docs/), mettre à jour README (EN/FR au minimum), FAQ, llms.txt, baseline.txt et PLAN.md (critères cochés, écarts listés). Lancer l'audit final : ce qui marche, ce qui manque, ce qui est hors-périmètre, prochaines priorités.
+Vérification : cmake --build build -j 4 ; ctest --test-dir build --output-on-failure ; ./build/ApexShowcase.exe avec APEX_BENCH=200 ; captures relues.
+Critères : ApexShowcase joue et s'édite, CTest vert, docs cohérentes, limites chiffrées, aucun commit/push.
+Rapport : résultats complets, écarts, limites, prochaines étapes, aucun commit.
+```
+
+### 15.5 Risques et conditions d'arrêt
+
+| Risque | Probabilité | Impact | Parade |
+| --- | --- | --- | --- |
+| Dérive du périmètre (vouloir tout faire en même temps) | Haute | Haut | Un prompt à la fois, porte de sortie par phase, hors-périmètre écrit ci-dessus |
+| Limite de performance CPU | Moyenne | Haut | Mesurer, ajuster la résolution interne, garder le CPU comme référence et documenter les chiffres réels |
+| Parité CPU/GPU incomplète | Haute | Moyen | Même command buffer, images de référence CPU, test de capture sur chaque backend |
+| Complexité des outils artistes | Haute | Moyen | Outils ciblés et minimaux d'abord, tests headless dans les checkers, pas de remplacement de DCC |
+| Bug de streaming ou de mémoire | Moyenne | Haut | Comparaison avec chargement synchrone, budget résident, tests de longue durée |
+| Réseau non déterministe ou instable | Moyenne | Moyen | Module optionnel, transport mémoire pour les tests, boucle loopback, journalisation des pertes |
+| Harnais de test qui masque un échec | Moyenne | Haut | Un checker doit échouer quand on casse la règle ; ne jamais affaiblir une assertion pour faire passer le build |
+
+Conditions d'arrêt : un prompt s'arrête et se signale si (1) il exige une bibliothèque tierce au runtime, (2) il introduit une allocation par frame ou casse le déterminisme, (3) il casse un checker existant sans correctif dans le même lot, ou (4) il manque une cible mesurée sans documenter la limite réelle. Dans ces cas, on écrit le blocage, la mesure et l'option suivante dans le rapport, sans prétendre que la porte de sortie est franchie.
+
+---
+
+## 16. Bibliographie et sources
 
 Les sources suivantes ont été consultées pendant la préparation de ce plan. Elles servent de référence technique, pas de dépendance : ApexCore n'intègre aucune de ces bibliothèques.
 
