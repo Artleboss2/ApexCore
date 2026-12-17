@@ -129,3 +129,39 @@ maxResidentEntities <= World::kMaxEntities, 16 dependances par cellule,
 96 octets par chemin, 64 handles d'assets simultanes. Disque lent : le thread
 principal ne bloque jamais ; cellules vides/partielles ou missing, rechargement
 en echec conserve l'ancien contenu. Detail dans docs/streaming.md.
+
+8. Simulation deterministe 50 000 unites (17/12/2026)
+------------------------------------------------------
+Commande : cmake --build build --target ApexSimCheck -j 4
+Resultat : code de sortie 0, 0 avertissement, 0 erreur.
+Test     : ApexSimCheck.exe : "[sim check] OK: 43 checks passed" (code 0)
+
+Scenario : 50 000 unites (2 equipes x 25 000) reparties en 625 zones
+(grille 25 x 25), 40 unites par equipe et par zone, 64 machines/tourelles,
+projectiles, collisions de separation, ordres scriptes Move/Hold toutes les
+120 ticks, respawn apres 1,5 s. Pas fixe 1/60 s, 600 ticks chronometres
+(10 s simulees) + 16 ticks de chauffe, 4 executions completes.
+Etat final : 46 432 unites vivantes, 9 296 projectiles actifs, 637 163 tirs,
+620 529 impacts, 31 038 morts, 27 470 respawns, 292 ordres appliques.
+
+Determinisme : 1 thread x2 et 4 threads x2 donnent le meme etat bit a bit
+(hash 1f33bbd9c93f580b, bitIdentical vrai) ; 1 thread et 4 threads identiques.
+
+Temps par pas (ms, 600 pas chronometres) :
+  1 thread  : moyenne 7,410 | mediane 7,536 | pire 13,851 | min 5,074
+  4 threads : moyenne 4,303 | mediane 4,293 | pire 9,831  | min 3,148
+Cible <= 8 ms : tenue en moyenne et mediane a 1 et 4 threads ; pires pas
+au-dela par a-coups d'ordonnancement OS (1 thread 13,851 ms, 4 threads
+9,831 ms). Marge 1 thread faible, 4 threads ~3,7 ms laisses au rendu.
+
+Memoire : tableaux du monde 6 456 948 octets (6,16 Mio), pic de tas suivi
+6 455 788 octets (6,16 Mio), 0 octet restant apres shutdown().
+Allocations dans la boucle de pas : 0 (compteur global operator new, 1 et
+4 threads, 600 pas). 4 executions completes : 14,52 s mural.
+
+Limites : determinisme bit a bit verifie sur cette build/machine ; amas tres
+dense ou portees plus grandes peuvent depasser 8 ms ; collisions de separation
+simples sans iteration ni navigation ; projectiles ponctuels sans balayage
+continu ; machines statiques indestructibles ; capacites fixes (50 000 unites,
+65 536 projectiles, 128 machines, 4 096 ordres par tick). Detail dans
+docs/simulation.md.
