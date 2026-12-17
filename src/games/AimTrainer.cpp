@@ -52,8 +52,9 @@ struct Target {
     // Session time at which the target appeared, so the reaction is measured
     // from the target and not from the previous shot.
     apex::f32 appeared = 0.0f;
-    apex::u32 ball = apex::World::kInvalidEntity;
-    apex::u32 bullseye = apex::World::kInvalidEntity;
+    apex::Entity root;
+    apex::Entity ball;
+    apex::Entity bullseye;
 };
 
 class AimTrainer final : public apex::Game {
@@ -88,56 +89,147 @@ private:
     apex::u32 spawnCounter_ = 0;
 
     Target targets_[kTargetCount]{};
+    apex::physics::PhysicsWorld physics_;
+    apex::physics::BodyId targetBody_[kTargetCount]{};
 
-    // Weapon parts.
-    apex::u32 slide_ = apex::World::kInvalidEntity;
-    apex::u32 frame_ = apex::World::kInvalidEntity;
-    apex::u32 barrel_ = apex::World::kInvalidEntity;
-    apex::u32 grip_ = apex::World::kInvalidEntity;
-    apex::u32 guard_ = apex::World::kInvalidEntity;
-    apex::u32 magazine_ = apex::World::kInvalidEntity;
-    apex::u32 sight_ = apex::World::kInvalidEntity;
-    apex::u32 rearSight_ = apex::World::kInvalidEntity;
-    apex::u32 flash_ = apex::World::kInvalidEntity;
+    // Weapon prefab root and parts.
+    apex::scene::PrefabLibrary prefabs_;
+    apex::Entity weaponRoot_;
+    apex::Entity slide_;
+    apex::Entity frame_;
+    apex::Entity barrel_;
+    apex::Entity grip_;
+    apex::Entity guard_;
+    apex::Entity magazine_;
+    apex::Entity sight_;
+    apex::Entity rearSight_;
+    apex::Entity flash_;
 
     char status_[96]{};
 };
+
+void buildAimPrefabs(apex::scene::PrefabLibrary &lib) noexcept
+{
+    using namespace apex;
+    using namespace apex::scene;
+
+    auto node = [](PrefabNode &n, const char *name, i32 parent) {
+        std::snprintf(n.name, sizeof(n.name), "%s", name);
+        n.parent = parent;
+        n.hasRender = true;
+        n.hasCollider = false;
+        n.transform = TransformComponent{};
+        n.render = RenderComponent{};
+        n.render.roughness = renderer::materialRoughness(renderer::TextureId::White);
+        n.render.metallic = renderer::materialMetallic(renderer::TextureId::White);
+    };
+    auto material = [](PrefabNode &n, Texture texture, Vec3 color) {
+        n.render.texture = texture;
+        n.render.color = packColor(color);
+        n.render.roughness = renderer::materialRoughness(texture);
+        n.render.metallic = renderer::materialMetallic(texture);
+    };
+
+    Prefab weapon{};
+    std::snprintf(weapon.name, sizeof(weapon.name), "%s", "weapon");
+    weapon.nodeCount = 10;
+    node(weapon.nodes[0], "weapon", -1);
+    weapon.nodes[0].hasRender = false;
+
+    node(weapon.nodes[1], "slide", 0);
+    weapon.nodes[1].render.mesh = Mesh::Box;
+    material(weapon.nodes[1], Texture::Metal, Vec3(0.30f, 0.32f, 0.36f));
+    weapon.nodes[1].transform.position = Vec3(0.0f, 0.090f, -0.145f);
+    weapon.nodes[1].transform.scale = Vec3(0.032f, 0.040f, 0.20f);
+
+    node(weapon.nodes[2], "frame", 0);
+    weapon.nodes[2].render.mesh = Mesh::Box;
+    material(weapon.nodes[2], Texture::Metal, Vec3(0.16f, 0.17f, 0.19f));
+    weapon.nodes[2].transform.position = Vec3(0.0f, 0.055f, -0.130f);
+    weapon.nodes[2].transform.scale = Vec3(0.028f, 0.030f, 0.165f);
+
+    node(weapon.nodes[3], "barrel", 0);
+    weapon.nodes[3].render.mesh = Mesh::Box;
+    material(weapon.nodes[3], Texture::Metal, Vec3(0.05f, 0.05f, 0.06f));
+    weapon.nodes[3].transform.position = Vec3(0.0f, 0.090f, -0.246f);
+    weapon.nodes[3].transform.scale = Vec3(0.014f, 0.014f, 0.012f);
+
+    node(weapon.nodes[4], "grip", 0);
+    weapon.nodes[4].render.mesh = Mesh::Box;
+    material(weapon.nodes[4], Texture::Wood, Vec3(0.26f, 0.17f, 0.11f));
+    weapon.nodes[4].transform.position = Vec3(0.0f, -0.005f, -0.055f);
+    weapon.nodes[4].transform.scale = Vec3(0.030f, 0.105f, 0.050f);
+    weapon.nodes[4].transform.rotation.x = 0.30f;
+
+    node(weapon.nodes[5], "guard", 0);
+    weapon.nodes[5].render.mesh = Mesh::Box;
+    material(weapon.nodes[5], Texture::Metal, Vec3(0.14f, 0.15f, 0.17f));
+    weapon.nodes[5].transform.position = Vec3(0.0f, 0.028f, -0.115f);
+    weapon.nodes[5].transform.scale = Vec3(0.024f, 0.008f, 0.050f);
+
+    node(weapon.nodes[6], "magazine", 0);
+    weapon.nodes[6].render.mesh = Mesh::Box;
+    material(weapon.nodes[6], Texture::Metal, Vec3(0.12f, 0.13f, 0.15f));
+    weapon.nodes[6].transform.position = Vec3(0.0f, -0.055f, -0.070f);
+    weapon.nodes[6].transform.scale = Vec3(0.032f, 0.010f, 0.052f);
+    weapon.nodes[6].transform.rotation.x = 0.30f;
+
+    node(weapon.nodes[7], "sight", 0);
+    weapon.nodes[7].render.mesh = Mesh::Box;
+    material(weapon.nodes[7], Texture::White, Vec3(0.85f, 0.75f, 0.30f));
+    weapon.nodes[7].transform.position = Vec3(0.0f, 0.115f, -0.225f);
+    weapon.nodes[7].transform.scale = Vec3(0.008f, 0.010f, 0.010f);
+
+    node(weapon.nodes[8], "rearSight", 0);
+    weapon.nodes[8].render.mesh = Mesh::Box;
+    material(weapon.nodes[8], Texture::Metal, Vec3(0.20f, 0.21f, 0.24f));
+    weapon.nodes[8].transform.position = Vec3(0.0f, 0.115f, -0.055f);
+    weapon.nodes[8].transform.scale = Vec3(0.026f, 0.010f, 0.012f);
+
+    node(weapon.nodes[9], "flash", 0);
+    weapon.nodes[9].render.mesh = Mesh::Box;
+    material(weapon.nodes[9], Texture::White, Vec3(1.0f, 0.85f, 0.35f));
+    weapon.nodes[9].transform.position = Vec3(0.0f, 0.090f, -0.30f);
+    weapon.nodes[9].transform.scale = Vec3(0.0f);
+    (void)lib.add(weapon);
+
+    Prefab target{};
+    std::snprintf(target.name, sizeof(target.name), "%s", "target");
+    target.nodeCount = 3;
+    node(target.nodes[0], "target", -1);
+    target.nodes[0].hasRender = false;
+    node(target.nodes[1], "ball", 0);
+    target.nodes[1].render.mesh = Mesh::Sphere;
+    material(target.nodes[1], Texture::White, Vec3(0.88f, 0.16f, 0.13f));
+    node(target.nodes[2], "bullseye", 0);
+    target.nodes[2].render.mesh = Mesh::Sphere;
+    material(target.nodes[2], Texture::White, Vec3(0.96f, 0.95f, 0.90f));
+    target.nodes[2].transform.scale = Vec3(0.9f);
+    (void)lib.add(target);
+}
 
 void AimTrainer::spawnWeapon(apex::Engine &engine) noexcept
 {
     apex::World &world = engine.world();
 
-    auto part = [&](apex::Mesh mesh, apex::Vec3 position, apex::Vec3 size,
-                    apex::Vec3 color, apex::Texture texture) -> apex::u32 {
-        const apex::u32 index = world.spawn(mesh, position, size);
-        world.setColor(index, color);
-        world.setTexture(index, texture);
-        return index;
-    };
-
     // Proportions of a service pistol, from photographs: the slide is the outer
     // body and covers the barrel (the muzzle is flush, not 10 cm proud), the
     // frame under it carries the trigger guard, the grip leans back 20 degrees
-    // and ends on a magazine floor plate.
-    slide_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.032f, 0.040f, 0.20f),
-                  apex::Vec3(0.30f, 0.32f, 0.36f), apex::Texture::Metal);
-    frame_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.028f, 0.030f, 0.165f),
-                  apex::Vec3(0.16f, 0.17f, 0.19f), apex::Texture::Metal);
-    barrel_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.014f, 0.014f, 0.012f),
-                   apex::Vec3(0.05f, 0.05f, 0.06f), apex::Texture::Metal);
-    grip_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.030f, 0.105f, 0.050f),
-                 apex::Vec3(0.26f, 0.17f, 0.11f), apex::Texture::Wood);
-    guard_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.024f, 0.008f, 0.050f),
-                  apex::Vec3(0.14f, 0.15f, 0.17f), apex::Texture::Metal);
-    magazine_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.032f, 0.010f, 0.052f),
-                     apex::Vec3(0.12f, 0.13f, 0.15f), apex::Texture::Metal);
-    sight_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.008f, 0.010f, 0.010f),
-                  apex::Vec3(0.85f, 0.75f, 0.30f), apex::Texture::White);
-    rearSight_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.026f, 0.010f, 0.012f),
-                      apex::Vec3(0.20f, 0.21f, 0.24f), apex::Texture::Metal);
-    flash_ = part(apex::Mesh::Box, kEye, apex::Vec3(0.0f),
-                  apex::Vec3(1.0f, 0.85f, 0.35f), apex::Texture::White);
-
+    // and ends on a magazine floor plate. All parts are children of one prefab
+    // root, so the view rotation moves the whole weapon in one place.
+    apex::Entity nodes[10]{};
+    weaponRoot_ = prefabs_.instantiate(world, "weapon", apex::Entity::invalid(), nullptr, 0u,
+                                       nodes, 10u);
+    slide_ = nodes[1];
+    frame_ = nodes[2];
+    barrel_ = nodes[3];
+    grip_ = nodes[4];
+    guard_ = nodes[5];
+    magazine_ = nodes[6];
+    sight_ = nodes[7];
+    rearSight_ = nodes[8];
+    flash_ = nodes[9];
+    world.setPosition(weaponRoot_, kEye);
 }
 
 void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
@@ -165,55 +257,25 @@ void AimTrainer::updateWeapon(apex::Engine &engine, const Basis &basis) noexcept
     const apex::f32 phase = slideTimer_ / kSlideSeconds;
     const apex::f32 slideOffset = -kSlideTravel * std::sin(phase * apex::kPi);
 
+    // The root carries the view position and orientation; every part keeps its
+    // local offset from the prefab.
+    world.setPosition(weaponRoot_, root);
+    world.setRotationY(weaponRoot_, look_.yaw);
+    world.setRotationX(weaponRoot_, look_.pitch);
+
     // Slide: 20 cm long, its bottom on the frame, its top 11 cm above the root.
-    world.setPosition(slide_, root + basis.forward * (0.145f + slideOffset) +
-                                  basis.up * 0.090f);
-    world.setRotationY(slide_, look_.yaw);
-    world.setRotationX(slide_, look_.pitch);
-
-    // Frame under the slide: it carries the trigger guard and the grip.
-    world.setPosition(frame_, root + basis.forward * 0.130f + basis.up * 0.055f);
-    world.setRotationY(frame_, look_.yaw);
-    world.setRotationX(frame_, look_.pitch);
-
-    // Muzzle: flush with the front face of the slide, not 10 cm proud.
-    world.setPosition(barrel_, root + basis.forward * 0.246f + basis.up * 0.090f);
-    world.setRotationY(barrel_, look_.yaw);
-    world.setRotationX(barrel_, look_.pitch);
-
-    // The grip starts inside the frame and leans back 20 degrees.
-    world.setPosition(grip_, root + basis.forward * 0.055f - basis.up * 0.005f);
-    world.setRotationY(grip_, look_.yaw);
-    world.setRotationX(grip_, look_.pitch + 0.30f);
-
-    // Trigger guard, under the front of the frame.
-    world.setPosition(guard_, root + basis.forward * 0.115f + basis.up * 0.028f);
-    world.setRotationY(guard_, look_.yaw);
-    world.setRotationX(guard_, look_.pitch);
-
-    // Magazine floor plate, on the bottom face of the grip. The grip leans back
-    // 20 degrees, so the plate sits 1.5 cm forward of the grip centre.
-    world.setPosition(magazine_, root + basis.forward * 0.070f - basis.up * 0.055f);
-    world.setRotationY(magazine_, look_.yaw);
-    world.setRotationX(magazine_, look_.pitch + 0.30f);
+    world.setPosition(slide_, apex::Vec3(0.0f, 0.090f, -(0.145f + slideOffset)));
 
     // Front and rear sights, both on the slide, so they move with it.
-    world.setPosition(sight_, root + basis.forward * (0.225f + slideOffset) +
-                                  basis.up * 0.115f);
-    world.setRotationY(sight_, look_.yaw);
-    world.setRotationX(sight_, look_.pitch);
-
-    world.setPosition(rearSight_, root + basis.forward * (0.055f + slideOffset) +
-                                      basis.up * 0.115f);
-    world.setRotationY(rearSight_, look_.yaw);
-    world.setRotationX(rearSight_, look_.pitch);
+    world.setPosition(sight_, apex::Vec3(0.0f, 0.115f, -(0.225f + slideOffset)));
+    world.setPosition(rearSight_, apex::Vec3(0.0f, 0.115f, -(0.055f + slideOffset)));
 
     // Muzzle flash: the box is scaled up for a few frames after a shot.
     if (flashTimer_ > 0.0f) {
         flashTimer_ -= engine.frameMs() * 0.001f;
-        world.setPosition(flash_, root + basis.forward * 0.30f + basis.up * 0.090f);
+        world.setPosition(flash_, apex::Vec3(0.0f, 0.090f, -0.30f));
         world.setScale(flash_, apex::Vec3(0.16f));
-        world.setRotationY(flash_, look_.yaw + flashTimer_ * 40.0f);
+        world.setRotationY(flash_, flashTimer_ * 40.0f);
     } else {
         world.setScale(flash_, apex::Vec3(0.0f));
     }
@@ -234,26 +296,41 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
                                           0.55f, 1.0f);
     target.radius = (0.45f + 0.40f * apex::hash01(seed, 4u)) * shrink;
 
+    // Physics target: a static sphere used by the shot raycast.
+    if (targetBody_[index] != apex::physics::kInvalidBody) {
+        physics_.removeBody(targetBody_[index]);
+        targetBody_[index] = apex::physics::kInvalidBody;
+    }
+    {
+        apex::physics::BodyDesc desc;
+        desc.type = apex::physics::BodyType::Static;
+        desc.shape = apex::physics::Shape::sphere(target.radius);
+        desc.position = target.position;
+        desc.friction = 0.5f;
+        targetBody_[index] = physics_.addBody(desc);
+    }
+
     const apex::Vec3 bullseyePosition = target.position + apex::Vec3(0.0f, 0.0f,
                                                                      target.radius * 0.72f);
 
     apex::World &world = engine.world();
-    if (target.ball == apex::World::kInvalidEntity) {
-        target.ball = world.spawn(apex::Mesh::Sphere, target.position,
-                                  apex::Vec3(target.radius * 2.0f));
-        world.setTexture(target.ball, apex::Texture::White);
-        world.setColor(target.ball, apex::Vec3(0.88f, 0.16f, 0.13f));
-
-        target.bullseye = world.spawn(apex::Mesh::Sphere, bullseyePosition,
-                                      apex::Vec3(target.radius * 0.9f));
-        world.setTexture(target.bullseye, apex::Texture::White);
-        world.setColor(target.bullseye, apex::Vec3(0.96f, 0.95f, 0.90f));
+    if (!target.root.valid()) {
+        apex::scene::PrefabOverride ov;
+        ov.node = 0;
+        ov.fields = apex::scene::kOverridePosition;
+        ov.transform.position = target.position;
+        apex::Entity nodes[3]{};
+        target.root = prefabs_.instantiate(world, "target", apex::Entity::invalid(), &ov, 1u,
+                                           nodes, 3u);
+        target.ball = nodes[1];
+        target.bullseye = nodes[2];
     } else {
-        world.setPosition(target.ball, target.position);
-        world.setScale(target.ball, apex::Vec3(target.radius * 2.0f));
-        world.setPosition(target.bullseye, bullseyePosition);
-        world.setScale(target.bullseye, apex::Vec3(target.radius * 0.9f));
+        world.setPosition(target.root, target.position);
     }
+    world.setScale(target.ball, apex::Vec3(target.radius * 2.0f));
+    world.setPosition(target.bullseye, apex::Vec3(0.0f, 0.0f, target.radius * 0.72f));
+    world.setScale(target.bullseye, apex::Vec3(target.radius * 0.9f));
+    (void)bullseyePosition;
 }
 
 void AimTrainer::restart(apex::Engine &engine) noexcept
@@ -298,20 +375,42 @@ void AimTrainer::onStart(apex::Engine &engine) noexcept
     engine.setMouseCaptured(true);
 
     apex::World &world = engine.world();
+    prefabs_.clear();
+    buildAimPrefabs(prefabs_);
+
+    // Physics: static range colliders and one static sphere per target. Shots
+    // use PhysicsWorld::raycast instead of an angular test.
+    apex::physics::PhysicsConfig physicsConfig;
+    physicsConfig.gravity = apex::Vec3(0.0f, 0.0f, 0.0f);
+    (void)physics_.init(physicsConfig);
+    auto addStaticBox = [&](apex::Vec3 halfExtents, apex::Vec3 position) {
+        apex::physics::BodyDesc desc;
+        desc.type = apex::physics::BodyType::Static;
+        desc.shape = apex::physics::Shape::box(halfExtents);
+        desc.position = position;
+        desc.friction = 0.8f;
+        (void)physics_.addBody(desc);
+    };
+    addStaticBox(apex::Vec3(35.0f, 0.5f, 35.0f), apex::Vec3(0.0f, -0.5f, -12.0f));
+    addStaticBox(apex::Vec3(23.0f, 6.0f, 0.4f), apex::Vec3(0.0f, 6.0f, -36.0f));
+    addStaticBox(apex::Vec3(0.4f, 4.0f, 23.0f), apex::Vec3(-22.0f, 4.0f, -14.0f));
+    addStaticBox(apex::Vec3(0.4f, 4.0f, 23.0f), apex::Vec3(22.0f, 4.0f, -14.0f));
 
     // Range: asphalt floor, brick back wall, concrete side walls.
-    const apex::u32 floor = world.spawn(apex::Mesh::Quad, apex::Vec3(0.0f, 0.0f, -12.0f),
-                                        apex::Vec3(70.0f, 1.0f, 70.0f));
+    const apex::Entity floor = world.spawnEntity(apex::Mesh::Quad,
+                                                 apex::Vec3(0.0f, 0.0f, -12.0f),
+                                                 apex::Vec3(70.0f, 1.0f, 70.0f));
     world.setTexture(floor, apex::Texture::Asphalt);
     world.setColor(floor, apex::Vec3(0.85f, 0.85f, 0.88f));
 
-    const apex::u32 backWall = world.spawn(apex::Mesh::Box, apex::Vec3(0.0f, 6.0f, -36.0f),
-                                           apex::Vec3(46.0f, 12.0f, 0.8f));
+    const apex::Entity backWall = world.spawnEntity(apex::Mesh::Box,
+                                                    apex::Vec3(0.0f, 6.0f, -36.0f),
+                                                    apex::Vec3(46.0f, 12.0f, 0.8f));
     world.setTexture(backWall, apex::Texture::Brick);
     world.setColor(backWall, apex::Vec3(0.95f, 0.90f, 0.85f));
 
     for (int side = -1; side <= 1; side += 2) {
-        const apex::u32 wall = world.spawn(
+        const apex::Entity wall = world.spawnEntity(
             apex::Mesh::Box, apex::Vec3(static_cast<apex::f32>(side) * 22.0f, 4.0f, -14.0f),
             apex::Vec3(0.8f, 8.0f, 46.0f));
         world.setTexture(wall, apex::Texture::Metal);
@@ -320,6 +419,7 @@ void AimTrainer::onStart(apex::Engine &engine) noexcept
 
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
         targets_[i] = Target{};
+        targetBody_[i] = apex::physics::kInvalidBody;
         placeTarget(engine, i);
     }
 
@@ -359,20 +459,14 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 
     if (!justGrabbed && clicked) {
         ++shots_;
-        apex::f32 bestDistance = 1.0e30f;
         apex::u32 bestIndex = kTargetCount;
-
-        for (apex::u32 i = 0; i < kTargetCount; ++i) {
-            const apex::Vec3 toTarget = targets_[i].position - kEye;
-            const apex::f32 distance = apex::length(toTarget);
-            if (distance < 0.5f) {
-                continue;
-            }
-            const apex::f32 cosAngle = apex::dot(toTarget / distance, basis.forward);
-            const apex::f32 angularRadius = std::atan(targets_[i].radius / distance);
-            if (cosAngle > std::cos(angularRadius) && distance < bestDistance) {
-                bestDistance = distance;
-                bestIndex = i;
+        apex::physics::RaycastHit hit;
+        if (physics_.raycast(kEye, basis.forward, 100.0f, hit)) {
+            for (apex::u32 i = 0; i < kTargetCount; ++i) {
+                if (targetBody_[i] == hit.body) {
+                    bestIndex = i;
+                    break;
+                }
             }
         }
 
