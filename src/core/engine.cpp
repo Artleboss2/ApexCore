@@ -146,6 +146,7 @@ struct Engine::Impl {
 
     platform::Window window;
     renderer::Geometry geometry;
+    assets::RuntimeAssets runtimeAssets;
     renderer::Renderer renderer;
     // Tessellated Bezier patches, cached across frames.
     renderer::PatchScene patches;
@@ -384,6 +385,7 @@ bool Engine::init(const Config &config) noexcept
         delete impl;
         return false;
     }
+    impl->runtimeAssets.attachGeometry(impl->geometry);
 
     impl->atlas = renderer::buildTextureAtlas(impl->arena);
     if (impl->atlas == nullptr) {
@@ -527,6 +529,7 @@ void Engine::shutdown() noexcept
         impl_->gpu->destroy();
     }
     impl_->gpuActive = false;
+    impl_->runtimeAssets.shutdown();
     impl_->audioSystem.shutdown();
     impl_->window.destroy();
     delete impl_;
@@ -570,10 +573,12 @@ bool Engine::run(Game &game) noexcept
             game.onFixedUpdate(*this, engine.timestep.stepSeconds());
         }
 
+        const f32 alpha = engine.timestep.alpha();
+        game.onFrame(*this, engine.timestep.frameSeconds(), alpha);
+
         // ---- Frame: build the command buffer, then execute it.
         const auto profileStart = std::chrono::steady_clock::now();
         engine.renderer.begin(engine.clearColor);
-        const f32 alpha = engine.timestep.alpha();
         const Mat4 viewProjection = engine.camera.viewProjection();
         engine.world.updateRenderTransforms(alpha);
         const u32 count = engine.world.count();
@@ -596,6 +601,44 @@ bool Engine::run(Game &game) noexcept
             const f32 extent = std::fmax(sx, std::fmax(sy, sz));
             const f32 meters = renderer::textureMeters(engine.world.textureAt(i));
             const f32 repeat = extent > 0.0f ? extent / meters : 1.0f;
+            u32 assetToken = engine.world.assetTokenAt(i);
+            const char *assetPath = engine.world.assetPathAt(i);
+            if (assetToken == 0u && assetPath[0] != '\0') {
+                assets::AssetError assetError;
+                const assets::RuntimeModelHandle loaded =
+                    engine.runtimeAssets.loadModel(assetPath, &assetError);
+                if (loaded.valid()) {
+                    assetToken = loaded.token();
+                    engine.world.setAssetTokenRaw(engine.world.entityAt(i), assetToken);
+                } else {
+                    static bool assetErrorReported = false;
+                    if (!assetErrorReported) {
+                        assetErrorReported = true;
+                        std::fprintf(stderr, "[Renderbud] asset '%s': %s\n", assetPath,
+                                     assetError.message);
+                    }
+                }
+            }
+            if (assetToken != 0u) {
+                const u32 partCount = engine.runtimeAssets.partCountForToken(assetToken);
+                for (u32 p = 0u; p < partCount; ++p) {
+                    const assets::RuntimeDrawPart *part =
+                        engine.runtimeAssets.partAt(assetToken, p);
+                    if (part == nullptr) {
+                        continue;
+                    }
+                    const renderer::Material material{part->roughness, part->metallic,
+                                                      part->emissive};
+                    engine.renderer.drawImported(
+                        part->firstVertex, part->firstIndex, part->indexCount, part->texture,
+                        packColor(part->baseColor), model, viewProjection, material,
+                        part->doubleSided);
+                }
+                continue;
+            }
+            if (assetPath[0] != '\0') {
+                continue;
+            }
             const renderer::Material material{engine.world.roughnessAt(i),
                                               engine.world.metallicAt(i),
                                               engine.world.emissiveAt(i)};
@@ -614,6 +657,13 @@ bool Engine::run(Game &game) noexcept
         renderer::LightBuffer lightBuffer;
         engine.world.buildLightBuffer(engine.camera.position(), lightBuffer);
         bool rendered = false;
+        if (engine.gpuActive && engine.runtimeAssets.hasRenderableAssets()) {
+            std::printf("[Renderbud] runtime assets: CPU rasterizer path active\n");
+            engine.gpuActive = false;
+            if (engine.gpu->destroy != nullptr) {
+                engine.gpu->destroy();
+            }
+        }
         if (engine.gpuActive) {
             backend::GpuFrame frame{};
             frame.commands = engine.renderer.commands();
@@ -645,7 +695,8 @@ bool Engine::run(Game &game) noexcept
         if (!rendered) {
             engine.raster.execute(engine.renderer.commands(), engine.renderer.commandCount(),
                                   engine.target, engine.geometry, engine.linearAtlas, lightBuffer,
-                                  engine.clearColor, engine.camera.viewInfo());
+                                  engine.clearColor, engine.camera.viewInfo(),
+                                  engine.runtimeAssets.textureTable());
         }
         const auto profileRasterEnd = std::chrono::steady_clock::now();
 
@@ -853,6 +904,44 @@ Camera &Engine::camera() noexcept
 renderer::PatchScene &Engine::patches() noexcept
 {
     return impl_->patches;
+}
+
+assets::RuntimeAssets &Engine::assets() noexcept
+{
+    return impl_->runtimeAssets;
+}
+
+Entity Engine::spawnModel(const char *path, Vec3 position, Vec3 scale,
+                          assets::AssetError *error) noexcept
+{
+    if (impl_ == nullptr) {
+        return Entity::invalid();
+    }
+    const assets::RuntimeModelHandle handle =
+        impl_->runtimeAssets.loadModel(path, error);
+    if (!handle.valid()) {
+        return Entity::invalid();
+    }
+    const Entity entity =
+        impl_->world.spawnModelAsset(path, handle.token(), position, scale);
+    if (!entity.valid()) {
+        (void)impl_->runtimeAssets.releaseModel(handle);
+    }
+    return entity;
+}
+
+Entity Engine::spawnModel(assets::RuntimeModelHandle handle, Vec3 position,
+                          Vec3 scale) noexcept
+{
+    if (impl_ == nullptr || !impl_->runtimeAssets.addRefModel(handle)) {
+        return Entity::invalid();
+    }
+    const Entity entity = impl_->world.spawnModelAsset(
+        impl_->runtimeAssets.modelPath(handle), handle.token(), position, scale);
+    if (!entity.valid()) {
+        (void)impl_->runtimeAssets.releaseModel(handle);
+    }
+    return entity;
 }
 
 void Engine::setClearColor(Vec3 rgb) noexcept
