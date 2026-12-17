@@ -2,10 +2,13 @@
 // counts, anti-tunneling, constraints, character controller, raycasts, triggers,
 // static mesh and grid/BVH broadphase parity.
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <vector>
 
+#include "animation/ragdoll.h"
+#include "animation/skeleton.h"
 #include "physics/character.h"
 #include "physics/physics_world.h"
 
@@ -13,6 +16,7 @@ namespace {
 
 using namespace apex;
 using namespace apex::physics;
+using namespace apex::animation;
 
 u32 gFailures = 0;
 u32 gChecks = 0;
@@ -555,6 +559,438 @@ void testTriggers() noexcept
     check(exit, "trigger exit event");
 }
 
+Shape makeCompoundShape() noexcept
+{
+    std::vector<CompoundPart> parts;
+    CompoundPart left;
+    left.type = ShapeType::Box;
+    left.boxHalfExtents = Vec3(0.5f, 0.5f, 0.5f);
+    left.localPosition = Vec3(-0.5f, 0.0f, 0.0f);
+    CompoundPart right = left;
+    right.localPosition = Vec3(0.5f, 0.0f, 0.0f);
+    parts.push_back(left);
+    parts.push_back(right);
+    return Shape::compound(parts);
+}
+
+void testCompound() noexcept
+{
+    const Shape compound = makeCompoundShape();
+    check(compound.type == ShapeType::Compound && compound.parts.size() == 2u,
+          "compound shape has parts");
+    check(near(compound.localAabb.min.x, -1.0f, 0.001f) &&
+              near(compound.localAabb.max.x, 1.0f, 0.001f) &&
+              near(compound.localAabb.max.y, 0.5f, 0.001f),
+          "compound local AABB covers parts");
+    const Aabb worldBox = compound.worldAabb(Vec3(10.0f, 0.0f, 0.0f), Quat(0.0f, 0.0f, 0.0f, 1.0f));
+    check(near(worldBox.min.x, 9.0f, 0.001f) && near(worldBox.max.x, 11.0f, 0.001f) &&
+              near(worldBox.min.y, -0.5f, 0.001f),
+          "compound world AABB");
+    f32 mass = 0.0f;
+    Vec3 inertia(0.0f, 0.0f, 0.0f);
+    compound.massProperties(1.0f, mass, inertia);
+    check(near(mass, 2.0f, 0.001f), "compound mass sums parts");
+    check(inertia.x > 0.0f && inertia.y > inertia.x && near(inertia.y, inertia.z, 0.001f),
+          "compound inertia includes parallel axis");
+
+    PhysicsWorld probe;
+    PhysicsConfig probeConfig;
+    probeConfig.gravity = Vec3(0.0f, 0.0f, 0.0f);
+    (void)probe.init(probeConfig);
+    BodyDesc staticCompound;
+    staticCompound.type = BodyType::Static;
+    staticCompound.shape = compound;
+    staticCompound.position = Vec3(0.0f, 0.0f, 0.0f);
+    const BodyId compoundId = probe.addBody(staticCompound);
+    check(compoundId != kInvalidBody, "compound body accepted");
+    RaycastHit hit;
+    check(probe.raycast(Vec3(-5.0f, 0.0f, 0.0f), Vec3(1.0f, 0.0f, 0.0f), 10.0f, hit),
+          "compound raycast hits");
+    check(hit.body == compoundId && near(hit.distance, 4.0f, 0.01f) && hit.normal.x < -0.9f,
+          "compound raycast distance and normal");
+    check(probe.raycast(Vec3(0.0f, 5.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f), 10.0f, hit) &&
+              near(hit.distance, 4.5f, 0.01f) && hit.normal.y > 0.9f,
+          "compound top raycast");
+    std::vector<BodyId> overlaps;
+    check(probe.overlapSphere(Vec3(0.9f, 0.0f, 0.0f), 0.2f, overlaps) && overlaps.size() == 1u &&
+              overlaps[0] == compoundId,
+          "compound overlap sphere hits sub-shape");
+    check(!probe.overlapSphere(Vec3(0.0f, 1.0f, 0.0f), 0.2f, overlaps),
+          "compound overlap sphere misses");
+    check(probe.overlapBox(Vec3(-0.9f, 0.0f, 0.0f), Vec3(0.2f), Quat(0.0f, 0.0f, 0.0f, 1.0f),
+                           overlaps) &&
+              overlaps.size() == 1u,
+          "compound overlap box");
+
+    PhysicsWorld world;
+    (void)world.init();
+    (void)world.addBody(staticBox(Vec3(10.0f, 0.5f, 10.0f), Vec3(0.0f, -0.5f, 0.0f)));
+    BodyDesc dynamicCompound;
+    dynamicCompound.type = BodyType::Dynamic;
+    dynamicCompound.shape = compound;
+    dynamicCompound.position = Vec3(0.0f, 2.0f, 0.0f);
+    dynamicCompound.density = 1.0f;
+    dynamicCompound.friction = 0.7f;
+    const BodyId falling = world.addBody(dynamicCompound);
+    u32 totalContacts = 0u;
+    u32 maxContacts = 0u;
+    for (int i = 0; i < 300; ++i) {
+        world.step(1.0f / 60.0f);
+        const u32 count = static_cast<u32>(world.contacts().size());
+        totalContacts += count;
+        maxContacts = count > maxContacts ? count : maxContacts;
+    }
+    const Body *body = world.body(falling);
+    check(body != nullptr, "compound drop body exists");
+    if (body != nullptr) {
+        check(near(body->position.y, 0.5f, 0.12f), "compound rests on ground");
+        check(length(body->linearVelocity) < 0.25f, "compound settles");
+        check(body->rotation.w > 0.97f, "compound stays level");
+    }
+    check(totalContacts > 0u && maxContacts >= 2u, "compound produces sub-shape contacts");
+    std::printf("[physics check] compound drop: contacts=%u peak=%u\n",
+                static_cast<unsigned>(totalContacts), static_cast<unsigned>(maxContacts));
+}
+
+Skeleton makeRagdollSkeleton(f32 rootY) noexcept
+{
+    Skeleton skeleton;
+    auto addJoint = [&](const char *name, i32 parent, Vec3 translation) {
+        Joint joint;
+        std::snprintf(joint.name, sizeof(joint.name), "%s", name);
+        joint.parent = parent;
+        joint.bindTranslation = translation;
+        joint.bindRotation = Quat(0.0f, 0.0f, 0.0f, 1.0f);
+        joint.bindScale = Vec3(1.0f, 1.0f, 1.0f);
+        skeleton.joints.push_back(joint);
+    };
+    addJoint("pelvis", -1, Vec3(0.0f, rootY, 0.0f));
+    addJoint("spine", 0, Vec3(0.0f, 0.45f, 0.0f));
+    addJoint("chest", 1, Vec3(0.0f, 0.45f, 0.0f));
+    addJoint("head", 2, Vec3(0.0f, 0.42f, 0.0f));
+    addJoint("arm_l", 2, Vec3(-0.38f, 0.08f, 0.0f));
+    addJoint("arm_r", 2, Vec3(0.38f, 0.08f, 0.0f));
+    addJoint("leg_l", 0, Vec3(-0.22f, -0.55f, 0.0f));
+    addJoint("leg_r", 0, Vec3(0.22f, -0.55f, 0.0f));
+    return skeleton;
+}
+
+void testRagdoll() noexcept
+{
+    PhysicsWorld world;
+    (void)world.init();
+    world.reserve(96u);
+    (void)world.addBody(staticBox(Vec3(10.0f, 0.5f, 10.0f), Vec3(0.0f, -0.5f, 0.0f)));
+    const Skeleton skeleton = makeRagdollSkeleton(1.2f);
+    apex::animation::RagdollConfig config;
+    config.density = 10.0f;
+    config.friction = 0.7f;
+    config.linearDamping = 0.2f;
+    config.angularDamping = 0.3f;
+    const apex::animation::Ragdoll ragdoll =
+        apex::animation::buildRagdoll(world, skeleton, Mat4::identity(), config);
+    check(ragdoll.valid(), "ragdoll valid");
+    check(ragdoll.boneBodies.size() == skeleton.joints.size(), "ragdoll body per bone");
+    check(ragdoll.jointConstraints.size() == skeleton.joints.size(),
+          "ragdoll constraint array per joint");
+    check(ragdoll.jointConstraints[0] == kInvalidConstraint, "ragdoll root has no constraint");
+    u32 validConstraints = 0u;
+    for (usize i = 1u; i < ragdoll.jointConstraints.size(); ++i) {
+        if (ragdoll.jointConstraints[i] != kInvalidConstraint &&
+            world.constraint(ragdoll.jointConstraints[i]) != nullptr) {
+            ++validConstraints;
+        }
+    }
+    check(validConstraints == skeleton.jointCount() - 1u,
+          "ragdoll one constraint per articulation");
+    check(ragdoll.bodyForBone(0u) != kInvalidBody &&
+              ragdoll.bodyForBone(0u) == ragdoll.boneBodies[0],
+          "ragdoll bone to body mapping");
+    check(ragdoll.bodyForBone(99u) == kInvalidBody, "ragdoll mapping bounds");
+    const Body *rootBody = world.body(ragdoll.bodyForBone(0u));
+    check(rootBody != nullptr && near(rootBody->position.y, 1.2f, 0.001f),
+          "ragdoll root at bind position");
+    apex::animation::Pose pose;
+    check(apex::animation::readRagdollPose(world, skeleton, ragdoll, pose) &&
+              pose.joints.size() == skeleton.joints.size(),
+          "ragdoll initial pose readable");
+    if (pose.joints.size() == skeleton.joints.size()) {
+        check(near(pose.joints[1u].translation.y, 0.45f, 0.01f), "ragdoll local pose bind offset");
+    }
+
+    const BodyId chest = ragdoll.bodyForBone(2u);
+    const Body *chestBefore = world.body(chest);
+    const Vec3 chestStart = chestBefore != nullptr ? chestBefore->position : Vec3(0.0f);
+    const Vec3 impulse(0.8f, 0.3f, 0.0f);
+    check(apex::animation::applyRagdollImpulse(world, ragdoll, 2u, impulse, chestStart),
+          "ragdoll impulse applied");
+    const Body *chestAfter = world.body(chest);
+    check(chestAfter != nullptr && length(chestAfter->linearVelocity) > 0.1f,
+          "ragdoll impulse changes velocity");
+    u32 totalContacts = 0u;
+    for (int i = 0; i < 360; ++i) {
+        world.step(1.0f / 60.0f);
+        totalContacts += static_cast<u32>(world.contacts().size());
+    }
+    bool allAlive = true;
+    bool allOnGround = true;
+    f32 maxSpeed = 0.0f;
+    for (BodyId id : ragdoll.boneBodies) {
+        const Body *body = world.body(id);
+        if (body == nullptr) {
+            allAlive = false;
+            continue;
+        }
+        maxSpeed = std::fmax(maxSpeed, length(body->linearVelocity));
+        if (body->position.y < 0.02f || body->position.y > 2.0f) {
+            allOnGround = false;
+        }
+    }
+    check(allAlive, "ragdoll bodies stay alive");
+    check(allOnGround, "ragdoll settled above ground");
+    check(maxSpeed < 1.5f, "ragdoll velocities bounded");
+    check(world.body(ragdoll.bodyForBone(0u)) != nullptr &&
+              world.body(ragdoll.bodyForBone(2u)) != nullptr,
+          "ragdoll bone mapping survives step");
+    apex::animation::Pose settledPose;
+    check(apex::animation::readRagdollPose(world, skeleton, ragdoll, settledPose) &&
+              settledPose.joints.size() == skeleton.joints.size() &&
+              std::isfinite(settledPose.joints[0u].translation.y) &&
+              std::isfinite(settledPose.joints[3u].rotation.w),
+          "ragdoll pose readback after simulation");
+    const Body *chestSettled = world.body(chest);
+    if (chestSettled != nullptr) {
+        check(length(chestSettled->position - chestStart) > 0.05f,
+              "ragdoll impulse moves bone");
+    }
+    check(totalContacts > 0u, "ragdoll generates contacts");
+    std::printf("[physics check] ragdoll: bodies=%u constraints=%u contacts=%u maxSpeed=%.3f\n",
+                static_cast<unsigned>(ragdoll.boneBodies.size()),
+                static_cast<unsigned>(validConstraints), static_cast<unsigned>(totalContacts),
+                static_cast<double>(maxSpeed));
+}
+
+void testFracture() noexcept
+{
+    PhysicsWorld world;
+    (void)world.init();
+    world.reserve(96u);
+    (void)world.addBody(staticBox(Vec3(60.0f, 0.5f, 60.0f), Vec3(0.0f, -0.5f, 0.0f)));
+    const FractureTemplate tmpl = cookFractureBox(Vec3(0.5f, 0.5f, 0.5f), 2u, 2u, 2u, 1.0f);
+    check(tmpl.pieces.size() == 8u, "cooked fracture template has pieces");
+    check(world.addFractureTemplate(FractureTemplate{}) == kInvalidFractureTemplate,
+          "empty fracture template rejected");
+    const FractureTemplateId templateId = world.addFractureTemplate(tmpl);
+    check(templateId != kInvalidFractureTemplate && world.fractureTemplate(templateId) != nullptr &&
+              world.fractureTemplate(templateId)->pieces.size() == 8u,
+          "fracture template registered");
+    BreakableDesc desc;
+    desc.body = dynamicBox(Vec3(0.5f, 0.5f, 0.5f), Vec3(0.0f, 2.0f, 0.0f));
+    desc.body.linearVelocity = Vec3(3.0f, 0.0f, 0.0f);
+    desc.body.angularVelocity = Vec3(0.0f, 0.0f, 0.5f);
+    desc.fractureTemplate = templateId;
+    desc.impulseThreshold = 5.0f;
+    desc.scatterScale = 0.2f;
+    desc.spinScale = 0.25f;
+    const BodyId breakable = world.addBreakable(desc);
+    check(breakable != kInvalidBody && world.isBreakable(breakable) &&
+              world.breakableInfo(breakable) != nullptr &&
+              !world.breakableInfo(breakable)->broken,
+          "breakable entity registered");
+    check(world.breakableCount() == 1u, "breakable count");
+
+    const Body *before = world.body(breakable);
+    check(before != nullptr, "breakable body exists");
+    const Vec3 point = before != nullptr ? before->position : Vec3(0.0f, 2.0f, 0.0f);
+    const bool brokeBelow = world.applyBreakableImpulse(breakable, Vec3(2.0f, 0.0f, 0.0f), point);
+    check(!brokeBelow, "fracture below threshold stays intact");
+    const Body *afterBelow = world.body(breakable);
+    check(afterBelow != nullptr && !world.breakableInfo(breakable)->broken &&
+              afterBelow->linearVelocity.x > 4.5f,
+          "below-threshold impulse is applied without breaking");
+
+    const bool brokeAbove = world.applyBreakableImpulse(breakable, Vec3(0.0f, 12.0f, 0.0f), point);
+    check(brokeAbove, "fracture above threshold breaks");
+    check(world.body(breakable) == nullptr, "fracture removes original body");
+    const BreakableInfo *info = world.breakableInfo(breakable);
+    check(info != nullptr && info->broken && info->pieceCount == 8u &&
+              world.brokenPieceCount(breakable) == 8u,
+          "fracture records spawned pieces");
+    check(!world.breakBreakable(breakable, Vec3(0.0f, 12.0f, 0.0f), point),
+          "fracture cannot break twice");
+    bool piecesValid = true;
+    bool inheritedVelocity = true;
+    bool scatterVelocity = true;
+    for (u32 i = 0u; i < world.brokenPieceCount(breakable); ++i) {
+        const BodyId pieceId = world.brokenPieceBody(breakable, i);
+        const Body *piece = world.body(pieceId);
+        if (piece == nullptr || pieceId == breakable || piece->type != BodyType::Dynamic ||
+            piece->invMass <= 0.0f || piece->shape.type != ShapeType::Box) {
+            piecesValid = false;
+            continue;
+        }
+        if (piece->linearVelocity.x < 4.0f) {
+            inheritedVelocity = false;
+        }
+        if (piece->linearVelocity.y < 0.5f) {
+            scatterVelocity = false;
+        }
+    }
+    check(piecesValid, "fracture pieces are dynamic box bodies");
+    const Body *firstPiece = world.body(world.brokenPieceBody(breakable, 0u));
+    check(firstPiece != nullptr && near(firstPiece->position.x, -0.25f, 0.01f) &&
+              near(firstPiece->position.y, 1.75f, 0.01f) &&
+              near(firstPiece->position.z, -0.25f, 0.01f),
+          "fracture pieces inherit world transform");
+    check(inheritedVelocity, "fracture pieces inherit parent linear velocity");
+    check(scatterVelocity, "fracture pieces get impulse scatter");
+
+    u32 contacts = 0u;
+    for (int i = 0; i < 180; ++i) {
+        world.step(1.0f / 60.0f);
+        contacts += static_cast<u32>(world.contacts().size());
+    }
+    bool piecesAlive = true;
+    bool piecesAboveGround = true;
+    for (u32 i = 0u; i < world.brokenPieceCount(breakable); ++i) {
+        const Body *piece = world.body(world.brokenPieceBody(breakable, i));
+        if (piece == nullptr) {
+            piecesAlive = false;
+            continue;
+        }
+        if (!std::isfinite(piece->position.x) || !std::isfinite(piece->position.y) ||
+            !std::isfinite(piece->position.z) || piece->position.y < 0.05f) {
+            piecesAboveGround = false;
+        }
+    }
+    check(piecesAlive, "fracture pieces remain alive");
+    check(piecesAboveGround, "fracture pieces stay on ground");
+    check(contacts > 0u, "fracture pieces collide with ground");
+    std::printf("[physics check] fracture: pieces=8 contacts=%u\n",
+                static_cast<unsigned>(contacts));
+}
+
+struct FeatureSnapshot {
+    std::vector<Vec3> positions;
+    std::vector<Vec3> velocities;
+    u32 contacts = 0u;
+    u32 peakContacts = 0u;
+    u32 alive = 0u;
+    u32 brokenPieces = 0u;
+    f64 elapsedMs = 0.0;
+};
+
+FeatureSnapshot runFeatureScene(u32 threads) noexcept
+{
+    const auto startTime = std::chrono::steady_clock::now();
+    PhysicsConfig config;
+    config.threadCount = threads;
+    PhysicsWorld world;
+    (void)world.init(config);
+    world.setThreadCount(threads);
+    world.reserve(128u);
+    (void)world.addBody(staticBox(Vec3(20.0f, 0.5f, 20.0f), Vec3(0.0f, -0.5f, 0.0f)));
+
+    BodyDesc compoundDesc;
+    compoundDesc.type = BodyType::Dynamic;
+    compoundDesc.shape = makeCompoundShape();
+    compoundDesc.position = Vec3(-2.0f, 1.2f, 0.0f);
+    compoundDesc.density = 1.0f;
+    compoundDesc.friction = 0.7f;
+    const BodyId compoundId = world.addBody(compoundDesc);
+
+    const Skeleton skeleton = makeRagdollSkeleton(1.4f);
+    apex::animation::RagdollConfig ragdollConfig;
+    ragdollConfig.density = 10.0f;
+    ragdollConfig.friction = 0.7f;
+    ragdollConfig.linearDamping = 0.2f;
+    ragdollConfig.angularDamping = 0.3f;
+    const apex::animation::Ragdoll ragdoll =
+        apex::animation::buildRagdoll(world, skeleton, Mat4::identity(), ragdollConfig);
+    (void)apex::animation::applyRagdollImpulse(world, ragdoll, 2u, Vec3(0.6f, 0.2f, 0.0f),
+                                               Vec3(0.0f, 2.2f, 0.0f));
+
+    const FractureTemplateId templateId =
+        world.addFractureTemplate(cookFractureBox(Vec3(0.4f, 0.4f, 0.4f), 2u, 2u, 2u, 1.0f));
+    BreakableDesc breakableDesc;
+    breakableDesc.body = dynamicBox(Vec3(0.4f, 0.4f, 0.4f), Vec3(2.0f, 1.2f, 0.0f));
+    breakableDesc.body.linearVelocity = Vec3(1.0f, 0.0f, 0.0f);
+    breakableDesc.body.angularVelocity = Vec3(0.0f, 0.0f, 0.5f);
+    breakableDesc.fractureTemplate = templateId;
+    breakableDesc.impulseThreshold = 5.0f;
+    breakableDesc.scatterScale = 0.2f;
+    breakableDesc.spinScale = 0.25f;
+    const BodyId breakableId = world.addBreakable(breakableDesc);
+
+    FeatureSnapshot snapshot;
+    for (int i = 0; i < 10; ++i) {
+        world.step(1.0f / 60.0f);
+        const u32 count = static_cast<u32>(world.contacts().size());
+        snapshot.contacts += count;
+        snapshot.peakContacts = count > snapshot.peakContacts ? count : snapshot.peakContacts;
+    }
+    const Body *breakableBody = world.body(breakableId);
+    const Vec3 breakPoint = breakableBody != nullptr ? breakableBody->position
+                                                     : Vec3(2.0f, 1.2f, 0.0f);
+    (void)world.applyBreakableImpulse(breakableId, Vec3(0.0f, 9.0f, 0.0f), breakPoint);
+    for (int i = 0; i < 170; ++i) {
+        world.step(1.0f / 60.0f);
+        const u32 count = static_cast<u32>(world.contacts().size());
+        snapshot.contacts += count;
+        snapshot.peakContacts = count > snapshot.peakContacts ? count : snapshot.peakContacts;
+    }
+    auto record = [&](BodyId id) {
+        const Body *body = world.body(id);
+        if (body != nullptr) {
+            snapshot.positions.push_back(body->position);
+            snapshot.velocities.push_back(body->linearVelocity);
+        }
+    };
+    record(compoundId);
+    for (BodyId id : ragdoll.boneBodies) {
+        record(id);
+    }
+    snapshot.brokenPieces = world.brokenPieceCount(breakableId);
+    for (u32 i = 0u; i < snapshot.brokenPieces; ++i) {
+        record(world.brokenPieceBody(breakableId, i));
+    }
+    snapshot.alive = world.bodyCount();
+    const auto endTime = std::chrono::steady_clock::now();
+    snapshot.elapsedMs =
+        std::chrono::duration<double, std::milli>(endTime - startTime).count();
+    return snapshot;
+}
+
+bool sameVec(Vec3 a, Vec3 b) noexcept
+{
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+void testFeatureDeterminism() noexcept
+{
+    const FeatureSnapshot one = runFeatureScene(1u);
+    const FeatureSnapshot four = runFeatureScene(4u);
+    bool same = one.positions.size() == four.positions.size() &&
+                one.velocities.size() == four.velocities.size() &&
+                one.contacts == four.contacts && one.peakContacts == four.peakContacts &&
+                one.alive == four.alive && one.brokenPieces == four.brokenPieces;
+    if (same) {
+        for (usize i = 0; i < one.positions.size(); ++i) {
+            if (!sameVec(one.positions[i], four.positions[i]) ||
+                !sameVec(one.velocities[i], four.velocities[i])) {
+                same = false;
+                break;
+            }
+        }
+    }
+    check(same, "compound/ragdoll/fracture deterministic at 1 and 4 threads");
+    check(one.positions.size() == 1u + 8u + 8u, "feature scene records all bodies");
+    check(one.brokenPieces == 8u, "feature scene fractures above threshold");
+    std::printf("[physics check] determinism 1t: %.3f ms, 4t: %.3f ms, contacts=%u peak=%u\n",
+                one.elapsedMs, four.elapsedMs, static_cast<unsigned>(one.contacts),
+                static_cast<unsigned>(one.peakContacts));
+}
+
 void testRamp() noexcept
 {
     PhysicsWorld world;
@@ -594,6 +1030,10 @@ int main()
     testRaycasts();
     testTriggers();
     testRamp();
+    testCompound();
+    testRagdoll();
+    testFracture();
+    testFeatureDeterminism();
     if (gFailures == 0) {
         std::printf("physics check ok (%u checks)\n", static_cast<unsigned>(gChecks));
         return 0;
