@@ -195,6 +195,168 @@ void checkLaps()
     expect(!countedEarly, "lap: crossing the line after 10 m counts no lap");
 }
 
+void checkCrosshair()
+{
+    const gamelogic::CrosshairLayout layout = gamelogic::crosshairFor(640, 360);
+    expect(layout.count == 5u, "crosshair: four arms and a centre dot");
+    bool center = false;
+    bool arm = false;
+    bool gap = false;
+    for (apex::u32 i = 0; i < layout.count; ++i) {
+        const gamelogic::PixelRect &rect = layout.rects[i];
+        center = center || gamelogic::pixelRectContains(rect, 320, 180);
+        arm = arm || gamelogic::pixelRectContains(rect, 308, 180);
+        gap = gap || gamelogic::pixelRectContains(rect, 317, 180);
+    }
+    expect(center, "crosshair: centre dot covers the frame centre");
+    expect(arm, "crosshair: left arm reaches 12 px left of centre");
+    expect(!gap, "crosshair: gap stays clear between dot and arm");
+}
+
+struct PlatformSpan {
+    apex::f32 top;
+    apex::f32 left;
+    apex::f32 right;
+    bool reachable;
+};
+
+bool allPlatformsReachable(PlatformSpan *platforms, apex::u32 count, apex::f32 jumpSpeed,
+                           apex::f32 gravity, apex::f32 moveSpeed)
+{
+    // Ground at y = 0 spans everything, so the first platform has no gap.
+    const PlatformSpan ground{0.0f, -1000.0f, 1000.0f, true};
+    for (apex::u32 i = 0; i < count; ++i) {
+        platforms[i].reachable = false;
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (apex::u32 i = 0; i < count; ++i) {
+            if (platforms[i].reachable) {
+                continue;
+            }
+            PlatformSpan sources[16]{};
+            apex::u32 sourceCount = 0;
+            sources[sourceCount++] = ground;
+            for (apex::u32 j = 0; j < count && sourceCount < 16u; ++j) {
+                if (platforms[j].reachable) {
+                    sources[sourceCount++] = platforms[j];
+                }
+            }
+            for (apex::u32 s = 0; s < sourceCount; ++s) {
+                const apex::f32 rise = platforms[i].top - sources[s].top;
+                const apex::f32 gap = std::fmax(0.0f, std::fmax(platforms[i].left - sources[s].right,
+                                                               sources[s].left - platforms[i].right));
+                if (gamelogic::canReachPlatform(jumpSpeed, gravity, moveSpeed, rise, gap)) {
+                    platforms[i].reachable = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (apex::u32 i = 0; i < count; ++i) {
+        if (!platforms[i].reachable) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void checkJumpLayouts()
+{
+    // Platformer: jump 16.5, gravity 34, run 8.5.
+    const gamelogic::JumpMetrics platformer = gamelogic::jumpMetrics(16.5f, 34.0f, 8.5f);
+    expect(near(platformer.apex, 4.004f) || std::fabs(platformer.apex - 4.004f) < 0.01f,
+           "jump: Platformer apex is about 4.0 m");
+    expect(platformer.range > 8.0f, "jump: Platformer flat range is over 8 m");
+    PlatformSpan platformerPlatforms[] = {
+        {2.85f, 7.0f, 13.0f, false},  {4.35f, 15.5f, 20.5f, false},
+        {2.35f, 25.0f, 29.0f, false}, {5.35f, 32.0f, 38.0f, false},
+        {3.35f, 43.5f, 48.5f, false}, {5.85f, 54.0f, 60.0f, false},
+        {2.85f, 65.5f, 70.5f, false}, {4.85f, 73.0f, 79.0f, false},
+    };
+    expect(allPlatformsReachable(platformerPlatforms, 8u, 16.5f, 34.0f, 8.5f),
+           "jump: Platformer reaches all eight platforms with margin");
+    expect(!gamelogic::canReachPlatform(12.5f, 34.0f, 8.5f, 2.85f, 0.0f),
+           "jump: the old Platformer jump could not reach the first platform");
+
+    // Template 2D: jump 17, gravity 30, run 7.5, four platforms.
+    const gamelogic::JumpMetrics template2d = gamelogic::jumpMetrics(17.0f, 30.0f, 7.5f);
+    expect(std::fabs(template2d.apex - 4.817f) < 0.01f,
+           "jump: template 2D apex is about 4.8 m");
+    PlatformSpan templatePlatforms[] = {
+        {2.25f, -5.5f, -2.5f, false},
+        {3.85f, 2.0f, 5.0f, false},
+        {2.65f, 7.25f, 10.75f, false},
+        {4.45f, -11.5f, -8.5f, false},
+    };
+    expect(allPlatformsReachable(templatePlatforms, 4u, 17.0f, 30.0f, 7.5f),
+           "jump: template 2D reaches all four platforms with margin");
+    expect(!gamelogic::canReachPlatform(11.0f, 28.0f, 7.5f, 2.25f, 0.0f),
+           "jump: the old template jump could not reach the first platform");
+}
+
+void checkDriveCollisions()
+{
+    apex::physics::PhysicsWorld world;
+    apex::physics::PhysicsConfig config;
+    config.gravity = apex::Vec3(0.0f, 0.0f, 0.0f);
+    expect(world.init(config), "car: physics world init");
+    auto addBox = [&](apex::Vec3 half, apex::Vec3 position, apex::u32 layer) {
+        apex::physics::BodyDesc desc;
+        desc.type = apex::physics::BodyType::Static;
+        desc.shape = apex::physics::Shape::box(half);
+        desc.position = position;
+        desc.layer = layer;
+        (void)world.addBody(desc);
+    };
+    // Crate in front of the car (layer 2) and a wall on the right along Z.
+    addBox(apex::Vec3(0.6f, 0.6f, 0.6f), apex::Vec3(0.0f, 0.6f, 4.0f), 2u);
+    addBox(apex::Vec3(0.6f, 0.6f, 10.0f), apex::Vec3(2.0f, 0.6f, 0.0f), 2u);
+    // A ground box on layer 1 must never block the car.
+    addBox(apex::Vec3(200.0f, 0.5f, 200.0f), apex::Vec3(0.0f, -0.5f, 0.0f), 1u);
+
+    // Head-on: the proposed step would cross the crate; the car stays before
+    // it and stops.
+    const gamelogic::CarMoveResult front =
+        gamelogic::moveCarWithCollisions(world, 0.0f, 0.5f, 0.0f, 0.0f, 10.0f, 0.5f, 0x2u);
+    expect(front.collided, "car: crate contact is reported");
+    expect(near(front.z, 0.0f), "car: crate blocks the forward move, no traversal");
+    expect(near(front.speed, 0.0f), "car: a full block stops the car");
+
+    // Oblique hit on the wall: X is blocked, Z stays free (slide) and speed
+    // drops to 45 %.
+    const gamelogic::CarMoveResult slide = gamelogic::moveCarWithCollisions(
+        world, -4.0f, 0.5f, 0.0f, apex::kPi * 0.25f, 10.0f, 0.5f, 0x2u);
+    expect(slide.collided, "car: wall contact is reported");
+    expect(near(slide.x, -4.0f), "car: wall blocks the lateral move");
+    expect(slide.z > 3.0f, "car: the car slides along the wall on the free axis");
+    expect(near(slide.speed, 4.5f), "car: contact cuts speed to 45 %");
+
+    // Open ground: the car keeps its speed and moves the full step.
+    const gamelogic::CarMoveResult freeMove =
+        gamelogic::moveCarWithCollisions(world, 20.0f, 0.5f, -20.0f, 0.0f, 10.0f, 0.1f, 0x2u);
+    expect(!freeMove.collided && near(freeMove.speed, 10.0f), "car: free move keeps speed");
+    expect(near(freeMove.z, -19.0f), "car: free move covers speed * dt");
+
+    // Layer filter: a box on layer 1 is not an obstacle.
+    apex::physics::PhysicsWorld groundOnly;
+    (void)groundOnly.init(config);
+    {
+        apex::physics::BodyDesc desc;
+        desc.type = apex::physics::BodyType::Static;
+        desc.shape = apex::physics::Shape::box(apex::Vec3(0.6f, 0.6f, 0.6f));
+        desc.position = apex::Vec3(0.0f, 0.6f, 1.0f);
+        desc.layer = 1u;
+        (void)groundOnly.addBody(desc);
+    }
+    const gamelogic::CarMoveResult ignored = gamelogic::moveCarWithCollisions(
+        groundOnly, 0.0f, 0.5f, 0.0f, 0.0f, 10.0f, 0.2f, 0x2u);
+    expect(!ignored.collided && near(ignored.z, 2.0f),
+           "car: layer 1 bodies do not block the car");
+}
+
 } // namespace
 
 int main()
@@ -205,6 +367,9 @@ int main()
     checkLook();
     checkAim();
     checkLaps();
+    checkCrosshair();
+    checkJumpLayouts();
+    checkDriveCollisions();
 
     if (failures == 0) {
         std::printf("ApexGameCheck: all rules ok\n");
