@@ -1,6 +1,7 @@
 #include "games/game_logic.h"
 
 #include <cmath>
+#include <vector>
 
 namespace gamelogic {
 
@@ -112,6 +113,99 @@ bool LapTracker::update(apex::f32 x, apex::f32 z, apex::f32 distance,
     lapDistance = distance;
     lapTime = 0.0f;
     return true;
+}
+
+CrosshairLayout crosshairFor(apex::i32 width, apex::i32 height) noexcept
+{
+    constexpr apex::i32 kArm = 8;
+    constexpr apex::i32 kGap = 4;
+    constexpr apex::i32 kThickness = 2;
+    const apex::i32 cx = width / 2;
+    const apex::i32 cy = height / 2;
+    CrosshairLayout layout;
+    layout.count = 5u;
+    layout.rects[0] = PixelRect{cx - kGap - kArm, cy - kThickness / 2, kArm, kThickness};
+    layout.rects[1] = PixelRect{cx + kGap, cy - kThickness / 2, kArm, kThickness};
+    layout.rects[2] = PixelRect{cx - kThickness / 2, cy - kGap - kArm, kThickness, kArm};
+    layout.rects[3] = PixelRect{cx - kThickness / 2, cy + kGap, kThickness, kArm};
+    layout.rects[4] = PixelRect{cx - kThickness / 2, cy - kThickness / 2, kThickness,
+                                kThickness};
+    return layout;
+}
+
+bool pixelRectContains(const PixelRect &rect, apex::i32 x, apex::i32 y) noexcept
+{
+    return x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
+}
+
+JumpMetrics jumpMetrics(apex::f32 jumpSpeed, apex::f32 gravity,
+                        apex::f32 moveSpeed) noexcept
+{
+    JumpMetrics metrics;
+    if (gravity <= 0.0f || jumpSpeed <= 0.0f) {
+        return metrics;
+    }
+    metrics.apex = jumpSpeed * jumpSpeed / (2.0f * gravity);
+    metrics.airTime = 2.0f * jumpSpeed / gravity;
+    metrics.range = moveSpeed * metrics.airTime;
+    return metrics;
+}
+
+bool canReachPlatform(apex::f32 jumpSpeed, apex::f32 gravity, apex::f32 moveSpeed,
+                      apex::f32 rise, apex::f32 gap, apex::f32 margin) noexcept
+{
+    const JumpMetrics metrics = jumpMetrics(jumpSpeed, gravity, moveSpeed);
+    const apex::f32 neededRise = rise > 0.0f ? rise : 0.0f;
+    const apex::f32 neededGap = gap > 0.0f ? gap : 0.0f;
+    return metrics.apex >= neededRise + margin && metrics.range >= neededGap + margin;
+}
+
+CarMoveResult moveCarWithCollisions(apex::physics::PhysicsWorld &world, apex::f32 x,
+                                    apex::f32 y, apex::f32 z, apex::f32 heading,
+                                    apex::f32 speed, apex::f32 dt,
+                                    apex::u32 layerMask) noexcept
+{
+    CarMoveResult result;
+    result.x = x;
+    result.z = z;
+    result.speed = speed;
+    result.collided = false;
+    const apex::Vec3 half(0.9f, 0.5f, 2.0f);
+    const apex::Quat rotation = apex::quatFromAxisAngle(apex::Vec3(0.0f, 1.0f, 0.0f), heading);
+    std::vector<apex::physics::BodyId> hits;
+    auto blocked = [&](apex::f32 px, apex::f32 pz) {
+        hits.clear();
+        (void)world.overlapBox(apex::Vec3(px, y, pz), half, rotation, hits, layerMask, false);
+        return !hits.empty();
+    };
+    const apex::f32 stepX = std::sin(heading) * speed * dt;
+    const apex::f32 stepZ = std::cos(heading) * speed * dt;
+    apex::f32 nextX = x;
+    apex::f32 nextZ = z;
+    if (stepX != 0.0f) {
+        if (!blocked(nextX + stepX, nextZ)) {
+            nextX += stepX;
+        } else {
+            result.collided = true;
+        }
+    }
+    if (stepZ != 0.0f) {
+        if (!blocked(nextX, nextZ + stepZ)) {
+            nextZ += stepZ;
+        } else {
+            result.collided = true;
+        }
+    }
+    if (result.collided) {
+        if (nextX == x && nextZ == z) {
+            result.speed = 0.0f;
+        } else {
+            result.speed = speed * 0.45f;
+        }
+    }
+    result.x = nextX;
+    result.z = nextZ;
+    return result;
 }
 
 } // namespace gamelogic
