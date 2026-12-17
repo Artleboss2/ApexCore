@@ -196,8 +196,10 @@ void removeShortcuts() noexcept
 {
     const std::wstring programs = knownFolder(FOLDERID_Programs);
     const std::wstring desktop = knownFolder(FOLDERID_Desktop);
-    const wchar_t *names[] = {L"Renderbud", L"Renderbud Editor", L"ApexDrive",
-                              L"ApexPlatformer", L"ApexAimTrainer"};
+    const wchar_t *names[] = {L"Renderbud", L"Renderbud Editor", L"Renderbud Show",
+                              L"Renderbud Drive", L"Renderbud Platformer",
+                              L"Renderbud Aim Trainer", L"ApexDrive", L"ApexPlatformer",
+                              L"ApexAimTrainer"};
 
     for (const wchar_t *name : names) {
         if (!programs.empty()) {
@@ -228,10 +230,11 @@ bool createShortcuts() noexcept
     };
     const Item items[] = {
         {L"Renderbud", L"Renderbud.exe", L"Demo scene: live 3D view"},
-        {L"Renderbud Editor", L"ApexEditor.exe", L"Editor: scene and C++ code, live 3D view"},
-        {L"ApexDrive", L"ApexDrive.exe", L"3D driving simulator"},
-        {L"ApexPlatformer", L"ApexPlatformer.exe", L"2D platformer"},
-        {L"ApexAimTrainer", L"ApexAimTrainer.exe", L"First-person aim trainer"},
+        {L"Renderbud Editor", L"RenderbudEditor.exe", L"Editor: scene and C++ code, live 3D view"},
+        {L"Renderbud Show", L"RenderbudShow.exe", L"Playable showcase: streamed world, hero, physics, audio, net"},
+        {L"Renderbud Drive", L"RenderbudDrive.exe", L"3D driving simulator"},
+        {L"Renderbud Platformer", L"RenderbudPlatformer.exe", L"2D platformer"},
+        {L"Renderbud Aim Trainer", L"RenderbudAimTrainer.exe", L"First-person aim trainer"},
     };
 
     for (const Item &item : items) {
@@ -255,7 +258,7 @@ void writeRegistry() noexcept
         return;
     }
 
-    const std::wstring icon = gInstallDir + L"\\ApexEditor.exe";
+    const std::wstring icon = gInstallDir + L"\\RenderbudEditor.exe";
     const std::wstring uninstall = gInstallDir + L"\\Uninstall.exe";
 
     const auto setString = [key](const wchar_t *name, const std::wstring &value) noexcept {
@@ -303,6 +306,10 @@ bool extractPayload() noexcept
             return false;
         }
         const std::wstring path = gInstallDir + L"\\" + widen(file.name);
+        const std::size_t slash = path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos && slash > gInstallDir.size()) {
+            CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
+        }
         if (!writeFile(path, buffer.data(), file.rawSize)) {
             setMessage("cannot write the files");
             return false;
@@ -358,6 +365,13 @@ void installWorker() noexcept
         writeFile(gInstallDir + L"\\Uninstall.exe", selfBytes.data(),
                   static_cast<lz::u32>(selfBytes.size()));
     }
+    // Drop the exe names of the previous install so one shortcut never keeps
+    // pointing at a stale program.
+    const wchar_t *legacyExes[] = {L"ApexEditor.exe", L"ApexDrive.exe", L"ApexPlatformer.exe",
+                                   L"ApexAimTrainer.exe", L"ApexShowcase.exe"};
+    for (const wchar_t *legacy : legacyExes) {
+        DeleteFileW((gInstallDir + L"\\" + legacy).c_str());
+    }
     gProgress.store(92);
 
     const bool shortcuts = createShortcuts();
@@ -412,8 +426,21 @@ bool removeFiles() noexcept
             blocked = true;
         }
     }
-    for (const std::wstring &path : folders) {
-        RemoveDirectoryW(path.c_str());
+    for (const std::wstring &folder : folders) {
+        WIN32_FIND_DATAW child{};
+        HANDLE childFind = FindFirstFileW((folder + L"\\*").c_str(), &child);
+        if (childFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(child.cFileName, L".") != 0 && wcscmp(child.cFileName, L"..") != 0 &&
+                    (child.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    if (!DeleteFileW((folder + L"\\" + child.cFileName).c_str())) {
+                        blocked = true;
+                    }
+                }
+            } while (FindNextFileW(childFind, &child) != 0);
+            FindClose(childFind);
+        }
+        RemoveDirectoryW(folder.c_str());
     }
     return !blocked;
 }
