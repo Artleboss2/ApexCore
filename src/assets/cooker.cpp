@@ -93,7 +93,145 @@ std::string safeRelative(const std::string &path)
     return out;
 }
 
+MeshLod clusterPrimitive(const MeshPrimitive &src, u32 gridRes) noexcept
+{
+    MeshLod out;
+    const u32 vertexCount = static_cast<u32>(src.vertices.size());
+    const u32 indexCount = static_cast<u32>(src.indices.size());
+    if (vertexCount == 0u || indexCount < 3u || gridRes == 0u) {
+        return out;
+    }
+    Vec3 mn = src.vertices[0].position;
+    Vec3 mx = mn;
+    for (const MeshVertex &v : src.vertices) {
+        mn.x = v.position.x < mn.x ? v.position.x : mn.x;
+        mn.y = v.position.y < mn.y ? v.position.y : mn.y;
+        mn.z = v.position.z < mn.z ? v.position.z : mn.z;
+        mx.x = v.position.x > mx.x ? v.position.x : mx.x;
+        mx.y = v.position.y > mx.y ? v.position.y : mx.y;
+        mx.z = v.position.z > mx.z ? v.position.z : mx.z;
+    }
+    const f32 ex = mx.x - mn.x;
+    const f32 ey = mx.y - mn.y;
+    const f32 ez = mx.z - mn.z;
+    f32 maxExtent = ex > ey ? ex : ey;
+    maxExtent = ez > maxExtent ? ez : maxExtent;
+    if (maxExtent <= 1e-6f) {
+        return out;
+    }
+    const f32 cell = maxExtent / static_cast<f32>(gridRes);
+    auto cellCoord = [&](f32 value, f32 origin) noexcept -> u64 {
+        f32 q = (value - origin) / cell;
+        if (q < 0.0f) {
+            q = 0.0f;
+        }
+        const f32 limit = static_cast<f32>(gridRes - 1u);
+        if (q > limit) {
+            q = limit;
+        }
+        const u32 i = static_cast<u32>(q);
+        return static_cast<u64>(i);
+    };
+    std::vector<u64> keys(vertexCount);
+    for (u32 i = 0u; i < vertexCount; ++i) {
+        const u64 cx = cellCoord(src.vertices[i].position.x, mn.x);
+        const u64 cy = cellCoord(src.vertices[i].position.y, mn.y);
+        const u64 cz = cellCoord(src.vertices[i].position.z, mn.z);
+        keys[i] = (cx << 42) | (cy << 21) | cz;
+    }
+    std::vector<u32> order(vertexCount);
+    for (u32 i = 0u; i < vertexCount; ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) noexcept {
+        return keys[a] != keys[b] ? keys[a] < keys[b] : a < b;
+    });
+    std::vector<u32> clusterOf(vertexCount, 0u);
+    u32 i = 0u;
+    u32 clusterIndex = 0u;
+    while (i < vertexCount) {
+        u32 j = i;
+        const u64 key = keys[order[i]];
+        while (j < vertexCount && keys[order[j]] == key) {
+            ++j;
+        }
+        Vec3 posSum{0.0f, 0.0f, 0.0f};
+        Vec3 normalSum{0.0f, 0.0f, 0.0f};
+        Vec3 tangentSum{0.0f, 0.0f, 0.0f};
+        Vec2 uvSum{0.0f, 0.0f};
+        for (u32 k = i; k < j; ++k) {
+            const MeshVertex &v = src.vertices[order[k]];
+            posSum = posSum + v.position;
+            normalSum = normalSum + v.normal;
+            tangentSum = tangentSum + v.tangent;
+            uvSum.x += v.uv.x;
+            uvSum.y += v.uv.y;
+            clusterOf[order[k]] = clusterIndex;
+        }
+        const f32 inv = 1.0f / static_cast<f32>(j - i);
+        const MeshVertex &rep = src.vertices[order[i]];
+        MeshVertex merged = rep;
+        merged.position = posSum * inv;
+        const f32 nLen = length(normalSum);
+        merged.normal = nLen > 1e-6f ? normalSum * (1.0f / nLen) : rep.normal;
+        const f32 tLen = length(tangentSum);
+        merged.tangent = tLen > 1e-6f ? tangentSum * (1.0f / tLen) : rep.tangent;
+        merged.uv = Vec2(uvSum.x * inv, uvSum.y * inv);
+        out.vertices.push_back(merged);
+        ++clusterIndex;
+        i = j;
+    }
+    // Drop degenerate triangles, then compact the clusters that are still
+    // referenced so the LOD has no unused vertices.
+    std::vector<u32> remap(clusterIndex, 0xFFFFFFFFu);
+    std::vector<MeshVertex> compact;
+    compact.reserve(out.vertices.size());
+    out.indices.reserve(src.indices.size());
+    for (u32 t = 0u; t + 2u < indexCount; t += 3u) {
+        const u32 c0 = clusterOf[src.indices[t]];
+        const u32 c1 = clusterOf[src.indices[t + 1u]];
+        const u32 c2 = clusterOf[src.indices[t + 2u]];
+        if (c0 == c1 || c1 == c2 || c0 == c2) {
+            continue;
+        }
+        const u32 cs[3] = {c0, c1, c2};
+        for (u32 k = 0u; k < 3u; ++k) {
+            if (remap[cs[k]] == 0xFFFFFFFFu) {
+                remap[cs[k]] = static_cast<u32>(compact.size());
+                compact.push_back(out.vertices[cs[k]]);
+            }
+            out.indices.push_back(remap[cs[k]]);
+        }
+    }
+    out.vertices = std::move(compact);
+    return out;
+}
+
 } // namespace
+
+void generateModelLods(ModelData &model) noexcept
+{
+    for (Mesh &mesh : model.meshes) {
+        for (MeshPrimitive &primitive : mesh.primitives) {
+            primitive.lods.clear();
+            const u32 baseTriangles = static_cast<u32>(primitive.indices.size() / 3u);
+            if (baseTriangles < 64u) {
+                continue;
+            }
+            const u32 grids[2] = {12u, 6u};
+            u32 previousTriangles = baseTriangles;
+            for (u32 grid : grids) {
+                MeshLod lod = clusterPrimitive(primitive, grid);
+                const u32 triangles = static_cast<u32>(lod.indices.size() / 3u);
+                if (triangles < 8u || triangles * 4u > previousTriangles * 3u) {
+                    continue;
+                }
+                primitive.lods.push_back(std::move(lod));
+                previousTriangles = triangles;
+            }
+        }
+    }
+}
 
 bool Cooker::init(const char *sourceDir, const CookOptions &options) noexcept
 {
@@ -377,6 +515,9 @@ bool Cooker::cookFile(const char *sourcePath, CookFileResult &result) noexcept
             }
         }
         if (result.error.code == AssetErrorCode::None) {
+            if (model.skins.empty()) {
+                generateModelLods(model);
+            }
             model.textures.clear();
             for (const Image &image : model.images) {
                 TextureData texture;
@@ -458,6 +599,83 @@ CookReport Cooker::cookDirectory(const char *sourceDir) noexcept
     }
     saveManifest();
     return report;
+}
+
+const char *assetKindName(AssetKind kind) noexcept
+{
+    switch (kind) {
+    case AssetKind::Model:
+        return "Model";
+    case AssetKind::Texture:
+        return "Texture";
+    case AssetKind::Audio:
+        return "Audio";
+    default:
+        return "?";
+    }
+}
+
+const char *cookedStateName(CookedState state) noexcept
+{
+    switch (state) {
+    case CookedState::NotCooked:
+        return "a cuire";
+    case CookedState::Cooked:
+        return "cuit";
+    case CookedState::Outdated:
+        return "obsolete";
+    default:
+        return "?";
+    }
+}
+
+bool Cooker::scanAssets(std::vector<ScannedAsset> &out) const noexcept
+{
+    out.clear();
+    std::vector<std::string> files;
+    if (!listFilesRecursive(sourceDir_.c_str(), files)) {
+        return false;
+    }
+    for (const std::string &path : files) {
+        if (!isKnownSourceExtension(path.c_str())) {
+            continue;
+        }
+        ScannedAsset asset;
+        asset.source = path;
+        asset.relative = relativeSource(path.c_str());
+        const std::string ext = lowerExtension(asset.relative.c_str());
+        if (ext == ".png" || ext == ".tga" || ext == ".qoi") {
+            asset.kind = AssetKind::Texture;
+        } else if (ext == ".wav") {
+            asset.kind = AssetKind::Audio;
+        } else {
+            asset.kind = AssetKind::Model;
+        }
+        asset.product = productPathFor(asset.relative);
+        const Entry *entry = findEntry(asset.relative);
+        if (entry != nullptr && fileExists(asset.product.c_str())) {
+            bool current = entry->version == kCookerVersion &&
+                           entry->sourceHash == hashFile(asset.source.c_str()) &&
+                           hashFile(asset.product.c_str()) == entry->productHash;
+            for (usize i = 0; current && i < entry->deps.size() && i < entry->depHashes.size();
+                 ++i) {
+                const std::string depPath = joinPath(sourceDir_.c_str(), entry->deps[i].c_str());
+                if (hashFile(depPath.c_str()) != entry->depHashes[i]) {
+                    current = false;
+                }
+            }
+            asset.state = current ? CookedState::Cooked : CookedState::Outdated;
+        } else if (entry != nullptr) {
+            asset.state = CookedState::Outdated;
+        } else {
+            asset.state = CookedState::NotCooked;
+        }
+        out.push_back(std::move(asset));
+    }
+    std::sort(out.begin(), out.end(), [](const ScannedAsset &a, const ScannedAsset &b) {
+        return a.relative < b.relative;
+    });
+    return true;
 }
 
 } // namespace apex::assets
