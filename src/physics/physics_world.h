@@ -1,0 +1,226 @@
+#pragma once
+
+// Deterministic fixed-step rigid body world: box, sphere, capsule and static
+// mesh colliders, GJK/EPA contacts, sequential impulse solver, distance/hinge/
+// slider/fixed constraints, grid/BVH broadphase, raycasts, triggers and a
+// character controller. Bodies and constraints are visited in id order, so a
+// run is reproducible for a fixed thread count.
+
+#include <vector>
+
+#include "physics/broadphase.h"
+#include "physics/gjk.h"
+#include "physics/physics_math.h"
+#include "physics/shape.h"
+
+namespace apex::physics {
+
+using BodyId = u32;
+inline constexpr BodyId kInvalidBody = 0xFFFFFFFFu;
+using ConstraintId = u32;
+inline constexpr ConstraintId kInvalidConstraint = 0xFFFFFFFFu;
+
+enum class BodyType : u32 {
+    Static = 0,
+    Dynamic = 1,
+    Kinematic = 2,
+};
+
+struct BodyDesc {
+    BodyType type = BodyType::Dynamic;
+    Shape shape = Shape::box(Vec3(0.5f, 0.5f, 0.5f));
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{0.0f, 0.0f, 0.0f, 1.0f};
+    Vec3 linearVelocity{0.0f, 0.0f, 0.0f};
+    Vec3 angularVelocity{0.0f, 0.0f, 0.0f};
+    f32 mass = 0.0f; // 0 = derive from density and shape volume
+    f32 density = 1.0f;
+    f32 friction = 0.5f;
+    f32 restitution = 0.0f;
+    f32 linearDamping = 0.0f;
+    f32 angularDamping = 0.0f;
+    f32 gravityScale = 1.0f;
+    u32 layer = 1u;
+    u32 mask = 0xFFFFFFFFu;
+    bool trigger = false;
+};
+
+struct Body {
+    BodyId id = kInvalidBody;
+    BodyType type = BodyType::Dynamic;
+    Shape shape;
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{0.0f, 0.0f, 0.0f, 1.0f};
+    Vec3 linearVelocity{0.0f, 0.0f, 0.0f};
+    Vec3 angularVelocity{0.0f, 0.0f, 0.0f};
+    Vec3 force{0.0f, 0.0f, 0.0f};
+    f32 invMass = 0.0f;
+    Vec3 invInertiaLocal{0.0f, 0.0f, 0.0f};
+    Mat3 invInertiaWorld{};
+    f32 friction = 0.5f;
+    f32 restitution = 0.0f;
+    f32 linearDamping = 0.0f;
+    f32 angularDamping = 0.0f;
+    f32 gravityScale = 1.0f;
+    u32 layer = 1u;
+    u32 mask = 0xFFFFFFFFu;
+    bool trigger = false;
+    bool alive = false;
+    Aabb aabb{};
+};
+
+struct Contact {
+    BodyId a = kInvalidBody;
+    BodyId b = kInvalidBody;
+    Vec3 point{0.0f, 0.0f, 0.0f};
+    Vec3 normal{0.0f, 1.0f, 0.0f}; // from a to b
+    f32 penetration = 0.0f;
+    f32 friction = 0.5f;
+    f32 restitution = 0.0f;
+    f32 normalImpulse = 0.0f;
+    f32 tangentImpulse = 0.0f;
+};
+
+enum class ConstraintType : u32 {
+    Distance = 0,
+    Hinge = 1,
+    Slider = 2,
+    Fixed = 3,
+};
+
+struct ConstraintDesc {
+    ConstraintType type = ConstraintType::Distance;
+    BodyId bodyA = kInvalidBody;
+    BodyId bodyB = kInvalidBody;
+    Vec3 localAnchorA{0.0f, 0.0f, 0.0f};
+    Vec3 localAnchorB{0.0f, 0.0f, 0.0f};
+    Vec3 localAxisA{0.0f, 1.0f, 0.0f};
+    Vec3 localAxisB{0.0f, 1.0f, 0.0f};
+    f32 restLength = 1.0f;
+    f32 minLimit = -1.0e30f;
+    f32 maxLimit = 1.0e30f;
+};
+
+struct Constraint {
+    ConstraintDesc desc;
+    Quat restRelativeRotation{0.0f, 0.0f, 0.0f, 1.0f};
+    bool alive = false;
+};
+
+struct TriggerEvent {
+    enum class Type : u32 {
+        Enter = 0,
+        Stay = 1,
+        Exit = 2,
+    };
+    BodyId trigger = kInvalidBody;
+    BodyId other = kInvalidBody;
+    Type type = Type::Enter;
+};
+
+struct RaycastHit {
+    BodyId body = kInvalidBody;
+    Vec3 point{0.0f, 0.0f, 0.0f};
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    f32 distance = 0.0f;
+    f32 fraction = 0.0f;
+};
+
+struct PhysicsConfig {
+    Vec3 gravity{0.0f, -9.81f, 0.0f};
+    u32 solverIterations = 8;
+    u32 positionIterations = 2;
+    u32 threadCount = 1;
+    BroadphaseMode broadphase = BroadphaseMode::BVH;
+    f32 cellSize = 2.0f;
+    f32 contactSlop = 0.005f;
+    f32 baumgarte = 0.2f;
+    f32 restitutionThreshold = 1.0f;
+    bool enableTriggers = true;
+};
+
+class CharacterController;
+
+class PhysicsWorld {
+public:
+    PhysicsWorld() = default;
+
+    bool init(const PhysicsConfig &config = PhysicsConfig{}) noexcept;
+    void clear() noexcept;
+    void setConfig(const PhysicsConfig &config) noexcept;
+    [[nodiscard]] const PhysicsConfig &config() const noexcept { return config_; }
+    void setGravity(Vec3 gravity) noexcept { config_.gravity = gravity; }
+    [[nodiscard]] Vec3 gravity() const noexcept { return config_.gravity; }
+    void setThreadCount(u32 count) noexcept;
+    [[nodiscard]] u32 threadCount() const noexcept { return config_.threadCount; }
+    void setBroadphaseMode(BroadphaseMode mode) noexcept;
+    [[nodiscard]] BroadphaseMode broadphaseMode() const noexcept { return config_.broadphase; }
+
+    BodyId addBody(const BodyDesc &desc) noexcept;
+    void removeBody(BodyId id) noexcept;
+    [[nodiscard]] Body *body(BodyId id) noexcept;
+    [[nodiscard]] const Body *body(BodyId id) const noexcept;
+    [[nodiscard]] u32 bodyCount() const noexcept { return aliveCount_; }
+
+    bool setBodyPosition(BodyId id, Vec3 position) noexcept;
+    bool setBodyRotation(BodyId id, Quat rotation) noexcept;
+    bool setBodyTransform(BodyId id, Vec3 position, Quat rotation) noexcept;
+    bool setLinearVelocity(BodyId id, Vec3 velocity) noexcept;
+    bool setAngularVelocity(BodyId id, Vec3 velocity) noexcept;
+    void applyImpulse(BodyId id, Vec3 impulse, Vec3 worldPoint) noexcept;
+    void applyForce(BodyId id, Vec3 force) noexcept;
+
+    void step(f32 dt) noexcept;
+    [[nodiscard]] const std::vector<Contact> &contacts() const noexcept { return contacts_; }
+    [[nodiscard]] const std::vector<TriggerEvent> &triggerEvents() const noexcept
+    {
+        return triggerEvents_;
+    }
+
+    ConstraintId addConstraint(const ConstraintDesc &desc) noexcept;
+    void removeConstraint(ConstraintId id) noexcept;
+    [[nodiscard]] const Constraint *constraint(ConstraintId id) const noexcept;
+
+    bool raycast(Vec3 origin, Vec3 direction, f32 maxDistance, RaycastHit &hit,
+                 u32 layerMask = 0xFFFFFFFFu, BodyId ignore = kInvalidBody,
+                 bool includeTriggers = false) noexcept;
+    bool overlapSphere(Vec3 center, f32 radius, std::vector<BodyId> &out,
+                       u32 layerMask = 0xFFFFFFFFu, bool includeTriggers = false) noexcept;
+    bool overlapBox(Vec3 center, Vec3 halfExtents, Quat rotation, std::vector<BodyId> &out,
+                    u32 layerMask = 0xFFFFFFFFu, bool includeTriggers = false) noexcept;
+
+    void moveCharacter(CharacterController &controller, Vec3 displacement) noexcept;
+
+private:
+    void rebuildBroadphase() noexcept;
+    void updateBodyDerived(Body &body) noexcept;
+    void integrate(f32 dt) noexcept;
+    void detectContacts() noexcept;
+    void solveContacts() noexcept;
+    void solveConstraintsVelocity() noexcept;
+    void solveConstraintsPosition() noexcept;
+    void updateTriggers() noexcept;
+    bool shapeOverlap(const Body &a, const Body &b) noexcept;
+    bool contactBetween(const Body &a, const Body &b, Contact &out) noexcept;
+    bool contactWithMesh(const Body &meshBody, const Body &other, bool meshIsA,
+                         std::vector<Contact> &out) noexcept;
+    bool raycastBody(const Body &body, Vec3 origin, Vec3 direction, f32 maxDistance,
+                     RaycastHit &hit) const noexcept;
+    bool resolveCharacter(CharacterController &controller, Vec3 displacement) noexcept;
+    bool overlapsStatic(const Shape &shape, Vec3 position, Quat rotation,
+                        const Body *ignore = nullptr) noexcept;
+
+    PhysicsConfig config_{};
+    std::vector<Body> bodies_;
+    std::vector<u32> freeIds_;
+    std::vector<Constraint> constraints_;
+    std::vector<u32> freeConstraintIds_;
+    std::vector<Contact> contacts_;
+    std::vector<TriggerEvent> triggerEvents_;
+    std::vector<u64> activeTriggers_; // packed trigger/other pairs
+    Broadphase broadphase_;
+    bool broadphaseValid_ = false;
+    u32 aliveCount_ = 0;
+};
+
+} // namespace apex::physics
