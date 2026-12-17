@@ -35,8 +35,14 @@ struct Skeleton {
     [[nodiscard]] i32 findJoint(const char *name) const noexcept;
     [[nodiscard]] Pose bindPose() const noexcept;
     void computeWorld(const Pose &pose, std::vector<Mat4> &world) const noexcept;
+    // Zero-allocation variant: readyScratch must have capacity >= jointCount.
+    void computeWorld(const Pose &pose, std::vector<Mat4> &world,
+                      std::vector<u8> &readyScratch) const noexcept;
     void computeSkinPalette(const Pose &pose, const Mat4 &model,
                             std::vector<Mat4> &palette) const noexcept;
+    void computeSkinPalette(const Pose &pose, const Mat4 &model,
+                            std::vector<Mat4> &palette, std::vector<Mat4> &worldScratch,
+                            std::vector<u8> &readyScratch) const noexcept;
 };
 
 } // namespace apex::animation
