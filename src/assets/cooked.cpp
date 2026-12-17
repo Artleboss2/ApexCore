@@ -322,6 +322,35 @@ bool saveCookedModel(const ModelData &model, const char *path, AssetError *error
             for (u32 index : primitive.indices) {
                 appendU32(out, index);
             }
+            // v4: cooked LOD levels after the base primitive.
+            appendU32(out, static_cast<u32>(primitive.lods.size()));
+            for (const MeshLod &lod : primitive.lods) {
+                appendU32(out, static_cast<u32>(lod.vertices.size()));
+                appendU32(out, static_cast<u32>(lod.indices.size()));
+                for (const MeshVertex &vertex : lod.vertices) {
+                    appendF32(out, vertex.position.x);
+                    appendF32(out, vertex.position.y);
+                    appendF32(out, vertex.position.z);
+                    appendF32(out, vertex.normal.x);
+                    appendF32(out, vertex.normal.y);
+                    appendF32(out, vertex.normal.z);
+                    appendF32(out, vertex.uv.x);
+                    appendF32(out, vertex.uv.y);
+                    appendF32(out, vertex.tangent.x);
+                    appendF32(out, vertex.tangent.y);
+                    appendF32(out, vertex.tangent.z);
+                    appendF32(out, vertex.tangentSign);
+                    for (u32 k = 0; k < 4u; ++k) {
+                        appendU32(out, vertex.joints[k]);
+                    }
+                    for (u32 k = 0; k < 4u; ++k) {
+                        appendF32(out, vertex.weights[k]);
+                    }
+                }
+                for (u32 index : lod.indices) {
+                    appendU32(out, index);
+                }
+            }
         }
     }
 
@@ -337,6 +366,14 @@ bool saveCookedModel(const ModelData &model, const char *path, AssetError *error
         appendF32(out, material.emissive.z);
         appendI32(out, material.baseColorTexture);
         appendU32(out, material.doubleSided ? 1u : 0u);
+        // v3: alpha mode, cutoff, opacity, emissive intensity, UV scale, preset.
+        appendU32(out, material.alphaMode);
+        appendF32(out, material.alphaCutoff);
+        appendF32(out, material.opacity);
+        appendF32(out, material.emissiveIntensity);
+        appendF32(out, material.uvScaleX);
+        appendF32(out, material.uvScaleY);
+        appendU32(out, material.preset);
     }
 
     for (const TextureData &texture : model.textures) {
@@ -427,7 +464,7 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
         if (!reader.readU32(version)) {
             return fail(error, path, "cooked: truncated header");
         }
-        if (version != 1u && version != kCookedModelVersion) {
+        if (version < 1u || version > kCookedModelVersion) {
             return fail(error, path, "cooked: unsupported version");
         }
     }
@@ -507,6 +544,59 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
                     return fail(error, path, "model: index out of range");
                 }
             }
+            if (version >= 4u) {
+                u32 lodCount = 0;
+                if (!reader.readU32(lodCount) || lodCount > 16u) {
+                    return fail(error, path, "model: invalid lod count");
+                }
+                primitive.lods.resize(lodCount);
+                for (MeshLod &lod : primitive.lods) {
+                    u32 lodVertexCount = 0;
+                    u32 lodIndexCount = 0;
+                    if (!reader.readU32(lodVertexCount) || !reader.readU32(lodIndexCount) ||
+                        lodVertexCount > 16u * 1024u * 1024u ||
+                        lodIndexCount > 64u * 1024u * 1024u) {
+                        return fail(error, path, "model: invalid lod header");
+                    }
+                    if (static_cast<u64>(lodVertexCount) * 80u > reader.size - reader.at ||
+                        static_cast<u64>(lodIndexCount) * 4u > reader.size - reader.at) {
+                        return fail(error, path, "model: truncated lod data");
+                    }
+                    lod.vertices.resize(lodVertexCount);
+                    for (MeshVertex &vertex : lod.vertices) {
+                        f32 values[12]{};
+                        for (f32 &value : values) {
+                            if (!reader.readF32(value)) {
+                                return fail(error, path, "model: truncated lod vertex");
+                            }
+                        }
+                        vertex.position = Vec3(values[0], values[1], values[2]);
+                        vertex.normal = Vec3(values[3], values[4], values[5]);
+                        vertex.uv = Vec2(values[6], values[7]);
+                        vertex.tangent = Vec3(values[8], values[9], values[10]);
+                        vertex.tangentSign = values[11];
+                        for (u32 k = 0; k < 4u; ++k) {
+                            if (!reader.readU32(vertex.joints[k])) {
+                                return fail(error, path, "model: truncated lod vertex joints");
+                            }
+                        }
+                        for (u32 k = 0; k < 4u; ++k) {
+                            if (!reader.readF32(vertex.weights[k])) {
+                                return fail(error, path, "model: truncated lod vertex weights");
+                            }
+                        }
+                    }
+                    lod.indices.resize(lodIndexCount);
+                    for (u32 &index : lod.indices) {
+                        if (!reader.readU32(index)) {
+                            return fail(error, path, "model: truncated lod index");
+                        }
+                        if (index >= lodVertexCount) {
+                            return fail(error, path, "model: lod index out of range");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -530,6 +620,20 @@ bool loadCookedModel(const char *path, ModelData &out, AssetError *error) noexce
             return fail(error, path, "model: truncated material");
         }
         material.doubleSided = doubleSided != 0;
+        if (version >= 3u) {
+            if (!reader.readU32(material.alphaMode) ||
+                !reader.readF32(material.alphaCutoff) ||
+                !reader.readF32(material.opacity) ||
+                !reader.readF32(material.emissiveIntensity) ||
+                !reader.readF32(material.uvScaleX) ||
+                !reader.readF32(material.uvScaleY) ||
+                !reader.readU32(material.preset)) {
+                return fail(error, path, "model: truncated material v3");
+            }
+            if (material.alphaMode > 2u || material.preset > 4u) {
+                return fail(error, path, "model: invalid material enum");
+            }
+        }
     }
 
     out.textures.resize(textureCount);
