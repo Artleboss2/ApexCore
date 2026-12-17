@@ -473,6 +473,64 @@ bool rayMesh(const Shape &shape, Vec3 position, Quat rotation, Vec3 origin, Vec3
     return true;
 }
 
+bool rayHeightfield(const Shape &shape, Vec3 origin, Vec3 direction, f32 maxDistance, f32 &t,
+                    Vec3 &normal) noexcept
+{
+    if (shape.heightResolution < 2u || !(shape.heightSize > 0.0f) || shape.heights.empty()) {
+        return false;
+    }
+    const f32 half = shape.heightSize * 0.5f;
+    const f32 cellSize = shape.heightSize / static_cast<f32>(shape.heightResolution - 1u);
+    const f32 step = std::fmax(0.05f, std::fmin(cellSize * 0.5f, 0.5f));
+    auto inside = [&](Vec3 p) noexcept {
+        return p.x >= -half && p.x <= half && p.z >= -half && p.z <= half;
+    };
+    auto diffAt = [&](f32 distance) noexcept {
+        const Vec3 p = origin + direction * distance;
+        return p.y - shape.heightAtLocal(p.x, p.z);
+    };
+    f32 prevT = 0.0f;
+    f32 prevDiff = diffAt(0.0f);
+    if (inside(origin) && prevDiff <= 0.0f) {
+        t = 0.0f;
+        normal = shape.heightNormalLocal(origin.x, origin.z);
+        return true;
+    }
+    const u32 maxSteps = 8192u;
+    for (u32 i = 1u; i <= maxSteps; ++i) {
+        const f32 distance = static_cast<f32>(i) * step;
+        if (distance > maxDistance) {
+            break;
+        }
+        const Vec3 p = origin + direction * distance;
+        if (!inside(p)) {
+            prevT = distance;
+            prevDiff = p.y - shape.heightAtLocal(clampf(p.x, -half, half), clampf(p.z, -half, half));
+            continue;
+        }
+        const f32 diff = p.y - shape.heightAtLocal(p.x, p.z);
+        if (diff <= 0.0f && prevDiff > 0.0f) {
+            f32 lo = prevT;
+            f32 hi = distance;
+            for (u32 k = 0; k < 20u; ++k) {
+                const f32 mid = (lo + hi) * 0.5f;
+                if (diffAt(mid) > 0.0f) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            t = (lo + hi) * 0.5f;
+            const Vec3 hitPoint = origin + direction * t;
+            normal = shape.heightNormalLocal(hitPoint.x, hitPoint.z);
+            return true;
+        }
+        prevT = distance;
+        prevDiff = diff;
+    }
+    return false;
+}
+
 bool raycastShape(const Shape &shape, Vec3 position, Quat rotation, Vec3 origin, Vec3 direction,
                   f32 maxDistance, f32 &t, Vec3 &normal) noexcept
 {
@@ -487,6 +545,18 @@ bool raycastShape(const Shape &shape, Vec3 position, Quat rotation, Vec3 origin,
                           shape.capsuleHalfHeight, maxDistance, t, normal);
     case ShapeType::Mesh:
         return rayMesh(shape, position, rotation, origin, direction, maxDistance, t, normal);
+    case ShapeType::Heightfield: {
+        const Vec3 localOrigin = rotateInverse(rotation, origin - position);
+        const Vec3 localDir = rotateInverse(rotation, direction);
+        f32 hitT = 0.0f;
+        Vec3 localNormal(0.0f, 1.0f, 0.0f);
+        if (!rayHeightfield(shape, localOrigin, localDir, maxDistance, hitT, localNormal)) {
+            return false;
+        }
+        t = hitT;
+        normal = rotate(rotation, localNormal);
+        return true;
+    }
     case ShapeType::Compound: {
         bool found = false;
         f32 best = maxDistance;
@@ -543,7 +613,8 @@ bool overlapShapesAt(const Shape &shapeA, Vec3 posA, Quat rotA, const Shape &sha
         }
         return false;
     }
-    if (shapeA.type == ShapeType::Mesh || shapeB.type == ShapeType::Mesh) {
+    if (shapeA.type == ShapeType::Mesh || shapeB.type == ShapeType::Mesh ||
+        shapeA.type == ShapeType::Heightfield || shapeB.type == ShapeType::Heightfield) {
         return shapeA.worldAabb(posA, rotA).overlaps(shapeB.worldAabb(posB, rotB));
     }
     SupportShape sa;
@@ -573,10 +644,53 @@ Body makePartBody(const Body &base, const Shape &shape, Vec3 position, Quat rota
 
 bool convexOverlap(const Body &a, const Body &b) noexcept
 {
-    if (a.shape.type == ShapeType::Mesh || b.shape.type == ShapeType::Mesh) {
+    if (a.shape.type == ShapeType::Mesh || b.shape.type == ShapeType::Mesh ||
+        a.shape.type == ShapeType::Heightfield || b.shape.type == ShapeType::Heightfield) {
         return a.aabb.overlaps(b.aabb);
     }
     return overlapShapesAt(a.shape, a.position, a.rotation, b.shape, b.position, b.rotation);
+}
+
+bool contactWithHeightfield(const Body &hf, const Body &other, bool hfIsA,
+                            std::vector<Contact> &out) noexcept
+{
+    if (hf.shape.type != ShapeType::Heightfield || other.shape.type == ShapeType::Heightfield) {
+        return false;
+    }
+    const f32 half = hf.shape.heightSize * 0.5f;
+    const Vec3 local = rotateInverse(hf.rotation, other.position - hf.position);
+    if (local.x < -half || local.x > half || local.z < -half || local.z > half) {
+        return false;
+    }
+    f32 extent = 0.0f;
+    if (other.shape.type == ShapeType::Sphere) {
+        extent = other.shape.sphereRadius;
+    } else if (other.shape.type == ShapeType::Capsule) {
+        extent = other.shape.capsuleRadius + other.shape.capsuleHalfHeight;
+    } else if (other.shape.type == ShapeType::Box) {
+        extent = other.shape.boxHalfExtents.y;
+    } else {
+        return false;
+    }
+    const f32 surfaceY = hf.position.y + hf.shape.heightAtLocal(local.x, local.z);
+    const f32 bottom = other.position.y - extent;
+    if (bottom >= surfaceY) {
+        return false;
+    }
+    const f32 penetration = surfaceY - bottom;
+    Vec3 normal = normalize(rotate(hf.rotation, hf.shape.heightNormalLocal(local.x, local.z)));
+    Contact contact;
+    contact.a = hfIsA ? hf.id : other.id;
+    contact.b = hfIsA ? other.id : hf.id;
+    contact.point = Vec3(other.position.x, surfaceY, other.position.z);
+    contact.normal = hfIsA ? normal : -normal;
+    contact.penetration = penetration;
+    contact.friction = std::sqrt(std::fmax(0.0f, hf.friction * other.friction));
+    contact.restitution = std::fmax(hf.restitution, other.restitution);
+    contact.normalImpulse = 0.0f;
+    contact.tangentImpulse = 0.0f;
+    out.push_back(contact);
+    return true;
 }
 
 } // namespace
@@ -704,6 +818,19 @@ BodyId PhysicsWorld::addBody(const BodyDesc &desc) noexcept
                 !std::isfinite(part.localPosition.z) || !std::isfinite(part.localRotation.x) ||
                 !std::isfinite(part.localRotation.y) || !std::isfinite(part.localRotation.z) ||
                 !std::isfinite(part.localRotation.w)) {
+                return kInvalidBody;
+            }
+        }
+    }
+    if (desc.shape.type == ShapeType::Heightfield) {
+        const u32 res = desc.shape.heightResolution;
+        if (res < 2u || res > 65u || !(desc.shape.heightSize > 0.0f) ||
+            !std::isfinite(desc.shape.heightSize) ||
+            desc.shape.heights.size() != static_cast<usize>(res) * res) {
+            return kInvalidBody;
+        }
+        for (f32 h : desc.shape.heights) {
+            if (!std::isfinite(h)) {
                 return kInvalidBody;
             }
         }
@@ -1292,6 +1419,19 @@ void PhysicsWorld::collectContacts(const Body &a, const Shape &shapeA, Vec3 posA
         }
         return;
     }
+    if (shapeA.type == ShapeType::Heightfield || shapeB.type == ShapeType::Heightfield) {
+        if (shapeA.type == ShapeType::Heightfield && shapeB.type == ShapeType::Heightfield) {
+            return;
+        }
+        Body partA = makePartBody(a, shapeA, posA, rotA);
+        Body partB = makePartBody(b, shapeB, posB, rotB);
+        if (shapeA.type == ShapeType::Heightfield) {
+            (void)contactWithHeightfield(partA, partB, true, out);
+        } else {
+            (void)contactWithHeightfield(partB, partA, false, out);
+        }
+        return;
+    }
     if (shapeA.type == ShapeType::Mesh || shapeB.type == ShapeType::Mesh) {
         if (shapeA.type == ShapeType::Mesh && shapeB.type == ShapeType::Mesh) {
             return;
@@ -1363,6 +1503,10 @@ void PhysicsWorld::detectContacts() noexcept
             (void)contactWithMesh(*a, *b, true, contacts_);
         } else if (b->shape.type == ShapeType::Mesh) {
             (void)contactWithMesh(*b, *a, false, contacts_);
+        } else if (a->shape.type == ShapeType::Heightfield) {
+            (void)contactWithHeightfield(*a, *b, true, contacts_);
+        } else if (b->shape.type == ShapeType::Heightfield) {
+            (void)contactWithHeightfield(*b, *a, false, contacts_);
         } else {
             Contact contact;
             if (contactBetween(*a, *b, contact)) {
@@ -1699,6 +1843,38 @@ bool PhysicsWorld::raycastStatic(Vec3 origin, Vec3 direction, f32 maxDistance, R
     return found;
 }
 
+bool PhysicsWorld::heightAt(f32 x, f32 z, f32 &height, Vec3 *normal, BodyId *body) const noexcept
+{
+    bool found = false;
+    f32 best = -1.0e30f;
+    for (const Body &b : bodies_) {
+        if (!b.alive || b.type != BodyType::Static || b.trigger ||
+            b.shape.type != ShapeType::Heightfield) {
+            continue;
+        }
+        const Vec3 local = rotateInverse(b.rotation, Vec3(x, b.position.y, z) - b.position);
+        const f32 half = b.shape.heightSize * 0.5f;
+        if (local.x < -half || local.x > half || local.z < -half || local.z > half) {
+            continue;
+        }
+        const f32 surfaceY = b.position.y + b.shape.heightAtLocal(local.x, local.z);
+        if (!found || surfaceY > best) {
+            found = true;
+            best = surfaceY;
+            if (normal != nullptr) {
+                *normal = normalize(rotate(b.rotation, b.shape.heightNormalLocal(local.x, local.z)));
+            }
+            if (body != nullptr) {
+                *body = b.id;
+            }
+        }
+    }
+    if (found) {
+        height = best;
+    }
+    return found;
+}
+
 bool PhysicsWorld::overlapStatic(const Shape &shape, Vec3 position, Quat rotation,
                                  u32 layerMask) const noexcept
 {
@@ -1742,7 +1918,7 @@ bool PhysicsWorld::overlapSphere(Vec3 center, f32 radius, std::vector<BodyId> &o
         if (b->trigger && !includeTriggers) {
             continue;
         }
-        if (b->shape.type == ShapeType::Mesh) {
+        if (b->shape.type == ShapeType::Mesh || b->shape.type == ShapeType::Heightfield) {
             if (b->aabb.overlaps(queryBox)) {
                 out.push_back(id);
             }
@@ -1781,7 +1957,7 @@ bool PhysicsWorld::overlapBox(Vec3 center, Vec3 halfExtents, Quat rotation,
         if (b->trigger && !includeTriggers) {
             continue;
         }
-        if (b->shape.type == ShapeType::Mesh) {
+        if (b->shape.type == ShapeType::Mesh || b->shape.type == ShapeType::Heightfield) {
             if (b->aabb.overlaps(queryBox)) {
                 out.push_back(id);
             }
@@ -1816,6 +1992,17 @@ bool PhysicsWorld::overlapsStatic(const Shape &shape, Vec3 position, Quat rotati
             continue;
         }
         if (!b.aabb.overlaps(box)) {
+            continue;
+        }
+        if (b.shape.type == ShapeType::Heightfield) {
+            const Vec3 local = rotateInverse(b.rotation, position - b.position);
+            const f32 half = b.shape.heightSize * 0.5f;
+            if (local.x >= -half && local.x <= half && local.z >= -half && local.z <= half) {
+                const f32 surfaceY = b.position.y + b.shape.heightAtLocal(local.x, local.z);
+                if (box.min.y <= surfaceY) {
+                    return true;
+                }
+            }
             continue;
         }
         if (b.shape.type == ShapeType::Mesh) {
@@ -1860,7 +2047,9 @@ bool PhysicsWorld::resolveCharacter(CharacterController &controller, Vec3 displa
         for (int iteration = 0; iteration < 8; ++iteration) {
             bool any = false;
             for (const Body &b : bodies_) {
-                if (!b.alive || b.trigger || b.invMass > 0.0f) {
+                // Dynamic bodies block the character too, so a hero cannot
+                // walk through crates and ragdoll pieces.
+                if (!b.alive || b.trigger) {
                     continue;
                 }
                 if (!b.aabb.overlaps(controller.shape.worldAabb(position, identity))) {
@@ -1868,7 +2057,24 @@ bool PhysicsWorld::resolveCharacter(CharacterController &controller, Vec3 displa
                 }
                 ContactManifold best;
                 bool found = false;
-                if (b.shape.type == ShapeType::Mesh) {
+                if (b.shape.type == ShapeType::Heightfield) {
+                    const Vec3 local = rotateInverse(b.rotation, position - b.position);
+                    const f32 half = b.shape.heightSize * 0.5f;
+                    if (local.x >= -half && local.x <= half && local.z >= -half && local.z <= half) {
+                        const f32 surfaceY = b.position.y + b.shape.heightAtLocal(local.x, local.z);
+                        const f32 bottom = position.y - controller.shape.minExtent() -
+                                           (controller.shape.type == ShapeType::Capsule
+                                                ? controller.shape.capsuleHalfHeight
+                                                : 0.0f);
+                        if (bottom < surfaceY) {
+                            best.hit = true;
+                            best.normal = Vec3(0.0f, -1.0f, 0.0f);
+                            best.penetration = surfaceY - bottom;
+                            best.point = Vec3(position.x, surfaceY, position.z);
+                            found = true;
+                        }
+                    }
+                } else if (b.shape.type == ShapeType::Mesh) {
                     for (const Triangle &tri : b.shape.triangles) {
                         SupportShape sa;
                         sa.shape = &controller.shape;
