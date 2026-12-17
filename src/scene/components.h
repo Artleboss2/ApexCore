@@ -48,6 +48,15 @@ struct RenderComponent {
     f32 roughness = 0.65f;
     f32 metallic = 0.0f;
     Vec3 emissive{0.0f, 0.0f, 0.0f};
+    // Extended material parameters (scene text tokens alpha/cutoff/opacity/
+    // doubleSided/emissiveIntensity/uvScale/preset).
+    renderer::AlphaMode alphaMode = renderer::AlphaMode::Opaque;
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    bool doubleSided = false;
+    f32 emissiveIntensity = 1.0f;
+    Vec2 uvScale{1.0f, 1.0f};
+    renderer::MaterialPreset preset = renderer::MaterialPreset::DefaultPbr;
     // Cooked model reference. assetToken is the runtime registry handle token
     // (0 until the engine resolves assetPath; 0 with an empty path is a
     // built-in mesh entity). assetPath persists in the scene text and binary.
