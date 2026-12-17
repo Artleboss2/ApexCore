@@ -11,6 +11,7 @@
 #include "core/arena.h"
 #include "core/fixed_timestep.h"
 #include "core/frame_stats.h"
+#include "platform/gamepad.h"
 #include "platform/window.h"
 #include "renderer/mesh.h"
 #include "renderer/renderer.h"
@@ -159,6 +160,8 @@ struct Engine::Impl {
 
     World world;
     Camera camera;
+    ::apex::ui::Context uiSystem;
+    ::apex::audio::Audio audioSystem;
     FixedTimestep timestep{kFixedTimestep};
     FrameStats stats;
 
@@ -471,6 +474,14 @@ bool Engine::init(const Config &config) noexcept
 
     impl->camera.lookFrom(Vec3(0.0f, 12.0f, 20.0f), Vec3(0.0f, 2.0f, 0.0f));
 
+    // SDF font atlas, UI node/state tables. Built once, freed by shutdown().
+    if (!impl->uiSystem.init()) {
+        std::fprintf(stderr, "[Renderbud] UI context allocation failed\n");
+        impl->window.destroy();
+        delete impl;
+        return false;
+    }
+
     impl->gpu = backend::gpuBackend();
     bool gpuAllowed = true;
     if (const char *renderer = std::getenv("APEX_RENDERER")) {
@@ -489,6 +500,12 @@ bool Engine::init(const Config &config) noexcept
         } else {
             std::printf("[Renderbud] GPU backend unavailable, falling back to CPU rasterizer\n");
         }
+    }
+    if (impl->audioSystem.init()) {
+        std::printf("[Renderbud] audio: %s | latency %.1f ms\n", impl->audioSystem.backendName(),
+                    static_cast<double>(impl->audioSystem.latency()) * 1000.0);
+    } else {
+        std::fprintf(stderr, "[Renderbud] audio init failed, continuing silently\n");
     }
     std::printf("[Renderbud] mode: %s | render %ux%u | window %ux%u\n",
                 impl->gpuActive ? impl->gpu->name : "CPU rasterizer (software)",
@@ -510,6 +527,7 @@ void Engine::shutdown() noexcept
         impl_->gpu->destroy();
     }
     impl_->gpuActive = false;
+    impl_->audioSystem.shutdown();
     impl_->window.destroy();
     delete impl_;
     impl_ = nullptr;
@@ -557,23 +575,25 @@ bool Engine::run(Game &game) noexcept
         engine.renderer.begin(engine.clearColor);
         const f32 alpha = engine.timestep.alpha();
         const Mat4 viewProjection = engine.camera.viewProjection();
+        engine.world.updateRenderTransforms(alpha);
         const u32 count = engine.world.count();
 
         for (u32 i = 0; i < count; ++i) {
-            Vec3 position;
-            Vec3 rotation;
-            engine.world.renderState(i, alpha, position, rotation);
-            const Vec3 scale = engine.world.scaleAt(i);
+            if (!engine.world.hasRenderAt(i)) {
+                continue;
+            }
+            const Mat4 &model = engine.world.renderMatrixAt(i);
 
-            const Mat4 model = Mat4::translation(position) * Mat4::rotationY(rotation.y) *
-                               Mat4::rotationX(rotation.x) * Mat4::rotationZ(rotation.z) *
-                               Mat4::scaling(scale);
-
-            // Texture repeat count from the size of the entity and the scale of
-            // its material: a 2 m brick face shows 25 cm bricks, a 20 m lawn
-            // shows five repeats, whatever the object.
-            const f32 extent = std::fmax(std::fabs(scale.x),
-                                         std::fmax(std::fabs(scale.y), std::fabs(scale.z)));
+            // Texture repeat count from the world size of the entity and the
+            // scale of its material: a 2 m brick face shows 25 cm bricks, a
+            // 20 m lawn shows five repeats, whatever the object.
+            const f32 sx = std::sqrt(model.m[0] * model.m[0] + model.m[1] * model.m[1] +
+                                     model.m[2] * model.m[2]);
+            const f32 sy = std::sqrt(model.m[4] * model.m[4] + model.m[5] * model.m[5] +
+                                     model.m[6] * model.m[6]);
+            const f32 sz = std::sqrt(model.m[8] * model.m[8] + model.m[9] * model.m[9] +
+                                     model.m[10] * model.m[10]);
+            const f32 extent = std::fmax(sx, std::fmax(sy, sz));
             const f32 meters = renderer::textureMeters(engine.world.textureAt(i));
             const f32 repeat = extent > 0.0f ? extent / meters : 1.0f;
             const renderer::Material material{engine.world.roughnessAt(i),
@@ -663,7 +683,38 @@ bool Engine::run(Game &game) noexcept
             continue;
         }
 
+        // UI frame: the engine feeds the back buffer and the platform input,
+        // the game draws widgets in onOverlay(), then the context lays out and
+        // renders the overlay before the window blit.
+        ::apex::ui::Input uiInput;
+        uiInput.mouse = Vec2(static_cast<f32>(engine.window.mouseX()),
+                             static_cast<f32>(engine.window.mouseY()));
+        uiInput.mouseClick = Vec2(static_cast<f32>(engine.window.clickX()),
+                                  static_cast<f32>(engine.window.clickY()));
+        uiInput.mouseDown = engine.window.mouseDown(0);
+        uiInput.mousePressed = engine.window.mouseClicked(0);
+        for (u32 k = 0; k < 256u; ++k) {
+            uiInput.keys[k] = engine.window.keyDown(static_cast<int>(k));
+        }
+        uiInput.nextChar = [](void *user) -> char {
+            return static_cast<platform::Window *>(user)->nextChar();
+        };
+        uiInput.charUser = &engine.window;
+        platform::GamepadState pad;
+        platform::pollGamepad(pad);
+        uiInput.gamepad.connected = pad.connected;
+        uiInput.gamepad.leftX = pad.leftX;
+        uiInput.gamepad.leftY = pad.leftY;
+        uiInput.gamepad.up = pad.up;
+        uiInput.gamepad.down = pad.down;
+        uiInput.gamepad.left = pad.left;
+        uiInput.gamepad.right = pad.right;
+        uiInput.gamepad.confirm = pad.confirm;
+        uiInput.gamepad.cancel = pad.cancel;
+        engine.uiSystem.beginFrame(engine.target, engine.config.renderWidth,
+                                   engine.config.renderHeight, uiInput);
         game.onOverlay(*this);
+        engine.uiSystem.endFrame();
         if (engine.gpuActive) {
             if (!engine.gpu->present()) {
                 std::printf("[Renderbud] GPU present failed, falling back to CPU rasterizer\n");
@@ -789,6 +840,16 @@ Camera &Engine::camera() noexcept
     return impl_->camera;
 }
 
+::apex::audio::Audio &Engine::audio() noexcept
+{
+    return impl_->audioSystem;
+}
+
+::apex::ui::Context &Engine::ui() noexcept
+{
+    return impl_->uiSystem;
+}
+
 renderer::PatchScene &Engine::patches() noexcept
 {
     return impl_->patches;
@@ -844,24 +905,31 @@ f32 Engine::frameMs() const noexcept
 
 void Engine::fillRect(i32 x, i32 y, i32 width, i32 height, Vec3 color) noexcept
 {
-    if (impl_ == nullptr) {
+    if (impl_ == nullptr || impl_->target == nullptr) {
         return;
     }
-    impl_->window.fillRect(x, y, width, height, packColor(color));
+    const backend::overlay::Clip clip{0, 0, static_cast<i32>(impl_->config.renderWidth),
+                                      static_cast<i32>(impl_->config.renderHeight)};
+    backend::overlay::fillRect(impl_->target, impl_->config.renderWidth,
+                               impl_->config.renderHeight, clip, static_cast<f32>(x),
+                               static_cast<f32>(y), static_cast<f32>(width),
+                               static_cast<f32>(height), packColor(color), 255u);
 }
 
 void Engine::drawText(i32 x, i32 y, Vec3 color, const char *text, i32 pixelSize,
                       bool bold) noexcept
 {
-    if (impl_ == nullptr) {
+    if (impl_ == nullptr || impl_->target == nullptr) {
         return;
     }
-    impl_->window.drawText(x, y, packColor(color), text, pixelSize, bold);
+    impl_->uiSystem.drawTextPixels(impl_->target, impl_->config.renderWidth,
+                                   impl_->config.renderHeight, x, y, text, pixelSize,
+                                   packColor(color), 255u, bold);
 }
 
 i32 Engine::textWidth(const char *text, i32 pixelSize) const noexcept
 {
-    return impl_ != nullptr ? impl_->window.textWidth(text, pixelSize) : 0;
+    return impl_ != nullptr ? impl_->uiSystem.textWidth(text, pixelSize) : 0;
 }
 
 char Engine::nextChar() noexcept
