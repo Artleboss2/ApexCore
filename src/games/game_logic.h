@@ -25,7 +25,10 @@ struct JumpAids {
 };
 
 // First-person look: the mouse movement of a frame turns the view, and the
-// pitch stops at `pitchLimit` so the aim never flips over the head.
+// pitch stops at `pitchLimit` so the aim never flips over the head. Moving the
+// mouse to the right turns right: yaw decreases, matching the rotationY
+// convention of the entities (the camera forward and the weapon use the same
+// yaw).
 struct Look {
     apex::f32 yaw = 0.0f;
     apex::f32 pitch = 0.0f;
@@ -34,6 +37,18 @@ struct Look {
     void reset() noexcept;
     void move(apex::f32 deltaX, apex::f32 deltaY, apex::f32 sensitivity) noexcept;
 };
+
+// Camera axes built from a look. forward is where the view and the shot ray
+// point, right is the screen-right axis: a yaw produced by moving the mouse
+// right must give a positive forward.x, so the view, the weapon and the raycast
+// all turn the same way.
+struct ViewBasis {
+    apex::Vec3 forward;
+    apex::Vec3 right;
+    apex::Vec3 up;
+};
+
+[[nodiscard]] ViewBasis viewBasis(apex::f32 yaw, apex::f32 pitch) noexcept;
 
 // Time between a target appearing and the shot that hits it. The clock is
 // monotonic per session, so a target seen for six seconds reports six seconds,
