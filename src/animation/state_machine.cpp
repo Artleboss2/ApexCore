@@ -20,6 +20,16 @@ bool StateMachine::init(const Skeleton *skeleton, const std::vector<AnimationCli
     states_ = states;
     transitions_ = transitions;
     initialState_ = initialState;
+    const usize jointCount = skeleton->joints.size();
+    currentPose_.joints.reserve(jointCount);
+    targetPose_.joints.reserve(jointCount);
+    worldScratch_.reserve(jointCount);
+    readyScratch_.reserve(jointCount);
+    usize eventReserve = 16u + transitions.size() * 4u;
+    for (const AnimationClip &clip : *clips) {
+        eventReserve += clip.events.size() * 2u;
+    }
+    events_.reserve(eventReserve);
     reset();
     return true;
 }
@@ -185,10 +195,21 @@ void StateMachine::update(f32 dt, Pose &outPose, RootMotion &outRootMotion) noex
                 previousTime);
     const auto emitClipEvents = [&](const AnimationClip &clip, f32 from, f32 to, bool loop,
                                     u32 state) {
-        std::vector<ClipEvent> clipEvents;
-        collectClipEvents(clip, from, to, loop, clipEvents);
-        for (const ClipEvent &clipEvent : clipEvents) {
-            emit(AnimationEvent::Type::Clip, clipEvent.name, state, clipEvent.time);
+        if (clip.events.empty()) {
+            return;
+        }
+        const auto emitRange = [&](f32 rangeFrom, f32 rangeTo) {
+            for (const ClipEvent &clipEvent : clip.events) {
+                if (clipEvent.time > rangeFrom && clipEvent.time <= rangeTo) {
+                    emit(AnimationEvent::Type::Clip, clipEvent.name, state, clipEvent.time);
+                }
+            }
+        };
+        if (loop && clip.duration > 0.0f && to < from) {
+            emitRange(from, clip.duration);
+            emitRange(-1.0f, to);
+        } else {
+            emitRange(from, to);
         }
     };
     emitClipEvents(currentClip, previousTime, currentTime_, currentState.loop, currentState_);
@@ -215,9 +236,9 @@ void StateMachine::update(f32 dt, Pose &outPose, RootMotion &outRootMotion) noex
     // keep the character in place by restoring the root bind transform.
     if (rootMotionEnabled_ && !skeleton_->joints.empty()) {
         const u32 root = 0u;
-        std::vector<Mat4> world;
-        skeleton_->computeWorld(outPose, world);
-        const Mat4 rootWorld = root < world.size() ? world[root] : Mat4::identity();
+        skeleton_->computeWorld(outPose, worldScratch_, readyScratch_);
+        const Mat4 rootWorld =
+            root < worldScratch_.size() ? worldScratch_[root] : Mat4::identity();
         if (hasPreviousRoot_) {
             const Mat4 delta = mat4Inverse(previousRootWorld_) * rootWorld;
             outRootMotion.deltaTranslation = Vec3(delta.m[12], delta.m[13], delta.m[14]);
