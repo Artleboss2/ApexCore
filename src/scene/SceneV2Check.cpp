@@ -266,7 +266,7 @@ void testPrefabs() noexcept
           "nested prefab world position");
 }
 
-bool compareWorlds(const World &a, const World &b) noexcept
+bool compareWorlds(const World &a, const World &b, bool compareAnimation = true) noexcept
 {
     if (a.aliveCount() != b.aliveCount()) {
         return false;
@@ -337,6 +337,37 @@ bool compareWorlds(const World &a, const World &b) noexcept
         if (std::strcmp(a.scriptAt(ea), b.scriptAt(eb)) != 0) {
             return false;
         }
+        if (compareAnimation) {
+            const scene::AnimationComponent *aa = a.animationAt(ea);
+            const scene::AnimationComponent *ab = b.animationAt(eb);
+            if ((aa == nullptr) != (ab == nullptr)) {
+                return false;
+            }
+            if (aa != nullptr) {
+                if (aa->clipCount != ab->clipCount) {
+                    return false;
+                }
+                for (u32 c = 0; c < aa->clipCount && c < scene::kMaxAnimationClips; ++c) {
+                    const scene::AnimationClip &ca = aa->clips[c];
+                    const scene::AnimationClip &cb = ab->clips[c];
+                    if (std::strcmp(ca.name, cb.name) != 0 ||
+                        !near(ca.duration, cb.duration) || ca.loop != cb.loop ||
+                        ca.keyCount != cb.keyCount) {
+                        return false;
+                    }
+                    for (u32 k = 0; k < ca.keyCount && k < scene::kMaxAnimationKeys; ++k) {
+                        const scene::AnimationKey &ka = ca.keys[k];
+                        const scene::AnimationKey &kb = cb.keys[k];
+                        if (!near(ka.time, kb.time) ||
+                            !nearVec(ka.transform.position, kb.transform.position) ||
+                            !nearVec(ka.transform.rotation, kb.transform.rotation) ||
+                            !nearVec(ka.transform.scale, kb.transform.scale)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         ++slotB;
     }
     return true;
@@ -377,6 +408,28 @@ void testRoundTrip() noexcept
     source.setColliderRaw(child, collider);
     source.setScriptRaw(child, "spin");
 
+    // Node animation: two clips on the child, the first with two keys.
+    scene::AnimationComponent animation;
+    animation.clipCount = 2u;
+    std::snprintf(animation.clips[0].name, sizeof(animation.clips[0].name), "%s", "Walk");
+    animation.clips[0].duration = 2.0f;
+    animation.clips[0].loop = true;
+    animation.clips[0].keyCount = 2u;
+    animation.clips[0].keys[0].time = 0.0f;
+    animation.clips[0].keys[0].transform.position = Vec3(0.0f, 0.0f, 0.0f);
+    animation.clips[0].keys[0].transform.scale = Vec3(1.0f);
+    animation.clips[0].keys[1].time = 2.0f;
+    animation.clips[0].keys[1].transform.position = Vec3(1.0f, 2.0f, 3.0f);
+    animation.clips[0].keys[1].transform.rotation = Vec3(0.25f, 0.5f, 0.75f);
+    animation.clips[0].keys[1].transform.scale = Vec3(2.0f, 2.0f, 2.0f);
+    std::snprintf(animation.clips[1].name, sizeof(animation.clips[1].name), "%s", "Pulse");
+    animation.clips[1].duration = 0.5f;
+    animation.clips[1].loop = false;
+    animation.clips[1].keyCount = 1u;
+    animation.clips[1].keys[0].time = 0.0f;
+    animation.clips[1].keys[0].transform = scene::TransformComponent{};
+    source.setAnimationRaw(child, animation);
+
     const Entity lightEntity = source.createEntity();
     source.setName(lightEntity, "sun");
     source.setLocalPosition(lightEntity, Vec3(0.0f, 10.0f, 0.0f));
@@ -399,13 +452,23 @@ void testRoundTrip() noexcept
     check(scene::loadSceneText(loadedText, textPath, &info, &error), "load text");
     check(info.version == 2u && info.entities == 3u, "text info");
     check(compareWorlds(source, loadedText), "text round-trip identical");
+    {
+        const Entity loadedChild = loadedText.entityAt(1u);
+        const scene::AnimationComponent *loadedAnim = loadedText.animationAt(loadedChild);
+        check(loadedAnim != nullptr && loadedAnim->clipCount == 2u &&
+                  loadedAnim->clips[0].keyCount == 2u &&
+                  std::strcmp(loadedAnim->clips[0].name, "Walk") == 0,
+              "text round-trip keeps animation clips");
+    }
 
     check(scene::saveSceneBinary(source, binPath, "roundtrip", &error), "save binary");
     World loadedBin;
     check(loadedBin.init(arena, 256), "round-trip binary world init");
     check(scene::loadSceneBinary(loadedBin, binPath, &info, &error), "load binary");
     check(info.version == 2u && info.entities == 3u, "binary info");
-    check(compareWorlds(source, loadedBin), "binary round-trip identical");
+    check(compareWorlds(source, loadedBin, false), "binary round-trip identical");
+    check(loadedBin.animationAt(loadedBin.entityAt(1u)) == nullptr,
+          "binary record excludes animation (220-byte layout)");
 
     // Legacy one-line format still loads.
     World legacy;
