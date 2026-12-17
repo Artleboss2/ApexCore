@@ -74,6 +74,25 @@ private:
     scene::RenderComponent after_{};
 };
 
+class AnimationNodeCommand final : public Command {
+public:
+    AnimationNodeCommand(NodeId id, scene::AnimationComponent before,
+                         scene::AnimationComponent after,
+                         const char *label = "Animation")
+        : id_(id), before_(before), after_(after), label_(label != nullptr ? label : "Animation")
+    {
+    }
+    [[nodiscard]] const char *name() const noexcept override { return label_.c_str(); }
+    [[nodiscard]] bool execute(EditorScene &scene) override;
+    [[nodiscard]] bool undo(EditorScene &scene) override;
+
+private:
+    NodeId id_ = kNoNode;
+    scene::AnimationComponent before_{};
+    scene::AnimationComponent after_{};
+    std::string label_;
+};
+
 class ParentNodeCommand final : public Command {
 public:
     ParentNodeCommand(NodeId child, NodeId before, NodeId after)
