@@ -92,12 +92,57 @@ struct LightBuffer {
     u32 count = 0;
 };
 
+// Alpha handling shared by every backend.
+//   Opaque  ignore texture alpha
+//   Mask    discard pixels below alphaCutoff
+//   Blend   sorted back-to-front, source alpha = texture alpha * opacity
+enum class AlphaMode : u32 {
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2,
+};
+
+// Hard-coded material presets. They are plain parameter sets, not a shader graph.
+enum class MaterialPreset : u32 {
+    DefaultPbr = 0,
+    Foliage = 1,
+    Water = 2,
+    Emissive = 3,
+    Glass = 4,
+}; 
+
+inline constexpr u32 kMaterialPresetCount = 5u;
+
 // Material overrides carried by one draw call (the albedo tint is RenderCommand::color).
 struct Material {
     f32 roughness = 0.65f;
     f32 metallic = 0.0f;
-    Vec3 emissive{0.0f, 0.0f, 0.0f};  // linear HDR emission
+    Vec3 emissive{0.0f, 0.0f, 0.0f};  // linear HDR emission before intensity
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    bool doubleSided = false;
+    f32 emissiveIntensity = 1.0f;
+    Vec2 uvScale{1.0f, 1.0f};
+    MaterialPreset preset = MaterialPreset::DefaultPbr;
+    f32 time = 0.0f;  // water UV/normal scroll time in seconds
 };
+
+[[nodiscard]] const char *alphaModeName(AlphaMode mode) noexcept;
+[[nodiscard]] bool parseAlphaMode(const char *name, AlphaMode &out) noexcept;
+[[nodiscard]] const char *materialPresetName(MaterialPreset preset) noexcept;
+[[nodiscard]] bool parseMaterialPreset(const char *name, MaterialPreset &out) noexcept;
+// Returns the parameter set of a preset. Presets are documented in docs/materials.md.
+[[nodiscard]] Material materialPreset(MaterialPreset preset) noexcept;
+// True when the preset adds procedural work (foliage variation or water scroll).
+[[nodiscard]] inline constexpr bool materialPresetAnimated(MaterialPreset preset) noexcept
+{
+    return preset == MaterialPreset::Water;
+}
+[[nodiscard]] inline constexpr bool materialPresetMasked(MaterialPreset preset) noexcept
+{
+    return preset == MaterialPreset::Foliage || preset == MaterialPreset::Glass;
+}
 
 // Command flags shared by every backend. Imported meshes keep their authored
 // UVs, honour the material double-sided flag and may reference a runtime
@@ -107,6 +152,8 @@ enum RenderFlags : u32 {
     kRenderKeepUv = 1u << 1,
     kRenderRuntimeTexture = 1u << 2,
     kRenderImportedMesh = 1u << 3,
+    kRenderAlphaMask = 1u << 4,
+    kRenderAlphaBlend = 1u << 5,
 };
 
 // Runtime textures live after the built-in atlas ids. A table entry holds the
@@ -117,11 +164,16 @@ inline constexpr u32 kRuntimeTextureBase = 1024u;
 
 struct RuntimeTexture {
     f32 *pixels = nullptr;
+    f32 *normalPixels = nullptr;  // same mip layout, null when the page has no normal
     u32 mipCount = 0;
     u32 mipSize[kMaxRuntimeMips]{};
     u32 mipOffset[kMaxRuntimeMips]{};
     f32 texelSize = 64.0f;
     i32 lodOffsetBits = 115 << 23;
+    u32 width = 0;
+    u32 height = 0;
+    u32 pageId = 0;
+    u32 materialId = 0;
 };
 
 struct RuntimeTextureTable {
@@ -133,6 +185,68 @@ struct RuntimeTextureTable {
 {
     return texture >= kRuntimeTextureBase;
 }
+
+// Runtime texture page registry: one entry per material/texture page.
+// The built-in procedural atlas stays separate and is never modified by it.
+inline constexpr u32 kMaxTexturePages = 128u;
+
+struct TexturePage {
+    u32 id = 0;          // runtime texture id (kRuntimeTextureBase + slot)
+    u32 materialId = 0;  // material slot that references the page
+    u32 width = 0;
+    u32 height = 0;
+    u32 mipCount = 0;
+    bool hasNormal = false;
+    const f32 *pixels = nullptr;
+    const f32 *normalPixels = nullptr;
+};
+
+class TexturePageRegistry {
+public:
+    void clear() noexcept;
+    [[nodiscard]] bool add(const TexturePage &page) noexcept;
+    [[nodiscard]] const TexturePage *find(u32 id) const noexcept;
+    [[nodiscard]] const TexturePage *at(u32 index) const noexcept;
+    [[nodiscard]] u32 count() const noexcept { return count_; }
+
+private:
+    TexturePage pages_[kMaxTexturePages]{};
+    u32 count_ = 0;
+};
+
+// One level of a cooked model LOD chain: geometry slice and local bounds.
+struct LodRange {
+    u32 firstVertex = 0;
+    u32 firstIndex = 0;
+    u32 indexCount = 0;
+    Vec3 boundsMin{0.0f, 0.0f, 0.0f};
+    Vec3 boundsMax{0.0f, 0.0f, 0.0f};
+};
+
+// Per-instance model matrices of a batched draw command. The renderer fills
+// these from the source draws when identical draw states are merged; the CPU
+// rasterizer expands them and the GPU backends issue one draw per instance.
+struct InstanceTransform {
+    f32 mvp[16]{};
+    f32 model[16]{};
+};
+
+// Projected-size thresholds for LOD selection: a model whose projected
+// bounding box covers more than kLodScreenSize0 of the screen height/width
+// uses LOD 0, between kLodScreenSize1 and kLodScreenSize0 uses LOD 1, below
+// kLodScreenSize1 uses LOD 2 (when the chain has it).
+inline constexpr f32 kLodScreenSize0 = 0.22f;
+inline constexpr f32 kLodScreenSize1 = 0.07f;
+
+// Per-frame renderer counters: culling, LOD selection and batching activity.
+struct RenderStats {
+    u32 drawsSubmitted = 0;
+    u32 drawCalls = 0;
+    u32 instances = 0;
+    u32 batches = 0;
+    u32 culledBoxes = 0;
+    u32 lodSelected[4]{};
+};
 
 // One draw call. Fixed layout, trivially copyable: the GPU backend and the CPU
 // rasterizer read the exact same struct.
@@ -164,8 +278,19 @@ struct RenderCommand {
     f32 emissiveR = 0.0f;
     f32 emissiveG = 0.0f;
     f32 emissiveB = 0.0f;
+    // Extended material state (alpha, presets, emissive intensity, water time).
+    u32 alphaMode = 0;       // AlphaMode
+    u32 preset = 0;          // MaterialPreset
+    u32 materialId = 0;      // runtime texture page material id
+    f32 alphaCutoff = 0.5f;
+    f32 opacity = 1.0f;
+    f32 emissiveIntensity = 1.0f;
+    f32 animTime = 0.0f;
     f32 mvp[16]{};      // view-projection * model
     f32 model[16]{};    // model matrix, for lighting
+    // Batched draws: instance matrices, instanceCount >= 2. Null for a normal
+    // single-instance command (instanceCount == 1).
+    const InstanceTransform *instances = nullptr;
 };
 
 // Levels of the linear atlas mip chain: 64, 32, 16, 8, 4, 2, 1 texels per tile.
@@ -195,7 +320,8 @@ class Renderer {
 public:
     Renderer() = default;
 
-    [[nodiscard]] bool init(memory::ArenaAllocator &arena, u32 maxCommands) noexcept;
+    [[nodiscard]] bool init(memory::ArenaAllocator &arena, u32 maxCommands,
+                            u32 maxInstances = 0) noexcept;
 
     // Resets the buffer and pushes the clear colour.
     void begin(Vec3 clearColor) noexcept;
@@ -220,8 +346,24 @@ public:
                       u32 color, const Mat4 &model, const Mat4 &viewProjection,
                       const Material &material, bool doubleSided) noexcept;
 
-    // Closes the frame: pushes the present command.
+    // Imported model primitive with a cooked LOD chain. Selects the LOD from the
+    // projected screen size, culls by the local bounding box, then emits the
+    // chosen range. lods[0] is the base mesh, lods[1] LOD 1, ...
+    void drawImportedLod(const LodRange *lods, u32 lodCount, u32 texture, u32 color,
+                         const Mat4 &model, const Mat4 &viewProjection,
+                         const Material &material, bool doubleSided) noexcept;
+
+    // Returns the LOD index for a local bounding box (count >= 1). Exposed so
+    // tools and tests can check the projected-size rule without a frame.
+    [[nodiscard]] static u32 selectLod(const Vec3 &boundsMin, const Vec3 &boundsMax,
+                                       const Mat4 &model, const Mat4 &viewProjection,
+                                       u32 lodCount) noexcept;
+
+    // Closes the frame: batches identical draw states into instanced commands
+    // and pushes the present command.
     void end() noexcept;
+
+    [[nodiscard]] const RenderStats &stats() const noexcept { return stats_; }
 
     [[nodiscard]] const RenderCommand *commands() const noexcept { return commands_; }
     [[nodiscard]] u32 commandCount() const noexcept { return count_; }
@@ -229,11 +371,24 @@ public:
     [[nodiscard]] bool overflowed() const noexcept { return overflowed_; }
 
 private:
+    static bool sameBatchState(const RenderCommand &a, const RenderCommand &b) noexcept;
+    void batchCommands() noexcept;
+
     RenderCommand *commands_ = nullptr;
     u32 maxCommands_ = 0;
     u32 count_ = 0;
     u32 clearColor_ = 0;
     bool overflowed_ = false;
+    RenderStats stats_{};
+    InstanceTransform *instances_ = nullptr;
+    u32 maxInstances_ = 0;
+    u32 *hashTable_ = nullptr;
+    u32 hashSize_ = 0;
+    u32 *batchRep_ = nullptr;
+    u32 *batchCount_ = nullptr;
+    u32 *batchOffset_ = nullptr;
+    u32 *batchCursor_ = nullptr;
+    u32 *commandBatch_ = nullptr;
 };
 
 } // namespace apex::renderer
