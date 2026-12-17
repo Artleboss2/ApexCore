@@ -54,6 +54,55 @@ Shape Shape::compound(std::vector<CompoundPart> parts) noexcept
     return s;
 }
 
+Shape Shape::heightfield(u32 resolution, f32 size, const std::vector<f32> &heights) noexcept
+{
+    Shape s;
+    s.type = ShapeType::Heightfield;
+    s.heightResolution = resolution;
+    s.heightSize = size;
+    s.heights = heights;
+    s.updateAabb();
+    return s;
+}
+
+f32 Shape::heightAtLocal(f32 x, f32 z) const noexcept
+{
+    if (type != ShapeType::Heightfield || heightResolution < 2u ||
+        heights.size() != static_cast<usize>(heightResolution) * heightResolution ||
+        !(heightSize > 0.0f)) {
+        return 0.0f;
+    }
+    const f32 cells = static_cast<f32>(heightResolution - 1u);
+    f32 gx = (x / heightSize + 0.5f) * cells;
+    f32 gz = (z / heightSize + 0.5f) * cells;
+    gx = clampf(gx, 0.0f, cells);
+    gz = clampf(gz, 0.0f, cells);
+    const u32 x0 = static_cast<u32>(gx);
+    const u32 z0 = static_cast<u32>(gz);
+    const u32 x1 = x0 + 1u < heightResolution ? x0 + 1u : x0;
+    const u32 z1 = z0 + 1u < heightResolution ? z0 + 1u : z0;
+    const f32 tx = gx - static_cast<f32>(x0);
+    const f32 tz = gz - static_cast<f32>(z0);
+    const f32 h00 = heights[static_cast<usize>(z0) * heightResolution + x0];
+    const f32 h10 = heights[static_cast<usize>(z0) * heightResolution + x1];
+    const f32 h01 = heights[static_cast<usize>(z1) * heightResolution + x0];
+    const f32 h11 = heights[static_cast<usize>(z1) * heightResolution + x1];
+    const f32 h0 = h00 + (h10 - h00) * tx;
+    const f32 h1 = h01 + (h11 - h01) * tx;
+    return h0 + (h1 - h0) * tz;
+}
+
+Vec3 Shape::heightNormalLocal(f32 x, f32 z) const noexcept
+{
+    if (type != ShapeType::Heightfield || heightResolution < 2u || !(heightSize > 0.0f)) {
+        return Vec3(0.0f, 1.0f, 0.0f);
+    }
+    const f32 eps = heightSize / static_cast<f32>(heightResolution - 1u) * 0.5f;
+    const f32 dx = (heightAtLocal(x + eps, z) - heightAtLocal(x - eps, z)) / (2.0f * eps);
+    const f32 dz = (heightAtLocal(x, z + eps) - heightAtLocal(x, z - eps)) / (2.0f * eps);
+    return normalize(Vec3(-dx, 1.0f, -dz));
+}
+
 Shape shapeFromPart(const CompoundPart &part) noexcept
 {
     switch (part.type) {
@@ -65,6 +114,7 @@ Shape shapeFromPart(const CompoundPart &part) noexcept
         return Shape::capsule(part.capsuleRadius, part.capsuleHalfHeight);
     case ShapeType::Mesh:
     case ShapeType::Compound:
+    case ShapeType::Heightfield:
         break;
     }
     return Shape::box(part.boxHalfExtents);
@@ -98,6 +148,23 @@ void Shape::updateAabb() noexcept
             localAabb.expand(t.b);
             localAabb.expand(t.c);
         }
+        break;
+    }
+    case ShapeType::Heightfield: {
+        if (heightResolution < 2u || heights.empty() || !(heightSize > 0.0f)) {
+            localAabb.min = Vec3(0.0f, 0.0f, 0.0f);
+            localAabb.max = Vec3(0.0f, 0.0f, 0.0f);
+            break;
+        }
+        f32 minH = heights[0];
+        f32 maxH = heights[0];
+        for (f32 h : heights) {
+            minH = std::fmin(minH, h);
+            maxH = std::fmax(maxH, h);
+        }
+        const f32 half = heightSize * 0.5f;
+        localAabb.min = Vec3(-half, minH, -half);
+        localAabb.max = Vec3(half, maxH, half);
         break;
     }
     case ShapeType::Compound: {
@@ -148,8 +215,14 @@ Aabb Shape::worldAabb(Vec3 position, Quat rotation) const noexcept
         out.max = Vec3(std::fmax(a.x, b.x), std::fmax(a.y, b.y), std::fmax(a.z, b.z)) + r;
         break;
     }
-    case ShapeType::Mesh: {
-        if (triangles.empty()) {
+    case ShapeType::Mesh:
+    case ShapeType::Heightfield: {
+        if (type == ShapeType::Mesh && triangles.empty()) {
+            out.min = position;
+            out.max = position;
+            break;
+        }
+        if (type == ShapeType::Heightfield && heights.empty()) {
             out.min = position;
             out.max = position;
             break;
@@ -244,6 +317,9 @@ Vec3 Shape::support(Vec3 position, Quat rotation, Vec3 direction) const noexcept
         }
         return best;
     }
+    case ShapeType::Heightfield: {
+        return position + Vec3(0.0f, localAabb.max.y, 0.0f);
+    }
     case ShapeType::Compound: {
         if (parts.empty()) {
             return position;
@@ -280,6 +356,7 @@ f32 Shape::minExtent() const noexcept
     case ShapeType::Capsule:
         return std::fmax(0.01f, std::fmin(capsuleRadius, capsuleHalfHeight));
     case ShapeType::Mesh:
+    case ShapeType::Heightfield:
         return 0.05f;
     case ShapeType::Compound: {
         if (parts.empty()) {
@@ -334,6 +411,7 @@ void Shape::massProperties(f32 density, f32 &mass, Vec3 &inertia) const noexcept
         break;
     }
     case ShapeType::Mesh:
+    case ShapeType::Heightfield:
         break;
     case ShapeType::Compound: {
         f32 totalMass = 0.0f;
