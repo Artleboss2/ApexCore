@@ -94,6 +94,8 @@ private:
     std::vector<AnimationEvent> events_;
     Pose currentPose_;
     Pose targetPose_;
+    std::vector<Mat4> worldScratch_;
+    std::vector<u8> readyScratch_;
 };
 
 } // namespace apex::animation
