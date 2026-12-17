@@ -13,7 +13,7 @@
 
 namespace apex::script {
 
-class ScriptBindings;
+struct ScriptBindings;
 
 struct ScriptLimits {
     u64 maxSteps = 1000000;
