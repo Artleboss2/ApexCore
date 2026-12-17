@@ -48,6 +48,9 @@ struct AnimationClip {
 [[nodiscard]] Quat sampleQuatTrack(const Track &track, f32 time, Quat fallback) noexcept;
 void sampleClip(const AnimationClip &clip, const Skeleton &skeleton, f32 time,
                 Pose &out) noexcept;
+// Loop flag override for per-entity playback settings.
+void sampleClip(const AnimationClip &clip, const Skeleton &skeleton, f32 time, bool loop,
+                Pose &out) noexcept;
 void collectClipEvents(const AnimationClip &clip, f32 prevTime, f32 newTime, bool loop,
                        std::vector<ClipEvent> &out) noexcept;
 
