@@ -28,6 +28,8 @@ struct SceneNode {
     bool hasLight = false;
     scene::LightComponent light{};
     std::string script;
+    bool hasAnimation = false;
+    scene::AnimationComponent animation{};
 };
 
 struct HierarchyRow {
@@ -73,6 +75,8 @@ public:
                                             const scene::TransformComponent &b) noexcept;
     [[nodiscard]] static bool sameRender(const scene::RenderComponent &a,
                                          const scene::RenderComponent &b) noexcept;
+    [[nodiscard]] static bool sameAnimation(const scene::AnimationComponent &a,
+                                            const scene::AnimationComponent &b) noexcept;
 
 private:
     void flatten(NodeId id, u32 depth, std::vector<NodeId> &visited,
@@ -81,5 +85,11 @@ private:
     std::vector<SceneNode> nodes_;
     NodeId nextId_ = 1;
 };
+
+// Samples a node transform clip at `time`. Loop clips wrap over the duration,
+// one-shot clips clamp. The sampling reuses the animation module's track
+// sampler (linear interpolation on position, Euler rotation and scale).
+[[nodiscard]] bool sampleAnimationClip(const scene::AnimationClip &clip, f32 time,
+                                       scene::TransformComponent &out);
 
 } // namespace apex::editor
