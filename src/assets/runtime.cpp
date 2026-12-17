@@ -40,6 +40,14 @@ void freePixels(std::vector<f32 *> &pixels) noexcept
     pixels.clear();
 }
 
+void freeNormalPixels(std::vector<f32 *> &pixels) noexcept
+{
+    for (f32 *p : pixels) {
+        std::free(p);
+    }
+    pixels.clear();
+}
+
 } // namespace
 
 RuntimeAssets::RuntimeAssets()
@@ -79,6 +87,7 @@ void RuntimeAssets::shutdown() noexcept
         geometry_->runtimeIndexCount = 0u;
     }
     geometry_ = nullptr;
+    pages_.clear();
 }
 
 u32 RuntimeAssets::findFreeTextureSlot() const noexcept
@@ -124,8 +133,33 @@ void RuntimeAssets::releaseTextureSlot(u32 textureIndex) noexcept
     }
     TextureSlot &slot = textures_[textureIndex];
     std::free(slot.pixels);
+    std::free(slot.normalPixels);
     slot = TextureSlot{};
     tableTextures_[textureIndex] = renderer::RuntimeTexture{};
+    rebuildPages();
+}
+
+void RuntimeAssets::rebuildPages() noexcept
+{
+    pages_.clear();
+    for (u32 i = 0u; i < kMaxRuntimeTextures; ++i) {
+        const TextureSlot &slot = textures_[i];
+        if (!slot.alive || slot.pixels == nullptr) {
+            continue;
+        }
+        renderer::TexturePage page;
+        page.id = renderer::kRuntimeTextureBase + i;
+        page.materialId = slot.texture.materialId;
+        page.width = slot.texture.width;
+        page.height = slot.texture.height;
+        page.mipCount = slot.texture.mipCount;
+        page.hasNormal = slot.normalPixels != nullptr;
+        page.pixels = slot.pixels;
+        page.normalPixels = slot.normalPixels;
+        if (!pages_.add(page)) {
+            break;
+        }
+    }
 }
 
 void RuntimeAssets::releaseModelTextures(u32 modelIndex) noexcept
@@ -171,7 +205,8 @@ bool RuntimeAssets::validTextureSlot(RuntimeTextureHandle handle) const noexcept
 
 bool RuntimeAssets::prepareTexture(const TextureData &source,
                                    renderer::RuntimeTexture &outTexture, f32 *&outPixels,
-                                   AssetError *error, const char *path) noexcept
+                                   f32 *&outNormals, AssetError *error,
+                                   const char *path) noexcept
 {
     if (source.mips.empty() || source.mips[0].width == 0u || source.mips[0].height == 0u ||
         source.mips[0].pixels.size() !=
@@ -206,7 +241,11 @@ bool RuntimeAssets::prepareTexture(const TextureData &source,
     }
     f32 *pixels = static_cast<f32 *>(
         std::malloc(static_cast<usize>(totalTexels) * 4u * sizeof(f32)));
-    if (pixels == nullptr) {
+    f32 *normals = static_cast<f32 *>(
+        std::malloc(static_cast<usize>(totalTexels) * 4u * sizeof(f32)));
+    if (pixels == nullptr || normals == nullptr) {
+        std::free(pixels);
+        std::free(normals);
         setAssetError(error, AssetErrorCode::OutOfMemory, path,
                       "runtime: texture allocation failed");
         return false;
@@ -219,6 +258,9 @@ bool RuntimeAssets::prepareTexture(const TextureData &source,
 
     outTexture = renderer::RuntimeTexture{};
     outTexture.pixels = pixels;
+    outTexture.normalPixels = normals;
+    outTexture.width = size;
+    outTexture.height = size;
     outTexture.mipCount = levels;
     outTexture.texelSize = static_cast<f32>(size);
     u32 logSize = 0u;
@@ -245,7 +287,7 @@ bool RuntimeAssets::prepareTexture(const TextureData &source,
                 dst[i * 4u + 0u] = decode[src[i * 4u + 0u]];
                 dst[i * 4u + 1u] = decode[src[i * 4u + 1u]];
                 dst[i * 4u + 2u] = decode[src[i * 4u + 2u]];
-                dst[i * 4u + 3u] = 1.0f;
+                dst[i * 4u + 3u] = static_cast<f32>(src[i * 4u + 3u]) * (1.0f / 255.0f);
             }
             decoded = true;
         } else if (level == 0u) {
@@ -258,7 +300,7 @@ bool RuntimeAssets::prepareTexture(const TextureData &source,
                     dst[di + 0u] = decode[srcBase[si + 0u]];
                     dst[di + 1u] = decode[srcBase[si + 1u]];
                     dst[di + 2u] = decode[srcBase[si + 2u]];
-                    dst[di + 3u] = 1.0f;
+                    dst[di + 3u] = static_cast<f32>(srcBase[si + 3u]) * (1.0f / 255.0f);
                 }
             }
             decoded = true;
@@ -274,45 +316,99 @@ bool RuntimeAssets::prepareTexture(const TextureData &source,
                     const usize i11 =
                         (static_cast<usize>(y * 2u + 1u) * prevSide + x * 2u + 1u) * 4u;
                     const usize di = (static_cast<usize>(y) * side + x) * 4u;
-                    for (u32 c = 0u; c < 3u; ++c) {
+                    for (u32 c = 0u; c < 4u; ++c) {
                         dst[di + c] = (src[i00 + c] + src[i10 + c] + src[i01 + c] +
                                        src[i11 + c]) * 0.25f;
                     }
-                    dst[di + 3u] = 1.0f;
                 }
             }
             decoded = true;
         }
         if (!decoded) {
             std::free(pixels);
+            std::free(normals);
             setAssetError(error, AssetErrorCode::Validation, path,
                           "runtime: texture mip conversion failed");
             return false;
         }
         offset += side * side;
     }
+
+    // Optional tangent-space normal page derived from the luminance height
+    // field, with the same mip layout as the colour page.
+    const u32 baseSide = outTexture.mipSize[0];
+    for (u32 y = 0u; y < baseSide; ++y) {
+        for (u32 x = 0u; x < baseSide; ++x) {
+            auto height = [&](u32 lx, u32 ly) noexcept {
+                const u32 px = lx & (baseSide - 1u);
+                const u32 py = ly & (baseSide - 1u);
+                const f32 *p = pixels + (static_cast<usize>(py) * baseSide + px) * 4u;
+                return 1.0f - (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]);
+            };
+            const f32 hL = height(x + baseSide - 1u, y);
+            const f32 hR = height(x + 1u, y);
+            const f32 hU = height(x, y + baseSide - 1u);
+            const f32 hD = height(x, y + 1u);
+            const Vec3 n = normalize(Vec3(-(hR - hL) * 4.0f, -(hD - hU) * 4.0f, 1.0f));
+            const usize o = (static_cast<usize>(y) * baseSide + x) * 4u;
+            normals[o + 0u] = n.x;
+            normals[o + 1u] = n.y;
+            normals[o + 2u] = n.z;
+            normals[o + 3u] = 0.0f;
+        }
+    }
+    for (u32 level = 1u; level < levels; ++level) {
+        const u32 side = outTexture.mipSize[level];
+        const u32 prevSide = side << 1u;
+        const u32 prevOffset = outTexture.mipOffset[level - 1u];
+        const u32 dstOffset = outTexture.mipOffset[level];
+        const f32 *src = normals + static_cast<usize>(prevOffset) * 4u;
+        f32 *dst = normals + static_cast<usize>(dstOffset) * 4u;
+        for (u32 y = 0u; y < side; ++y) {
+            for (u32 x = 0u; x < side; ++x) {
+                const usize i00 = (static_cast<usize>(y * 2u) * prevSide + x * 2u) * 4u;
+                const usize i10 = (static_cast<usize>(y * 2u) * prevSide + x * 2u + 1u) * 4u;
+                const usize i01 = (static_cast<usize>(y * 2u + 1u) * prevSide + x * 2u) * 4u;
+                const usize i11 =
+                    (static_cast<usize>(y * 2u + 1u) * prevSide + x * 2u + 1u) * 4u;
+                const usize di = (static_cast<usize>(y) * side + x) * 4u;
+                for (u32 c = 0u; c < 3u; ++c) {
+                    dst[di + c] = (src[i00 + c] + src[i10 + c] + src[i01 + c] +
+                                   src[i11 + c]) * 0.25f;
+                }
+                dst[di + 3u] = 0.0f;
+            }
+        }
+    }
     outPixels = pixels;
+    outNormals = normals;
     return true;
 }
 
 bool RuntimeAssets::convertModelTextures(
     const ModelData &data, std::vector<renderer::RuntimeTexture> &outTextures,
-    std::vector<f32 *> &outPixels, AssetError *error, const char *path) noexcept
+    std::vector<f32 *> &outPixels, std::vector<f32 *> &outNormals, AssetError *error,
+    const char *path) noexcept
 {
     outTextures.clear();
     outPixels.clear();
+    outNormals.clear();
     outTextures.reserve(data.textures.size());
     outPixels.reserve(data.textures.size());
+    outNormals.reserve(data.textures.size());
     for (const TextureData &tex : data.textures) {
         renderer::RuntimeTexture converted;
         f32 *pixels = nullptr;
-        if (!prepareTexture(tex, converted, pixels, error, path)) {
+        f32 *normals = nullptr;
+        if (!prepareTexture(tex, converted, pixels, normals, error, path)) {
             freePixels(outPixels);
+            freeNormalPixels(outNormals);
             outTextures.clear();
             return false;
         }
         outTextures.push_back(converted);
         outPixels.push_back(pixels);
+        outNormals.push_back(normals);
     }
     return true;
 }
@@ -329,6 +425,10 @@ bool RuntimeAssets::capacityAllows(const ModelData &addition, u32 replaceIndex) 
             for (const MeshPrimitive &primitive : mesh.primitives) {
                 verts += primitive.vertices.size();
                 indices += primitive.indices.size();
+                for (const MeshLod &lod : primitive.lods) {
+                    verts += lod.vertices.size();
+                    indices += lod.indices.size();
+                }
             }
         }
     };
@@ -358,78 +458,119 @@ void RuntimeAssets::writeGeometry() noexcept
             continue;
         }
         slot.parts.clear();
+        slot.primitiveCount = 0u;
         f32 radius = 0.0f;
+        u32 lodGroup = 0u;
         for (const Mesh &mesh : slot.data.meshes) {
             for (const MeshPrimitive &primitive : mesh.primitives) {
-                const u32 vertexCount = static_cast<u32>(primitive.vertices.size());
-                const u32 indexCount = static_cast<u32>(primitive.indices.size());
-                RuntimeDrawPart part;
-                part.indexCount = indexCount;
+                const u32 lodCount = 1u + static_cast<u32>(primitive.lods.size());
+                u64 chainVertices = primitive.vertices.size();
+                u64 chainIndices = primitive.indices.size();
+                for (const MeshLod &lod : primitive.lods) {
+                    chainVertices += lod.vertices.size();
+                    chainIndices += lod.indices.size();
+                }
+                if (geometry_ != nullptr &&
+                    (geometry_->runtimeVertexCount + chainVertices >
+                         geometry_->runtimeVertexCapacity ||
+                     geometry_->runtimeIndexCount + chainIndices > geometry_->runtimeIndexCapacity)) {
+                    ++lodGroup;
+                    continue;
+                }
+                RuntimeDrawPart basePart;
                 if (primitive.material >= 0 &&
                     static_cast<usize>(primitive.material) < slot.data.materials.size()) {
                     const Material &mat = slot.data.materials[static_cast<usize>(primitive.material)];
-                    part.baseColor = mat.baseColor;
-                    part.metallic = mat.metallic;
-                    part.roughness = mat.roughness;
-                    part.emissive = mat.emissive;
-                    part.doubleSided = mat.doubleSided;
+                    basePart.baseColor = mat.baseColor;
+                    basePart.metallic = mat.metallic;
+                    basePart.roughness = mat.roughness;
+                    basePart.emissive = mat.emissive;
+                    basePart.doubleSided = mat.doubleSided;
+                    basePart.alphaMode = static_cast<renderer::AlphaMode>(mat.alphaMode);
+                    basePart.alphaCutoff = mat.alphaCutoff;
+                    basePart.opacity = mat.opacity;
+                    basePart.emissiveIntensity = mat.emissiveIntensity;
+                    basePart.uvScale = Vec2(mat.uvScaleX, mat.uvScaleY);
+                    basePart.preset = static_cast<renderer::MaterialPreset>(mat.preset);
+                    basePart.materialId = static_cast<u32>(primitive.material);
                     if (mat.baseColorTexture >= 0 &&
                         static_cast<usize>(mat.baseColorTexture) <
                             slot.embeddedTextures.size()) {
                         const u32 texSlot =
                             slot.embeddedTextures[static_cast<usize>(mat.baseColorTexture)];
                         if (texSlot < kMaxRuntimeTextures && textures_[texSlot].alive) {
-                            part.texture = renderer::kRuntimeTextureBase + texSlot;
+                            basePart.texture = renderer::kRuntimeTextureBase + texSlot;
                         }
                     }
                 }
-                if (part.texture == 0u) {
-                    part.texture = static_cast<u32>(renderer::TextureId::White);
+                if (basePart.texture == 0u) {
+                    basePart.texture = static_cast<u32>(renderer::TextureId::White);
                 }
-                for (const MeshVertex &v : primitive.vertices) {
-                    const f32 l = length(v.position);
-                    if (l > radius) {
-                        radius = l;
+                auto uploadLevel = [&](const std::vector<MeshVertex> &vertices,
+                                       const std::vector<u32> &indices, u32 lodLevel) noexcept {
+                    RuntimeDrawPart part = basePart;
+                    const u32 vertexCount = static_cast<u32>(vertices.size());
+                    const u32 indexCount = static_cast<u32>(indices.size());
+                    part.indexCount = indexCount;
+                    part.lodGroup = lodGroup;
+                    part.lodLevel = lodLevel;
+                    part.lodCount = lodCount;
+                    Vec3 mn = vertices.empty() ? Vec3(0.0f) : vertices[0].position;
+                    Vec3 mx = mn;
+                    for (const MeshVertex &v : vertices) {
+                        const f32 l = length(v.position);
+                        if (l > radius) {
+                            radius = l;
+                        }
+                        mn.x = v.position.x < mn.x ? v.position.x : mn.x;
+                        mn.y = v.position.y < mn.y ? v.position.y : mn.y;
+                        mn.z = v.position.z < mn.z ? v.position.z : mn.z;
+                        mx.x = v.position.x > mx.x ? v.position.x : mx.x;
+                        mx.y = v.position.y > mx.y ? v.position.y : mx.y;
+                        mx.z = v.position.z > mx.z ? v.position.z : mx.z;
                     }
+                    part.boundsMin = mn;
+                    part.boundsMax = mx;
+                    if (geometry_ != nullptr) {
+                        part.firstVertex =
+                            geometry_->runtimeVertexBase + geometry_->runtimeVertexCount;
+                        part.firstIndex =
+                            geometry_->runtimeIndexBase + geometry_->runtimeIndexCount;
+                        for (u32 vi = 0u; vi < vertexCount; ++vi) {
+                            const MeshVertex &src = vertices[vi];
+                            renderer::Vertex &dst = geometry_->vertices[part.firstVertex + vi];
+                            dst.position = src.position;
+                            dst.normal = src.normal;
+                            dst.uv = src.uv;
+                            dst.tangent = src.tangent;
+                            dst.tangentSign = src.tangentSign >= 0.0f ? 1.0f : -1.0f;
+                        }
+                        for (u32 ii = 0u; ii < indexCount; ++ii) {
+                            geometry_->indices[part.firstIndex + ii] = indices[ii];
+                        }
+                        geometry_->runtimeVertexCount += vertexCount;
+                        geometry_->runtimeIndexCount += indexCount;
+                    }
+                    slot.parts.push_back(part);
+                };
+                uploadLevel(primitive.vertices, primitive.indices, 0u);
+                for (u32 l = 0u; l < primitive.lods.size(); ++l) {
+                    uploadLevel(primitive.lods[l].vertices, primitive.lods[l].indices, l + 1u);
                 }
-                if (geometry_ != nullptr) {
-                    if (geometry_->runtimeVertexCount + vertexCount >
-                            geometry_->runtimeVertexCapacity ||
-                        geometry_->runtimeIndexCount + indexCount >
-                            geometry_->runtimeIndexCapacity) {
-                        continue;
-                    }
-                    part.firstVertex =
-                        geometry_->runtimeVertexBase + geometry_->runtimeVertexCount;
-                    part.firstIndex =
-                        geometry_->runtimeIndexBase + geometry_->runtimeIndexCount;
-                    for (u32 vi = 0u; vi < vertexCount; ++vi) {
-                        const MeshVertex &src = primitive.vertices[vi];
-                        renderer::Vertex &dst =
-                            geometry_->vertices[part.firstVertex + vi];
-                        dst.position = src.position;
-                        dst.normal = src.normal;
-                        dst.uv = src.uv;
-                        dst.tangent = src.tangent;
-                        dst.tangentSign = src.tangentSign >= 0.0f ? 1.0f : -1.0f;
-                    }
-                    for (u32 ii = 0u; ii < indexCount; ++ii) {
-                        geometry_->indices[part.firstIndex + ii] = primitive.indices[ii];
-                    }
-                    geometry_->runtimeVertexCount += vertexCount;
-                    geometry_->runtimeIndexCount += indexCount;
-                }
-                slot.parts.push_back(part);
+                ++slot.primitiveCount;
+                ++lodGroup;
             }
         }
         slot.materialCount = static_cast<u32>(slot.data.materials.size());
         slot.radius = radius;
     }
+    rebuildPages();
 }
 
 bool RuntimeAssets::allocateModelSlot(const char *path, ModelData &&data,
                                       const std::vector<renderer::RuntimeTexture> &textures,
-                                      std::vector<f32 *> &pixels, bool reloadExisting,
+                                      std::vector<f32 *> &pixels,
+                                      std::vector<f32 *> &normals, bool reloadExisting,
                                       u32 existingIndex, RuntimeModelHandle &outHandle,
                                       AssetError *error) noexcept
 {
@@ -438,12 +579,14 @@ bool RuntimeAssets::allocateModelSlot(const char *path, ModelData &&data,
         index = findFreeModelSlot();
         if (index == 0xFFFFFFFFu) {
             freePixels(pixels);
+            freeNormalPixels(normals);
             setAssetError(error, AssetErrorCode::OutOfMemory, path,
                           "runtime: model registry is full");
             return false;
         }
     } else if (index >= kMaxRuntimeModels || !models_[index].alive) {
         freePixels(pixels);
+        freeNormalPixels(normals);
         setAssetError(error, AssetErrorCode::InvalidArgument, path,
                       "runtime: invalid model handle");
         return false;
@@ -462,6 +605,7 @@ bool RuntimeAssets::allocateModelSlot(const char *path, ModelData &&data,
                 releaseTextureSlot(used);
             }
             freePixels(pixels);
+            freeNormalPixels(normals);
             if (reloadExisting) {
                 // The old textures were freed; leave the old model data intact
                 // but without texture bindings to avoid dangling slot indices.
@@ -482,9 +626,19 @@ bool RuntimeAssets::allocateModelSlot(const char *path, ModelData &&data,
         slot.refCount = 1u;
         slot.modelOwned = true;
         slot.texture = textures[i];
+        slot.texture.pageId = renderer::kRuntimeTextureBase + texSlot;
+        slot.texture.materialId = 0u;
+        for (usize mi = 0u; mi < data.materials.size(); ++mi) {
+            if (data.materials[mi].baseColorTexture == static_cast<i32>(i)) {
+                slot.texture.materialId = static_cast<u32>(mi);
+                break;
+            }
+        }
         slot.pixels = pixels[i];
+        slot.normalPixels = normals[i];
         tableTextures_[texSlot] = slot.texture;
         pixels[i] = nullptr;
+        normals[i] = nullptr;
         newTextures.push_back(texSlot);
     }
 
@@ -551,7 +705,8 @@ RuntimeModelHandle RuntimeAssets::loadModel(const char *path, AssetError *error)
 
     std::vector<renderer::RuntimeTexture> textures;
     std::vector<f32 *> pixels;
-    if (!convertModelTextures(data, textures, pixels, &localError, path)) {
+    std::vector<f32 *> normals;
+    if (!convertModelTextures(data, textures, pixels, normals, &localError, path)) {
         if (error != nullptr) {
             *error = localError;
         }
@@ -559,8 +714,8 @@ RuntimeModelHandle RuntimeAssets::loadModel(const char *path, AssetError *error)
     }
 
     RuntimeModelHandle handle;
-    if (!allocateModelSlot(path, std::move(data), textures, pixels, false, 0u, handle,
-                           &localError)) {
+    if (!allocateModelSlot(path, std::move(data), textures, pixels, normals, false, 0u,
+                           handle, &localError)) {
         if (error != nullptr) {
             *error = localError;
         }
@@ -605,7 +760,8 @@ bool RuntimeAssets::reloadModel(RuntimeModelHandle handle, AssetError *error) no
 
     std::vector<renderer::RuntimeTexture> textures;
     std::vector<f32 *> pixels;
-    if (!convertModelTextures(data, textures, pixels, &localError, path.c_str())) {
+    std::vector<f32 *> normals;
+    if (!convertModelTextures(data, textures, pixels, normals, &localError, path.c_str())) {
         if (error != nullptr) {
             *error = localError;
         }
@@ -621,6 +777,7 @@ bool RuntimeAssets::reloadModel(RuntimeModelHandle handle, AssetError *error) no
     if (freeTextures + static_cast<u32>(slot.embeddedTextures.size()) <
         static_cast<u32>(textures.size())) {
         freePixels(pixels);
+        freeNormalPixels(normals);
         setAssetError(&localError, AssetErrorCode::OutOfMemory, path.c_str(),
                       "runtime: texture registry is full");
         if (error != nullptr) {
@@ -631,7 +788,7 @@ bool RuntimeAssets::reloadModel(RuntimeModelHandle handle, AssetError *error) no
 
     const u32 oldGeneration = slot.generation;
     RuntimeModelHandle reloaded;
-    if (!allocateModelSlot(path.c_str(), std::move(data), textures, pixels, true,
+    if (!allocateModelSlot(path.c_str(), std::move(data), textures, pixels, normals, true,
                            handle.index, reloaded, &localError)) {
         if (error != nullptr) {
             *error = localError;
@@ -799,7 +956,7 @@ RuntimeModelInfo RuntimeAssets::modelInfo(RuntimeModelHandle handle) const noexc
         return info;
     }
     const ModelSlot &slot = models_[handle.index];
-    info.primitiveCount = static_cast<u32>(slot.parts.size());
+    info.primitiveCount = slot.primitiveCount;
     info.materialCount = slot.materialCount;
     info.textureCount = static_cast<u32>(slot.embeddedTextures.size());
     info.radius = slot.radius;
@@ -886,12 +1043,15 @@ RuntimeTextureHandle RuntimeAssets::loadTexture(const char *path,
     }
     renderer::RuntimeTexture converted;
     f32 *pixels = nullptr;
-    if (!prepareTexture(data, converted, pixels, &localError, path)) {
+    f32 *normals = nullptr;
+    if (!prepareTexture(data, converted, pixels, normals, &localError, path)) {
         if (error != nullptr) {
             *error = localError;
         }
         return RuntimeTextureHandle{};
     }
+    converted.pageId = renderer::kRuntimeTextureBase + index;
+    converted.materialId = index;
     TextureSlot &slot = textures_[index];
     slot = TextureSlot{};
     slot.alive = true;
@@ -904,7 +1064,9 @@ RuntimeTextureHandle RuntimeAssets::loadTexture(const char *path,
     slot.path = path;
     slot.texture = converted;
     slot.pixels = pixels;
+    slot.normalPixels = normals;
     tableTextures_[index] = converted;
+    rebuildPages();
     RuntimeTextureHandle handle;
     handle.index = index;
     handle.generation = slot.generation;
@@ -936,16 +1098,22 @@ bool RuntimeAssets::reloadTexture(RuntimeTextureHandle handle, AssetError *error
     }
     renderer::RuntimeTexture converted;
     f32 *pixels = nullptr;
-    if (!prepareTexture(data, converted, pixels, &localError, slot.path.c_str())) {
+    f32 *normals = nullptr;
+    if (!prepareTexture(data, converted, pixels, normals, &localError, slot.path.c_str())) {
         if (error != nullptr) {
             *error = localError;
         }
         return false;
     }
+    converted.pageId = renderer::kRuntimeTextureBase + handle.index;
+    converted.materialId = handle.index;
     std::free(slot.pixels);
+    std::free(slot.normalPixels);
     slot.texture = converted;
     slot.pixels = pixels;
+    slot.normalPixels = normals;
     tableTextures_[handle.index] = converted;
+    rebuildPages();
     return true;
 }
 
