@@ -99,6 +99,41 @@ struct Material {
     Vec3 emissive{0.0f, 0.0f, 0.0f};  // linear HDR emission
 };
 
+// Command flags shared by every backend. Imported meshes keep their authored
+// UVs, honour the material double-sided flag and may reference a runtime
+// texture (texture id >= kRuntimeTextureBase) instead of the built-in atlas.
+enum RenderFlags : u32 {
+    kRenderDoubleSided = 1u << 0,
+    kRenderKeepUv = 1u << 1,
+    kRenderRuntimeTexture = 1u << 2,
+    kRenderImportedMesh = 1u << 3,
+};
+
+// Runtime textures live after the built-in atlas ids. A table entry holds the
+// linear-light RGBA pixels of all mip levels back to back and the per-level
+// side/offset, so the rasterizer builds its sampler descriptors once per draw.
+inline constexpr u32 kMaxRuntimeMips = 10u;  // up to 512x512
+inline constexpr u32 kRuntimeTextureBase = 1024u;
+
+struct RuntimeTexture {
+    f32 *pixels = nullptr;
+    u32 mipCount = 0;
+    u32 mipSize[kMaxRuntimeMips]{};
+    u32 mipOffset[kMaxRuntimeMips]{};
+    f32 texelSize = 64.0f;
+    i32 lodOffsetBits = 115 << 23;
+};
+
+struct RuntimeTextureTable {
+    const RuntimeTexture *items = nullptr;
+    u32 count = 0;
+};
+
+[[nodiscard]] inline constexpr bool isRuntimeTexture(u32 texture) noexcept
+{
+    return texture >= kRuntimeTextureBase;
+}
+
 // One draw call. Fixed layout, trivially copyable: the GPU backend and the CPU
 // rasterizer read the exact same struct.
 struct RenderCommand {
@@ -110,6 +145,7 @@ struct RenderCommand {
     u32 firstIndex = 0;
     u32 firstVertex = 0;
     u32 instanceCount = 1;
+    u32 flags = 0;  // RenderFlags
     // Texture repeat count for this draw: a 60 m road tile must not stretch one
     // 64 px image across 60 m, it has to tile.
     f32 uvScaleX = 1.0f;
@@ -177,6 +213,12 @@ public:
     void drawRange(u32 firstVertex, u32 firstIndex, u32 indexCount, TextureId texture,
                    u32 color, const Mat4 &model, const Mat4 &viewProjection,
                    Vec2 uvScale) noexcept;
+
+    // Imported mesh primitive: base-vertex slice of the shared geometry, PBR
+    // material from the cooked asset and either a built-in or runtime texture.
+    void drawImported(u32 firstVertex, u32 firstIndex, u32 indexCount, u32 texture,
+                      u32 color, const Mat4 &model, const Mat4 &viewProjection,
+                      const Material &material, bool doubleSided) noexcept;
 
     // Closes the frame: pushes the present command.
     void end() noexcept;
