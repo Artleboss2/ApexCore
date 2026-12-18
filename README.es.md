@@ -58,9 +58,9 @@ Tres consecuencias, que se convirtieron en las reglas del proyecto:
 
 | Ejecutable | Tipo | Controles |
 | --- | --- | --- |
-| `Renderbud Platformer` | plataformas 2D, cámara ortográfica, colisiones AABB, gravedad, salto, monedas, bandera de meta | A/D o flechas, Espacio para saltar, R para reiniciar |
-| `Renderbud Aim Trainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, R para reiniciar, Escape libera el puntero |
-| `Renderbud Drive` | simulador de conducción 3D: modelo de bicicleta (distancia entre ejes, dirección, fuerza del motor, resistencia), pista ovalada, bordillos, luces de freno, cronómetro de vuelta | W/S acelerar y frenar, A/D girar, R para reiniciar |
+| `Renderbud Platformer` | plataformas 2D, cámara ortográfica, colisiones AABB, gravedad, salto, monedas, bandera de meta | A/D o flechas, Espacio para saltar, Ctrl+Mayús+R para reiniciar |
+| `Renderbud Aim Trainer` | entrenador de puntería en primera persona: pistola en vista subjetiva, dianas en un campo de tiro, sesión de 60 s | ratón para apuntar, clic izquierdo para disparar, Ctrl+Mayús+R para reiniciar, Ctrl+Mayús+S abre los ajustes, Escape libera el puntero |
+| `Renderbud Drive` | simulador de conducción 3D: modelo de bicicleta (distancia entre ejes, dirección, fuerza del motor, resistencia), pista ovalada, bordillos, luces de freno, cronómetro de vuelta | W/S acelerar y frenar, A/D girar, Ctrl+Mayús+R para reiniciar |
 
 El personaje del juego de plataformas es un conjunto de siete cajas texturizadas
 (cuerpo, cabeza, gorra, brazos, piernas) animadas por rotación. La pistola del
