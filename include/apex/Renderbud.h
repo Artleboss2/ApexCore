@@ -226,6 +226,9 @@ public:
                                          physics::PhysicsConfig{}) noexcept;
     [[nodiscard]] physics::PhysicsWorld *physics() noexcept;
     [[nodiscard]] const physics::PhysicsWorld *physics() const noexcept;
+    // Physics body of the terrain collider, kInvalidBody when there is no
+    // terrain or physics is disabled.
+    [[nodiscard]] physics::BodyId terrainPhysicsBody() const noexcept;
     // Optional script host. loadScript() loads a script file, binds the shared
     // world/audio/UI/input bindings and starts hot-reload polling. scripts()
     // returns null until a script is loaded.
@@ -256,6 +259,18 @@ public:
     // Exposure of the linear HDR pipeline, applied before ACES tone mapping.
     // 1.0 is the neutral value. APEX_EXPOSURE sets the starting value.
     void setExposure(f32 exposure) noexcept;
+    // Runtime render quality controls. Buffers are allocated for the Config
+    // values at init, so a game can start at the highest quality and lower
+    // these settings without reallocating. Shadow quality: 0 off, 1 low, 2
+    // medium, 3 high. Resolution is clamped to the allocated capacity. Bloom
+    // and SSAO quality: 0 off..3 high. FXAA can be toggled when the engine was
+    // initialised without MSAA. Occlusion culling is on by default.
+    void setShadowQuality(u32 quality) noexcept;
+    void setShadowResolution(u32 resolution) noexcept;
+    void setBloomQuality(u32 quality) noexcept;
+    void setSsaoQuality(u32 quality) noexcept;
+    void setFxaaEnabled(bool enabled) noexcept;
+    void setOcclusionEnabled(bool enabled) noexcept;
     void setStatus(const char *text) noexcept;
 
     // Restricts the 3D pass to one rectangle of the frame, in back-buffer
