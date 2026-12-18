@@ -145,6 +145,7 @@ add_library(renderbud STATIC
   src/net/server.cpp
   src/sim/simulation.cpp
   src/platform/gamepad.cpp
+  src/platform/auto_update.cpp
   src/audio/audio.cpp
   ${APEX_PLATFORM_SOURCES}
   ${APEX_AUDIO_SOURCES}
@@ -161,7 +162,7 @@ target_include_directories(renderbud
 # Windows back buffer blit: GDI only, no GPU library, no OpenGL. ole32 is
 # used by the WASAPI backend.
 if(WIN32)
-  target_link_libraries(renderbud PUBLIC gdi32 user32 ole32 ws2_32)
+  target_link_libraries(renderbud PUBLIC gdi32 user32 ole32 ws2_32 winhttp)
 endif()
 
 # Linux window layer: libX11, libwayland-client, libxkbcommon and
@@ -372,6 +373,21 @@ foreach(game ${APEX_GAMES})
     $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
   )
 endforeach()
+
+# Personal aimbot test build: same Aim Trainer with a built-in aimbot (F1) to
+# test that nothing blocks it. Not part of the installer, never built into the
+# normal RenderbudAimTrainer.exe.
+add_executable(ApexAimTrainerTest src/games/AimTrainer.cpp src/games/game_logic.cpp
+               ${APEX_ICON_SOURCE})
+set_target_properties(ApexAimTrainerTest PROPERTIES OUTPUT_NAME "RenderbudAimTrainerTest")
+if(WIN32)
+  set_target_properties(ApexAimTrainerTest PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+target_link_libraries(ApexAimTrainerTest PRIVATE renderbud)
+target_compile_definitions(ApexAimTrainerTest PRIVATE APEX_AIMBOT_BUILD=1)
+target_compile_options(ApexAimTrainerTest PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3;-fno-exceptions;-fno-rtti;-Wall;-Wextra;-Werror>
+)
 
 # Headless scene check: hierarchy, components, command buffer, prefabs, text and
 # binary round-trip, and a 10 000 entity load/save test.
