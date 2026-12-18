@@ -16,6 +16,9 @@
 //   Renderbud-Setup.exe                 window, install for the current user
 //   Renderbud-Setup.exe --silent        no window, for scripts and tests
 //   Renderbud-Setup.exe --dir=<path>    install somewhere else
+//   Renderbud-Setup.exe --wait-pid=N    wait for process N to exit first
+//   Renderbud-Setup.exe --launch=<exe>  start this exe after a silent install
+//   --no-shortcuts, --no-registry       skip those parts (local update tests)
 //   Uninstall.exe --uninstall          remove files, shortcuts and registry
 //
 // Everything installs under %LOCALAPPDATA%\Renderbud, so no administrator prompt
@@ -45,7 +48,7 @@ constexpr int kWindowHeight = 380;
 constexpr UINT kTimerId = 1;
 constexpr int kPayloadResource = 101;
 constexpr const wchar_t *kAppName = L"Renderbud";
-constexpr const wchar_t *kVersion = L"1.2.0";
+constexpr const wchar_t *kVersion = L"1.3.0";
 constexpr const wchar_t *kRegKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Renderbud";
 
@@ -59,6 +62,10 @@ std::wstring gInstallDir;
 bool gSilent = false;
 bool gUninstall = false;
 bool gSlow = false;
+bool gNoShortcuts = false;
+bool gNoRegistry = false;
+DWORD gWaitPid = 0;
+std::wstring gLaunchExe;
 ULONGLONG gDoneTick = 0;
 HWND gWindow = nullptr;
 HBITMAP gBackBuffer = nullptr;
@@ -156,15 +163,23 @@ std::wstring widen(const std::string &text) noexcept
 
 bool writeFile(const std::wstring &path, const lz::u8 *data, lz::u32 size) noexcept
 {
-    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return false;
+    // An update can run while another Renderbud app is still closing its exe:
+    // retry for a few seconds before giving up.
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            const bool ok = WriteFile(file, data, size, &written, nullptr) != 0 &&
+                            written == size;
+            CloseHandle(file);
+            if (ok) {
+                return true;
+            }
+        }
+        Sleep(100);
     }
-    DWORD written = 0;
-    const bool ok = WriteFile(file, data, size, &written, nullptr) != 0 && written == size;
-    CloseHandle(file);
-    return ok;
+    return false;
 }
 
 // --------------------------------------------------------------- shortcuts
@@ -198,8 +213,8 @@ void removeShortcuts() noexcept
     const std::wstring desktop = knownFolder(FOLDERID_Desktop);
     const wchar_t *names[] = {L"Renderbud", L"Renderbud Editor", L"Renderbud Show",
                               L"Renderbud Drive", L"Renderbud Platformer",
-                              L"Renderbud Aim Trainer", L"ApexDrive", L"ApexPlatformer",
-                              L"ApexAimTrainer"};
+                              L"Renderbud Aim Trainer", L"Renderbud Aim Trainer Test",
+                              L"ApexDrive", L"ApexPlatformer", L"ApexAimTrainer"};
 
     for (const wchar_t *name : names) {
         if (!programs.empty()) {
@@ -235,6 +250,9 @@ bool createShortcuts() noexcept
         {L"Renderbud Drive", L"RenderbudDrive.exe", L"3D driving simulator"},
         {L"Renderbud Platformer", L"RenderbudPlatformer.exe", L"2D platformer"},
         {L"Renderbud Aim Trainer", L"RenderbudAimTrainer.exe", L"First-person aim trainer"},
+        // Only present on a machine that keeps the personal aimbot test build.
+        {L"Renderbud Aim Trainer Test", L"RenderbudAimTrainerTest.exe",
+         L"Personal aim trainer test build with aimbot (F1)"},
     };
 
     for (const Item &item : items) {
@@ -330,6 +348,15 @@ void installWorker() noexcept
     // finished while the Start menu stays empty.
     const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
 
+    // Auto-update: the app that started us must exit before its exe is replaced.
+    if (gWaitPid != 0) {
+        const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, gWaitPid);
+        if (process != nullptr) {
+            (void)WaitForSingleObject(process, 60000);
+            CloseHandle(process);
+        }
+    }
+
     gProgress.store(2);
     if (!extractPayload()) {
         if (comReady) {
@@ -374,9 +401,14 @@ void installWorker() noexcept
     }
     gProgress.store(92);
 
-    const bool shortcuts = createShortcuts();
+    bool shortcuts = true;
+    if (!gNoShortcuts) {
+        shortcuts = createShortcuts();
+    }
     gProgress.store(96);
-    writeRegistry();
+    if (!gNoRegistry) {
+        writeRegistry();
+    }
     gProgress.store(100);
     if (comReady) {
         CoUninitialize();
@@ -785,6 +817,22 @@ bool installSilently() noexcept
     return gState.load() == 1;
 }
 
+void launchInstalledApp() noexcept
+{
+    if (gLaunchExe.empty()) {
+        return;
+    }
+    std::wstring command = L"\"" + gLaunchExe + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       gInstallDir.c_str(), &startup, &process) != 0) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 bool uninstallSilently() noexcept
 {
     uninstallWorker();
@@ -811,6 +859,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             gUninstall = true;
         } else if (argument.rfind(L"--dir=", 0) == 0) {
             gInstallDir = argument.substr(6);
+        } else if (argument.rfind(L"--wait-pid=", 0) == 0) {
+            gWaitPid = static_cast<DWORD>(wcstoul(argument.c_str() + 11, nullptr, 10));
+        } else if (argument.rfind(L"--launch=", 0) == 0) {
+            gLaunchExe = argument.substr(9);
+        } else if (argument == L"--no-shortcuts") {
+            gNoShortcuts = true;
+        } else if (argument == L"--no-registry") {
+            gNoRegistry = true;
         }
     }
     if (arguments != nullptr) {
@@ -844,6 +900,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     int result = 0;
     if (gSilent) {
         const bool ok = gUninstall ? uninstallSilently() : installSilently();
+        if (ok && !gUninstall) {
+            launchInstalledApp();
+        }
         result = ok ? 0 : 1;
     } else {
         std::thread worker([] {
