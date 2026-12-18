@@ -1321,6 +1321,58 @@ void Engine::setExposure(f32 exposure) noexcept
     }
 }
 
+void Engine::setShadowQuality(u32 quality) noexcept
+{
+    if (impl_ != nullptr) {
+        const u32 clamped = quality > 3u ? 3u : quality;
+        impl_->config.shadowQuality = clamped;
+        impl_->raster.setShadowQuality(static_cast<renderer::ShadowQuality>(clamped));
+    }
+}
+
+void Engine::setShadowResolution(u32 resolution) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->raster.setShadowResolution(resolution);
+    }
+}
+
+void Engine::setBloomQuality(u32 quality) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->raster.setBloomQuality(quality);
+    }
+}
+
+void Engine::setSsaoQuality(u32 quality) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->raster.setSsaoQuality(quality);
+    }
+}
+
+void Engine::setFxaaEnabled(bool enabled) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->raster.setFxaaEnabled(enabled);
+    }
+}
+
+void Engine::setOcclusionEnabled(bool enabled) noexcept
+{
+    if (impl_ != nullptr) {
+        impl_->raster.setOcclusionEnabled(enabled);
+    }
+}
+
+physics::BodyId Engine::terrainPhysicsBody() const noexcept
+{
+    if (impl_ == nullptr || !impl_->physicsEnabled) {
+        return physics::kInvalidBody;
+    }
+    return static_cast<physics::BodyId>(impl_->terrainBodyId);
+}
+
 void Engine::setViewport(i32 x, i32 y, i32 width, i32 height) noexcept
 {
     if (impl_ != nullptr) {
