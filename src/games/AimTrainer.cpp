@@ -3,13 +3,13 @@
 // The pistol is a small assembly of textured boxes attached to the camera; the
 // targets are flat square plates on an asphalt range, as in a CS-style aim
 // trainer. Mouse look, click to shoot, 60 second session, score and accuracy in
-// the title bar. Tab opens the settings: sensitivity, performance mode (real
-// render cost: shadows, SSAO, bloom, FXAA and occlusion culling; targets stay
-// at six), crosshair colour and target colour.
+// the title bar. Ctrl+Maj+S opens the settings: sensitivity, performance mode
+// (real render cost: shadows, SSAO, bloom, FXAA and occlusion culling; targets
+// stay at six), crosshair colour and target colour.
 //
 // A separate personal test build (APEX_AIMBOT_BUILD) adds a built-in aimbot,
-// toggled with F1, used only to check that no anti-cheat blocks it. The normal
-// game never compiles that code.
+// toggled with Ctrl+Maj+A, used only to check that no anti-cheat blocks it. The
+// normal game never compiles that code.
 
 #include <cmath>
 #include <cstdio>
@@ -88,14 +88,16 @@ private:
     gamelogic::AimSettings settings_;
     apex::u32 spawnCounter_ = 0;
     bool settingsOpen_ = false;
-    bool tabWasDown_ = false;
+    bool settingsWasDown_ = false;
     bool escWasDown_ = false;
+    bool restartWasDown_ = false;
     bool modeDirty_ = false;
 #ifdef APEX_AIMBOT_BUILD
     bool aimbotEnabled_ = false;
-    bool f1WasDown_ = false;
+    bool aimbotChordWasDown_ = false;
     apex::f32 aimbotCooldown_ = 0.0f;
     apex::u32 aimbotShots_ = 0;
+    apex::f32 hudRemaining_ = 4.0f;
 #endif
 
     Target targets_[kTargetCount]{};
@@ -375,7 +377,7 @@ void AimTrainer::updateStatus(apex::Engine &engine) noexcept
 {
     const apex::u32 accuracy = shots_ > 0 ? (hits_ * 100u) / shots_ : 0u;
     std::snprintf(status_, sizeof(status_),
-                  "Score: %u | Precision: %u%% | Serie: %u | Ref: %.2f s | Temps: %u s | Tab: reglages",
+                  "Score: %u | Precision: %u%% | Serie: %u | Ref: %.2f s | Temps: %u s | Ctrl+Maj+S: reglages",
                   static_cast<unsigned>(score_), static_cast<unsigned>(accuracy),
                   static_cast<unsigned>(aim_.streak), static_cast<double>(aim_.bestReaction),
                   static_cast<unsigned>(time_));
@@ -410,11 +412,15 @@ void AimTrainer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
     // Look, camera and weapon run at the render rate, independent of the 60 Hz
     // fixed step. A click is latched for the next fixed step.
 #ifdef APEX_AIMBOT_BUILD
-    const bool f1 = engine.isKeyDown(apex::Key::F1);
-    if (f1 && !f1WasDown_) {
+    hudRemaining_ = frameSeconds < hudRemaining_ ? hudRemaining_ - frameSeconds : 0.0f;
+    const bool aimbotChord = engine.isKeyDown(apex::Key::Control) &&
+                             engine.isKeyDown(apex::Key::Shift) &&
+                             engine.isKeyDown(apex::Key::A);
+    if (aimbotChord && !aimbotChordWasDown_) {
         aimbotEnabled_ = !aimbotEnabled_;
+        hudRemaining_ = 2.5f;
     }
-    f1WasDown_ = f1;
+    aimbotChordWasDown_ = aimbotChord;
 #endif
     const apex::Vec2 delta = engine.mouseDelta();
     if (!settingsOpen_) {
@@ -442,16 +448,18 @@ void AimTrainer::onOverlay(apex::Engine &engine) noexcept
         drawSettings(engine);
     }
 #ifdef APEX_AIMBOT_BUILD
-    engine.fillRect(8, 8, 300, 38, apex::Vec3(0.07f, 0.03f, 0.03f));
-    char botLine[96];
-    std::snprintf(botLine, sizeof(botLine), "TEST PERSO - AIMBOT %s (F1) - score %u - tirs %u",
-                  aimbotEnabled_ ? "ON" : "OFF", static_cast<unsigned>(score_),
-                  static_cast<unsigned>(aimbotShots_));
-    engine.drawText(14, 14, aimbotEnabled_ ? apex::Vec3(1.0f, 0.35f, 0.30f)
-                                           : apex::Vec3(0.70f, 0.74f, 0.80f),
-                    botLine, 10, true);
-    engine.drawText(14, 30, apex::Vec3(0.70f, 0.74f, 0.80f),
-                    "F1 : activer/couper l'aimbot (test anti-triche local)", 9);
+    if (hudRemaining_ > 0.0f) {
+        engine.fillRect(8, 8, 380, 38, apex::Vec3(0.07f, 0.03f, 0.03f));
+        char botLine[96];
+        std::snprintf(botLine, sizeof(botLine), "TEST PERSO - AIMBOT %s (Ctrl+Maj+A) - score %u - tirs %u",
+                      aimbotEnabled_ ? "ON" : "OFF", static_cast<unsigned>(score_),
+                      static_cast<unsigned>(aimbotShots_));
+        engine.drawText(14, 14, aimbotEnabled_ ? apex::Vec3(1.0f, 0.35f, 0.30f)
+                                               : apex::Vec3(0.70f, 0.74f, 0.80f),
+                        botLine, 10, true);
+        engine.drawText(14, 30, apex::Vec3(0.70f, 0.74f, 0.80f),
+                        "Ctrl+Maj+A : activer/couper l'aimbot (test anti-triche local)", 9);
+    }
 #endif
 }
 
@@ -488,7 +496,7 @@ void AimTrainer::drawSettings(apex::Engine &engine) noexcept
     sub.fontSize = 11;
     sub.color = th.textDim;
     sub.align = apex::ui::Align::Center;
-    ui.label("Renderbud Aim Trainer - Tab ou Echap pour reprendre", sub);
+    ui.label("Renderbud Aim Trainer - Ctrl+Maj+S ou Echap pour reprendre", sub);
 
     apex::f32 sensitivityMilli = settings_.sensitivity * 1000.0f;
     apex::ui::SliderOptions slider;
@@ -672,13 +680,19 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 {
     apex::World &world = engine.world();
 
-    if (engine.isKeyDown(apex::Key::R) && !settingsOpen_) {
+    const bool restartDown = engine.isKeyDown(apex::Key::Control) &&
+                             engine.isKeyDown(apex::Key::Shift) &&
+                             engine.isKeyDown(apex::Key::R);
+    if (restartDown && !restartWasDown_ && !settingsOpen_) {
         restart(engine);
     }
+    restartWasDown_ = restartDown;
 
-    // Tab opens the settings (cursor free, mouse captured again on close).
-    const bool tabDown = engine.isKeyDown(apex::Key::Tab);
-    if (tabDown && !tabWasDown_) {
+    // Ctrl+Maj+S opens the settings (cursor free, mouse captured again on close).
+    const bool settingsDown = engine.isKeyDown(apex::Key::Control) &&
+                              engine.isKeyDown(apex::Key::Shift) &&
+                              engine.isKeyDown(apex::Key::S);
+    if (settingsDown && !settingsWasDown_) {
         settingsOpen_ = !settingsOpen_;
         clicked_ = false;
         if (settingsOpen_) {
@@ -689,7 +703,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
             grabbed_ = true;
         }
     }
-    tabWasDown_ = tabDown;
+    settingsWasDown_ = settingsDown;
     if (modeDirty_) {
         applyPerformanceMode(engine);
         modeDirty_ = false;
@@ -773,7 +787,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 
 #ifdef APEX_AIMBOT_BUILD
 // Personal test aimbot: picks the target closest to the crosshair, turns the
-// view toward its centre and fires when aligned. F1 toggles it; APEX_AIMBOT=1
+// view toward its centre and fires when aligned. Ctrl+Maj+A toggles it; APEX_AIMBOT=1
 // starts with it on (bench and capture tests).
 void AimTrainer::updateAimbot(apex::f32 dt) noexcept
 {
