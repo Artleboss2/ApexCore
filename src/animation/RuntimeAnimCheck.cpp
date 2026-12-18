@@ -304,7 +304,6 @@ SimResult runSimulation(const apex::assets::ModelData &model, u32 threads,
     const f32 dt = 1.0f / 60.0f;
     const u32 kFrames = 120u;
     double skinSum = 0.0;
-    double loopSum = 0.0;
     const auto loopStart = std::chrono::steady_clock::now();
     for (u32 frame = 0u; frame < kFrames; ++frame) {
         if (frame == 20u) {
@@ -318,7 +317,6 @@ SimResult runSimulation(const apex::assets::ModelData &model, u32 threads,
         h.world.updateRenderTransforms(1.0f);
         h.animator.prepareRender(h.world, vp);
         const auto frameEnd = std::chrono::steady_clock::now();
-        loopSum += std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
         skinSum += static_cast<double>(h.animator.stats().lastSkinMs);
 
         for (u32 i = 0u; i < kCount; ++i) {
