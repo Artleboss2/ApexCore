@@ -3,7 +3,9 @@
 // and a state machine, colliders + skeleton ragdoll physics, procedural music
 // and 3D effects, navigation agents and a loopback network demo.
 //
-// Controls: WASD move, Shift run, Space ragdoll impulse, R reset crates.
+// Controls: WASD move, Shift run, Ctrl+Maj+Space ragdoll impulse, Ctrl+Maj+R
+// reset crates. The HUD hides after 5 s to leave the scene clear and skip the
+// overlay work.
 // Without input the hero follows a patrol circle so benchmarks and captures
 // keep loading and unloading cells.
 //
@@ -46,6 +48,7 @@ constexpr u32 kMaxStreamCells = 32u;
 constexpr f32 kHeroRadius = 0.35f;
 constexpr f32 kHeroHalfHeight = 0.55f;
 constexpr f32 kHeroCapsuleCenter = kHeroRadius + kHeroHalfHeight;
+constexpr f32 kHudSeconds = 5.0f;
 
 bool envFlag(const char *name, bool defaultValue) noexcept
 {
@@ -278,26 +281,25 @@ public:
         if (stepCount_ == 8u) {
             triggerRagdoll(engine);
         }
-        if (engine.isKeyDown(Key::Space) && !spaceWasDown_) {
-            spaceWasDown_ = true;
+        const bool modifier = engine.isKeyDown(Key::Control) && engine.isKeyDown(Key::Shift);
+        const bool ragdollDown = modifier && engine.isKeyDown(Key::Space);
+        if (ragdollDown && !spaceWasDown_) {
             if (ragdoll_.valid() && engine.physics() != nullptr) {
                 const Vec3 point = heroPos_ + Vec3(0.0f, 1.2f, 0.0f);
                 (void)animation::applyRagdollImpulse(*engine.physics(), ragdoll_, 2u,
                                                      Vec3(5.5f, 3.2f, -1.5f), point);
                 playImpact(engine, point);
-                std::printf("[showcase] ragdoll impulse (Space)\n");
+                std::printf("[showcase] ragdoll impulse (Ctrl+Maj+Espace)\n");
             } else {
                 triggerRagdoll(engine);
             }
-        } else if (!engine.isKeyDown(Key::Space)) {
-            spaceWasDown_ = false;
         }
-        if (engine.isKeyDown(Key::R) && !resetWasDown_) {
-            resetWasDown_ = true;
+        spaceWasDown_ = ragdollDown;
+        const bool resetDown = modifier && engine.isKeyDown(Key::R);
+        if (resetDown && !resetWasDown_) {
             resetCrates(engine);
-        } else if (!engine.isKeyDown(Key::R)) {
-            resetWasDown_ = false;
         }
+        resetWasDown_ = resetDown;
         updateNetwork(engine, dt);
         if (stepCount_ == 2u) {
             seedDeformationDemo(engine);
@@ -309,6 +311,7 @@ public:
     void onFrame(Engine &engine, f32 frameSeconds, f32) noexcept override
     {
         const f32 dt = frameSeconds > 0.0f && frameSeconds < 0.1f ? frameSeconds : 0.016f;
+        hudRemaining_ = frameSeconds < hudRemaining_ ? hudRemaining_ - frameSeconds : 0.0f;
         orbitAngle_ += dt * 0.14f;
         const Vec3 focus(heroPos_.x, heroPos_.y + 1.15f, heroPos_.z);
         const Vec3 eye(focus.x + std::sin(orbitAngle_) * 7.2f, focus.y + 3.1f,
@@ -319,17 +322,19 @@ public:
 
     void onOverlay(Engine &engine) noexcept override
     {
-        // Compact HUD: title, FPS and the four controls only. The stream, net,
-        // audio and navigation counters stay in the smoke test and stderr.
-        engine.fillRect(8, 8, 326, 66, Vec3(0.035f, 0.045f, 0.065f));
-        engine.drawText(14, 12, Vec3(1.0f, 0.82f, 0.42f), "Renderbud Show", 14, true);
-        char line[80];
-        std::snprintf(line, sizeof(line), "FPS %u", static_cast<unsigned>(engine.fps()));
-        engine.drawText(14, 32, Vec3(0.78f, 0.86f, 0.96f), line, 10);
-        engine.drawText(68, 32, Vec3(0.78f, 0.86f, 0.96f),
-                        "ZQSD/WASD : bouger   Maj : courir", 9);
-        engine.drawText(14, 48, Vec3(0.58f, 0.66f, 0.74f),
-                        "Espace : ragdoll (le heros s'effondre)   R : caisses", 9);
+        // Compact HUD: title, FPS and the four controls only, then gone after
+        // a few seconds so the overlay no longer costs frames.
+        if (hudRemaining_ > 0.0f) {
+            engine.fillRect(8, 8, 326, 66, Vec3(0.035f, 0.045f, 0.065f));
+            engine.drawText(14, 12, Vec3(1.0f, 0.82f, 0.42f), "Renderbud Show", 14, true);
+            char line[80];
+            std::snprintf(line, sizeof(line), "FPS %u", static_cast<unsigned>(engine.fps()));
+            engine.drawText(14, 32, Vec3(0.78f, 0.86f, 0.96f), line, 10);
+            engine.drawText(68, 32, Vec3(0.78f, 0.86f, 0.96f),
+                            "ZQSD/WASD : bouger   Maj : courir", 9);
+            engine.drawText(14, 48, Vec3(0.58f, 0.66f, 0.74f),
+                            "Ctrl+Maj+Espace : ragdoll   Ctrl+Maj+R : caisses", 9);
+        }
     }
 
     void onShutdown(Engine &engine) noexcept override
@@ -1055,6 +1060,7 @@ private:
     f32 footstepTimer_ = 0.0f;
     bool spaceWasDown_ = false;
     bool resetWasDown_ = false;
+    f32 hudRemaining_ = kHudSeconds;
 
     Entity crates_[kCrateCount]{};
     Vec3 crateHome_[kCrateCount]{};
