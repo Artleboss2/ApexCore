@@ -7,7 +7,8 @@
 // The car is an assembly of textured boxes and cylinders: chassis, cabin, hood,
 // trunk, four wheels, headlights and tail lights.
 //
-// W/Up to accelerate, S/Down to brake and reverse, A/D to steer, R to restart.
+// W/Up to accelerate, S/Down to brake and reverse, A/D to steer, Ctrl+Maj+R
+// to restart.
 
 #include <cmath>
 #include <cstdio>
@@ -115,6 +116,7 @@ private:
     apex::f32 cameraZ_ = 0.0f;
     apex::f32 surfaceY_ = kTrackHeight;
     bool offRoad_ = false;
+    bool restartWasDown_ = false;
     apex::physics::PhysicsWorld physics_;
     apex::physics::BodyId carBody_ = apex::physics::kInvalidBody;
     apex::physics::BodyId trackBody_ = apex::physics::kInvalidBody;
@@ -442,9 +444,13 @@ void Drive::onFrame(apex::Engine &engine, apex::f32 frameSeconds, apex::f32 alph
 
 void Drive::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 {
-    if (engine.isKeyDown(apex::Key::R)) {
+    const bool restartDown = engine.isKeyDown(apex::Key::Control) &&
+                             engine.isKeyDown(apex::Key::Shift) &&
+                             engine.isKeyDown(apex::Key::R);
+    if (restartDown && !restartWasDown_) {
         restart();
     }
+    restartWasDown_ = restartDown;
     prevX_ = x_;
     prevZ_ = z_;
     prevHeading_ = heading_;
