@@ -2,7 +2,7 @@
 //
 // The character is built from textured boxes (body, head, cap, arms, legs), the
 // level uses brick platforms and a grass ground, and the camera is
-// orthographic. A/D or arrows to run, Space to jump, R to restart.
+// orthographic. A/D or arrows to run, Space to jump, Ctrl+Maj+R to restart.
 
 #include <cmath>
 #include <cstdio>
@@ -114,6 +114,7 @@ private:
     char status_[80]{};
     bool paused_ = false;
     bool showHelp_ = true;
+    bool restartWasDown_ = false;
 };
 
 void buildPlatformerPrefabs(apex::scene::PrefabLibrary &lib) noexcept
@@ -509,7 +510,7 @@ void Platformer::drawPauseMenu(apex::Engine &engine) noexcept
         hint.fontSize = 12;
         hint.color = th.textDim;
         hint.align = apex::ui::Align::Center;
-        ui.label("A/D courir  Espace sauter  R relancer", hint);
+        ui.label("A/D courir  Espace sauter  Ctrl+Maj+R relancer", hint);
     }
     if (ui.buttonId(apex::ui::hashId("platformer.pause.quit"), "Quitter")) {
         engine.quit();
@@ -557,9 +558,13 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     }
     apex::World &world = engine.world();
 
-    if (engine.isKeyDown(apex::Key::R)) {
+    const bool restartDown = engine.isKeyDown(apex::Key::Control) &&
+                             engine.isKeyDown(apex::Key::Shift) &&
+                             engine.isKeyDown(apex::Key::R);
+    if (restartDown && !restartWasDown_) {
         restart(engine);
     }
+    restartWasDown_ = restartDown;
     prevX_ = x_;
     prevY_ = y_;
 
