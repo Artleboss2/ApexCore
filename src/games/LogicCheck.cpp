@@ -217,9 +217,24 @@ void checkAimSettings()
     settings.sensitivity = gamelogic::clampAimSensitivity(0.0f);
     expect(near(settings.sensitivity, gamelogic::kAimSensitivityMin),
            "aim settings: sensitivity is clamped at the bottom");
-    expect(gamelogic::aimTargetCount(0u) == 6u && gamelogic::aimTargetCount(1u) == 4u &&
-               gamelogic::aimTargetCount(2u) == 2u && gamelogic::aimTargetCount(3u) == 1u,
-           "aim settings: performance modes set 6, 4, 2 or 1 targets");
+    expect(settings.performanceMode == 1u, "aim settings: default mode is balanced");
+    const gamelogic::AimPerfProfile quality = gamelogic::aimPerfProfile(0u);
+    const gamelogic::AimPerfProfile balanced = gamelogic::aimPerfProfile(1u);
+    const gamelogic::AimPerfProfile performance = gamelogic::aimPerfProfile(2u);
+    const gamelogic::AimPerfProfile turbo = gamelogic::aimPerfProfile(3u);
+    expect(quality.shadowQuality > balanced.shadowQuality &&
+               balanced.shadowQuality > performance.shadowQuality &&
+               performance.shadowQuality > turbo.shadowQuality &&
+               quality.shadowResolution > balanced.shadowResolution &&
+               balanced.shadowResolution > performance.shadowResolution,
+           "aim settings: performance modes lower shadows step by step");
+    expect(quality.bloomQuality > 0u && quality.ssaoQuality > 0u &&
+               balanced.bloomQuality == 0u && balanced.ssaoQuality == 0u &&
+               quality.fxaa && balanced.fxaa && !performance.fxaa && !turbo.fxaa,
+           "aim settings: quality adds SSAO/bloom, low modes cut FXAA");
+    expect(quality.occlusion && balanced.occlusion && !performance.occlusion &&
+               !turbo.occlusion,
+           "aim settings: performance mode disables occlusion culling");
     bool colorsDiffer = true;
     for (apex::u32 i = 1u; i < gamelogic::kAimColorCount; ++i) {
         const apex::Vec3 a = gamelogic::aimCrosshairColor(i);
@@ -231,11 +246,11 @@ void checkAimSettings()
     }
     expect(colorsDiffer, "aim settings: every crosshair and target colour is distinct");
     settings.sensitivity = 0.004f;
-    settings.performanceMode = 2u;
+    settings.performanceMode = 3u;
     settings.crosshairColor = 3u;
     settings.targetColor = 4u;
     settings.reset();
-    expect(near(settings.sensitivity, 0.0022f) && settings.performanceMode == 0u &&
+    expect(near(settings.sensitivity, 0.0022f) && settings.performanceMode == 1u &&
                settings.crosshairColor == 0u && settings.targetColor == 0u,
            "aim settings: reset restores the defaults");
 }
