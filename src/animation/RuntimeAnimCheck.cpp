@@ -312,11 +312,9 @@ SimResult runSimulation(const apex::assets::ModelData &model, u32 threads,
         if (frame == 70u) {
             check(h.animator.setTrigger(handles[7], "stop"), "determinism state stop trigger");
         }
-        const auto frameStart = std::chrono::steady_clock::now();
         h.animator.fixedUpdate(dt, h.world);
         h.world.updateRenderTransforms(1.0f);
         h.animator.prepareRender(h.world, vp);
-        const auto frameEnd = std::chrono::steady_clock::now();
         skinSum += static_cast<double>(h.animator.stats().lastSkinMs);
 
         for (u32 i = 0u; i < kCount; ++i) {
