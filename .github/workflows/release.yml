@@ -1,0 +1,54 @@
+name: Latest Windows build
+
+# Every push to main builds the Windows installer and publishes it as the
+# rolling "latest" release. Installed apps compare their version.txt with the
+# release version.txt and update themselves on the next start.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build and publish Renderbud-Setup.exe
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Configure (Release)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: CTest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Build installer
+        run: APEX_BUILD_ID="$GITHUB_SHA" bash packaging/installer/build_installer.sh
+
+      - name: Publish latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host "no previous latest release" }
+          gh release create latest build/Renderbud-Setup.exe build/version.txt --title "Renderbud (latest)" --notes "Build $env:GITHUB_SHA" --latest
