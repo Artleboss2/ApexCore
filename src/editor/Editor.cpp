@@ -26,6 +26,7 @@
 #include "editor/EditorCore.h"
 #include "editor/EditorLayout.h"
 #include "editor/SceneParser.h"
+#include "platform/auto_update.h"
 
 namespace {
 
@@ -3979,6 +3980,9 @@ void Editor::onShutdown(Engine &engine) noexcept
 
 int main(int argc, char **argv)
 {
+    if (apex::update::checkAndRelaunch()) {
+        return 0;
+    }
     Config config;
     config.title = "Renderbud Editor";
     config.width = 1280;
