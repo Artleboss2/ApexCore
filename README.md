@@ -57,9 +57,9 @@ Three consequences, which became the rules of the project:
 
 | Executable | Type | Controls |
 | --- | --- | --- |
-| `Renderbud Platformer` | 2D platformer, orthographic camera, AABB collisions, gravity, jump, coins, finish flag, profile hero, victory animation | A/D or arrows, Space to jump, R to restart |
-| `Renderbud Aim Trainer` | first-person aim trainer: gun in view, square targets on a shooting range, 60 s session, settings panel | mouse to aim, left click to shoot, R to restart, Tab opens settings (sensitivity, performance mode changing real render cost / FPS: shadows, SSAO, bloom, FXAA and occlusion culling; targets stay at six; crosshair and target colours), Escape frees the pointer |
-| `Renderbud Drive` | 3D driving simulator: bicycle model (wheelbase, steering, engine force, drag), oval track, kerbs, brake lights, lap timer | W/S accelerate and brake, A/D steer, R to restart |
+| `Renderbud Platformer` | 2D platformer, orthographic camera, AABB collisions, gravity, jump, coins, finish flag, profile hero, victory animation | A/D or arrows, Space to jump, Ctrl+Shift+R to restart |
+| `Renderbud Aim Trainer` | first-person aim trainer: gun in view, square targets on a shooting range, 60 s session, settings panel | mouse to aim, left click to shoot, Ctrl+Shift+R to restart, Ctrl+Shift+S opens settings (sensitivity, performance mode changing real render cost / FPS: shadows, SSAO, bloom, FXAA and occlusion culling; targets stay at six; crosshair and target colours), Escape frees the pointer |
+| `Renderbud Drive` | 3D driving simulator: bicycle model (wheelbase, steering, engine force, drag), oval track, kerbs, brake lights, lap timer | W/S accelerate and brake, A/D steer, Ctrl+Shift+R to restart |
 
 The platformer character is shown in profile and built from textured boxes
 (body, head, cap with brim, nose, eye, arm, legs) animated around Z; reaching
@@ -784,8 +784,9 @@ machine; 6 dynamic crates with box colliders on a 72 m heightfield terrain plus
 7 skeleton ragdoll markers (impulse at the 8th fixed step); procedural looping
 music and 3D footsteps/beacons; 4 navigation agents on a 80×80 grid; and a UDP
 loopback server/client demo (`APEX_SHOWCASE_NET=0` disables it). Controls: `WASD`
-move, `Shift` run, `Space` ragdoll impulse, `R` reset crates; without input the
-hero follows a deterministic patrol circle. The editable scene
+move, `Shift` run, `Ctrl+Shift+Space` ragdoll impulse, `Ctrl+Shift+R` reset crates;
+the HUD hides after 5 seconds; without input the hero follows a deterministic
+patrol circle. The editable scene
 `scenes/showcase.apex` ships with its `.rig` sidecar and 9 `.apexcell` files;
 `APEX_SHOWCASE_REGEN=1` regenerates them, otherwise existing files are kept.
 
