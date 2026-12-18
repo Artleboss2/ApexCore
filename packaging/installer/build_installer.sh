@@ -32,6 +32,10 @@ items=()
 for app in "${APPS[@]}"; do
   items+=("$app.exe=$BUILD/$app.exe")
 done
+# Version marker read by the auto-update: the full commit SHA on CI, "local"
+# for a hand-built installer.
+printf '%s\n' "${APEX_BUILD_ID:-local}" > "$BUILD/version.txt"
+items+=("version.txt=$BUILD/version.txt")
 items+=("README.md=$ROOT/README.md")
 items+=("Renderbud/__init__.py=$ROOT/Renderbud/__init__.py")
 items+=("Renderbud/deformation.py=$ROOT/Renderbud/deformation.py")
