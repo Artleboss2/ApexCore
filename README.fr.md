@@ -59,9 +59,9 @@ Trois conséquences, qui sont devenues les règles du projet :
 
 | Exécutable | Type | Commandes |
 | --- | --- | --- |
-| `Renderbud Platformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, R pour recommencer |
-| `Renderbud Aim Trainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, R pour relancer, Échap libère le pointeur |
-| `Renderbud Drive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop, chrono au tour | W/S accélérer et freiner, A/D braquer, R pour repartir |
+| `Renderbud Platformer` | plateforme 2D, caméra orthographique, collisions AABB, gravité, saut, pièces, drapeau d'arrivée | A/D ou flèches, Espace pour sauter, Ctrl+Maj+R pour recommencer |
+| `Renderbud Aim Trainer` | aim trainer à la première personne : pistolet en vue subjective, cibles sur un stand de tir, session de 60 s | souris pour viser, clic gauche pour tirer, Ctrl+Maj+R pour relancer, Ctrl+Maj+S pour les réglages, Échap libère le pointeur |
+| `Renderbud Drive` | simulateur de conduite 3D : modèle bicyclette (empattement, braquage, force moteur, traînée), piste ovale, vibreurs, feux stop, chrono au tour | W/S accélérer et freiner, A/D braquer, Ctrl+Maj+R pour repartir |
 
 Le personnage de la plateforme est un assemblage de sept boîtes texturées
 (corps, tête, casquette, bras, jambes) animées par rotation. Le pistolet de l'aim
@@ -788,8 +788,9 @@ terrain heightfield de 72 m, plus 7 marqueurs de ragdoll squelettique (impulsion
 au 8e pas fixe) ; musique procédurale en boucle et pas/balises 3D ; 4 agents de
 navigation sur une grille 80×80 ; et une démo réseau UDP loopback
 (`APEX_SHOWCASE_NET=0` la désactive). Commandes : `WASD` déplacer, `Shift`
-courir, `Space` impulsion ragdoll, `R` réinitialiser les caisses ; sans entrée
-le héros suit une patrouille circulaire déterministe. La scène éditable
+courir, `Ctrl+Maj+Espace` impulsion ragdoll, `Ctrl+Maj+R` réinitialiser les caisses ;
+le HUD disparaît après 5 secondes ; sans entrée le héros suit une patrouille
+circulaire déterministe. La scène éditable
 `scenes/showcase.apex` est livrée avec son sidecar `.rig` et 9 fichiers
 `.apexcell` ; `APEX_SHOWCASE_REGEN=1` les régénère, sinon les fichiers existants
 sont conservés.
