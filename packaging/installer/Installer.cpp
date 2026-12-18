@@ -252,7 +252,7 @@ bool createShortcuts() noexcept
         {L"Renderbud Aim Trainer", L"RenderbudAimTrainer.exe", L"First-person aim trainer"},
         // Only present on a machine that keeps the personal aimbot test build.
         {L"Renderbud Aim Trainer Test", L"RenderbudAimTrainerTest.exe",
-         L"Personal aim trainer test build with aimbot (F1)"},
+         L"Personal aim trainer test build with aimbot (Ctrl+Maj+A)"},
     };
 
     for (const Item &item : items) {
