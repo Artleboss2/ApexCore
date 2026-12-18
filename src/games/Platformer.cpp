@@ -10,6 +10,7 @@
 
 #include "apex/Renderbud.h"
 #include "games/game_logic.h"
+#include "platform/auto_update.h"
 
 namespace {
 
@@ -638,6 +639,9 @@ void Platformer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
 
 int main()
 {
+    if (apex::update::checkAndRelaunch()) {
+        return 0;
+    }
     apex::Config config;
     config.title = "Renderbud | Platformer";
     config.width = 960;
