@@ -15,8 +15,10 @@
 
 #include "apex/Renderbud.h"
 #include "animation/ragdoll.h"
+#include "platform/auto_update.h"
 #include "core/arena.h"
 #include "nav/navigation.h"
+#include "physics/physics_math.h"
 #include "net/connection.h"
 #include "net/server.h"
 #include "net/transport.h"
@@ -35,6 +37,8 @@ namespace {
 using namespace apex;
 
 constexpr u32 kCrateCount = 6u;
+constexpr u32 kMaxDecals = 96u;
+constexpr u32 kMaxSeenDeformations = 64u;
 constexpr u32 kNavAgentCount = 4u;
 constexpr u32 kMaxMirrored = 256u;
 constexpr u32 kMaxRagdollJoints = 16u;
@@ -75,6 +79,34 @@ f32 headingFromDirection(Vec3 dir) noexcept
 {
     return std::atan2(dir.x, dir.z);
 }
+
+Vec3 safeNormalize(Vec3 v, Vec3 fallback) noexcept
+{
+    const f32 lenSq = dot(v, v);
+    if (lenSq <= 1.0e-10f) {
+        return fallback;
+    }
+    return v * (1.0f / std::sqrt(lenSq));
+}
+
+// One visible mark in the 3D scene: a thin coloured box planted on the impact
+// surface. Marks on a crate follow the crate body; marks on the terrain stay
+// where they were made.
+struct ImpactDecal {
+    Entity entity;
+    physics::BodyId body = physics::kInvalidBody;
+    bool followsBody = false; // true on a crate, false on the terrain
+    Vec3 localPoint{};
+    Vec3 localNormal{0.0f, 1.0f, 0.0f};
+    f32 longAxis = 0.2f;
+    f32 shortAxis = 0.1f;
+    f32 thickness = 0.02f;
+};
+
+struct SeenDeformation {
+    physics::BodyId body = physics::kInvalidBody;
+    u32 marks = 0u;
+};
 
 class ShowcaseGame final : public Game {
 public:
@@ -267,6 +299,11 @@ public:
             resetWasDown_ = false;
         }
         updateNetwork(engine, dt);
+        if (stepCount_ == 2u) {
+            seedDeformationDemo(engine);
+        }
+        updateDeformationVisuals(engine);
+        updateDecalTransforms(engine);
     }
 
     void onFrame(Engine &engine, f32 frameSeconds, f32) noexcept override
@@ -606,6 +643,233 @@ private:
         }
     }
 
+    // ---- Visible deformation ---------------------------------------------
+    // DeformationSystem stores marks as data; the showcase also plants a thin
+    // coloured plate on the crate or the terrain for each mark so scratches,
+    // bumps and dents are visible in the 3D view. Crates carry their marks with
+    // them when they move or tumble.
+    void placeDecal(World &world, Entity entity, Vec3 point, Vec3 normal, f32 longAxis,
+                    f32 shortAxis, f32 thickness) noexcept
+    {
+        const Vec3 n = safeNormalize(normal, Vec3(0.0f, 1.0f, 0.0f));
+        const Vec3 p = point + n * (thickness * 0.55f + 0.006f);
+        world.setPosition(entity, p);
+        world.setRotationX(entity, 0.0f);
+        world.setRotationZ(entity, 0.0f);
+        if (std::fabs(n.y) >= 0.55f) {
+            world.setScale(entity, Vec3(longAxis, thickness, shortAxis));
+            world.setRotationY(entity, 0.0f);
+        } else {
+            world.setScale(entity, Vec3(longAxis, shortAxis, thickness));
+            world.setRotationY(entity, std::atan2(n.x, n.z));
+        }
+    }
+
+    bool isCrateBody(Engine &engine, physics::BodyId bodyId) const noexcept
+    {
+        for (u32 i = 0u; i < crateCount_; ++i) {
+            const scene::ColliderComponent *collider = engine.world().colliderAt(crates_[i]);
+            if (collider != nullptr && collider->physicsBody == bodyId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void spawnDecal(Engine &engine, physics::BodyId bodyId, const physics::DeformationMark &mark) noexcept
+    {
+        if (decalCount_ >= kMaxDecals || engine.physics() == nullptr) {
+            return;
+        }
+        const physics::Body *body = engine.physics()->body(bodyId);
+        if (body == nullptr) {
+            return;
+        }
+        const bool onCrate = isCrateBody(engine, bodyId);
+        const f32 base = (mark.radius < 0.09f ? 0.09f : mark.radius) * (onCrate ? 1.35f : 1.85f);
+        f32 longAxis = base;
+        f32 shortAxis = base * 0.8f;
+        f32 thickness = 0.022f;
+        Vec3 color;
+        switch (mark.type) {
+        case physics::DeformationType::Scratch:
+            thickness = 0.024f;
+            longAxis = base * 2.1f;
+            shortAxis = base * 0.50f;
+            color = onCrate ? Vec3(0.10f, 0.06f, 0.035f) : Vec3(0.09f, 0.075f, 0.045f);
+            break;
+        case physics::DeformationType::Bump:
+            thickness = 0.036f;
+            color = onCrate ? Vec3(0.96f, 0.78f, 0.46f) : Vec3(0.74f, 0.62f, 0.34f);
+            break;
+        case physics::DeformationType::Dent:
+        default:
+            thickness = 0.030f;
+            longAxis = base * 1.15f;
+            shortAxis = base * 1.15f;
+            color = onCrate ? Vec3(0.055f, 0.035f, 0.02f) : Vec3(0.065f, 0.045f, 0.025f);
+            break;
+        }
+        const Vec3 worldPoint = mark.point;
+        const Vec3 worldNormal = safeNormalize(mark.normal, Vec3(0.0f, 1.0f, 0.0f));
+        Vec3 localPoint = worldPoint;
+        Vec3 localNormal = worldNormal;
+        if (onCrate) {
+            localPoint = physics::rotateInverse(body->rotation, worldPoint - body->position);
+            localNormal = physics::rotateInverse(body->rotation, worldNormal);
+        }
+        const Entity entity = engine.world().spawnEntity(renderer::MeshId::Box, worldPoint,
+                                                         Vec3(1.0f));
+        if (!entity.valid()) {
+            return;
+        }
+        engine.world().setColor(entity, color);
+        engine.world().setMaterial(entity, 0.9f,
+                                   mark.type == physics::DeformationType::Bump ? 0.15f : 0.0f,
+                                   Vec3(0.0f));
+        ImpactDecal &decal = decals_[decalCount_++];
+        decal.entity = entity;
+        decal.body = bodyId;
+        decal.followsBody = onCrate;
+        decal.localPoint = localPoint;
+        decal.localNormal = localNormal;
+        decal.longAxis = longAxis;
+        decal.shortAxis = shortAxis;
+        decal.thickness = thickness;
+        placeDecal(engine.world(), entity, worldPoint, worldNormal, longAxis, shortAxis, thickness);
+    }
+
+    void updateDeformationVisuals(Engine &engine) noexcept
+    {
+        if (!physicsOk_ || engine.physics() == nullptr) {
+            return;
+        }
+        for (u32 b = 0u; b < deformation_.bodyCount(); ++b) {
+            const physics::BodyId bodyId = deformation_.bodyAt(b);
+            const std::vector<physics::DeformationMark> *marks = deformation_.marks(bodyId);
+            if (marks == nullptr) {
+                continue;
+            }
+            SeenDeformation *seen = nullptr;
+            for (u32 i = 0u; i < seenCount_; ++i) {
+                if (seen_[i].body == bodyId) {
+                    seen = &seen_[i];
+                    break;
+                }
+            }
+            if (seen == nullptr) {
+                if (seenCount_ >= kMaxSeenDeformations) {
+                    continue;
+                }
+                seen = &seen_[seenCount_++];
+                seen->body = bodyId;
+                seen->marks = 0u;
+            }
+            for (u32 m = seen->marks; m < static_cast<u32>(marks->size()); ++m) {
+                if (decalCount_ >= kMaxDecals) {
+                    break;
+                }
+                spawnDecal(engine, bodyId, (*marks)[m]);
+            }
+            seen->marks = static_cast<u32>(marks->size());
+        }
+    }
+
+    void updateDecalTransforms(Engine &engine) noexcept
+    {
+        if (engine.physics() == nullptr) {
+            return;
+        }
+        for (u32 i = 0u; i < decalCount_; ++i) {
+            ImpactDecal &decal = decals_[i];
+            if (!decal.followsBody || !engine.world().isValid(decal.entity)) {
+                continue;
+            }
+            const physics::Body *body = engine.physics()->body(decal.body);
+            if (body == nullptr) {
+                continue;
+            }
+            const Vec3 worldPoint = body->position + physics::rotate(body->rotation, decal.localPoint);
+            const Vec3 worldNormal = physics::rotate(body->rotation, decal.localNormal);
+            placeDecal(engine.world(), decal.entity, worldPoint, worldNormal, decal.longAxis,
+                       decal.shortAxis, decal.thickness);
+        }
+    }
+
+    void seedDeformationDemo(Engine &engine) noexcept
+    {
+        physics::PhysicsWorld *physics = engine.physics();
+        if (!physicsOk_ || physics == nullptr || !terrain_.valid()) {
+            return;
+        }
+        auto crateBody = [&](u32 index) noexcept -> physics::BodyId {
+            if (index >= crateCount_) {
+                return physics::kInvalidBody;
+            }
+            const scene::ColliderComponent *collider = engine.world().colliderAt(crates_[index]);
+            if (collider == nullptr || collider->physicsBody == physics::kInvalidBody) {
+                return physics::kInvalidBody;
+            }
+            return static_cast<physics::BodyId>(collider->physicsBody);
+        };
+        auto hitCrate = [&](u32 index, Vec3 localPoint, Vec3 localNormal, f32 mass, f32 speed,
+                            f32 radius) noexcept {
+            const physics::BodyId id = crateBody(index);
+            const physics::Body *body = id != physics::kInvalidBody ? physics->body(id) : nullptr;
+            if (body == nullptr) {
+                return;
+            }
+            physics::DeformationImpact impact;
+            impact.point = body->position + physics::rotate(body->rotation, localPoint);
+            impact.normal = safeNormalize(physics::rotate(body->rotation, localNormal),
+                                          Vec3(0.0f, 1.0f, 0.0f));
+            impact.direction = Vec3(0.0f, 0.0f, 1.0f);
+            impact.speed = speed;
+            impact.mass = mass;
+            impact.radius = radius;
+            (void)deformation_.apply(id, impact, physics::SurfaceMaterial{1.0f});
+        };
+        auto hitGround = [&](Vec3 xz, f32 mass, f32 speed, f32 radius, f32 hardness) noexcept {
+            const physics::BodyId id = engine.terrainPhysicsBody();
+            if (id == physics::kInvalidBody) {
+                return;
+            }
+            physics::DeformationImpact impact;
+            impact.point = Vec3(xz.x, terrain_.heightAt(xz.x, xz.z) + 0.012f, xz.z);
+            impact.normal = Vec3(0.0f, 1.0f, 0.0f);
+            impact.direction = Vec3(1.0f, 0.0f, 0.0f);
+            impact.speed = speed;
+            impact.mass = mass;
+            impact.radius = radius;
+            (void)deformation_.apply(id, impact, physics::SurfaceMaterial{hardness});
+        };
+
+        // One of each mark on the visible crate faces (front +Z, top, sides).
+        hitCrate(0u, Vec3(0.10f, 0.06f, 0.405f), Vec3(0.0f, 0.0f, 1.0f), 1000.0f, 1.5f, 0.10f);
+        hitCrate(0u, Vec3(-0.10f, -0.12f, 0.405f), Vec3(0.0f, 0.0f, 1.0f), 10.0f, 1.25f, 0.10f);
+        hitCrate(1u, Vec3(0.02f, 0.02f, 0.405f), Vec3(0.0f, 0.0f, 1.0f), 10.0f, 2.15f, 0.12f);
+        hitCrate(1u, Vec3(0.06f, 0.405f, 0.05f), Vec3(0.0f, 1.0f, 0.0f), 10.0f, 1.15f, 0.10f);
+        hitCrate(2u, Vec3(0.405f, 0.06f, 0.02f), Vec3(1.0f, 0.0f, 0.0f), 10.0f, 2.10f, 0.12f);
+        hitCrate(2u, Vec3(0.02f, 0.405f, 0.0f), Vec3(0.0f, 1.0f, 0.0f), 1000.0f, 1.35f, 0.10f);
+        hitCrate(4u, Vec3(0.0f, 0.04f, 0.405f), Vec3(0.0f, 0.0f, 1.0f), 1000.0f, 1.40f, 0.10f);
+        hitCrate(5u, Vec3(0.405f, 0.0f, 0.04f), Vec3(1.0f, 0.0f, 0.0f), 10.0f, 2.20f, 0.12f);
+
+        // Ground in front of the hero, between the camera and the crates.
+        hitGround(Vec3(1.30f, 0.0f, 3.40f), 1000.0f, 1.50f, 0.12f, 0.7f);
+        hitGround(Vec3(-0.90f, 0.0f, 3.20f), 10.0f, 2.20f, 0.12f, 0.6f);
+        hitGround(Vec3(2.70f, 0.0f, 2.60f), 10.0f, 1.05f, 0.12f, 0.5f);
+        hitGround(Vec3(-2.50f, 0.0f, 2.00f), 10.0f, 1.05f, 0.12f, 0.5f);
+        hitGround(Vec3(0.35f, 0.0f, 2.75f), 10.0f, 2.20f, 0.13f, 0.6f);
+        hitGround(Vec3(2.10f, 0.0f, 3.30f), 10.0f, 1.05f, 0.12f, 0.5f);
+
+        u32 total = 0u;
+        for (u32 b = 0u; b < deformation_.bodyCount(); ++b) {
+            total += deformation_.markCount(deformation_.bodyAt(b));
+        }
+        std::printf("[showcase] deformation demo: %u marques visibles (caisses + sol)\n",
+                    static_cast<unsigned>(total));
+    }
+
     void resetCrates(Engine &engine) noexcept
     {
         physics::PhysicsWorld *physics = engine.physics();
@@ -796,6 +1060,11 @@ private:
     Vec3 crateHome_[kCrateCount]{};
     u32 crateCount_ = 0u;
 
+    ImpactDecal decals_[kMaxDecals]{};
+    u32 decalCount_ = 0u;
+    SeenDeformation seen_[kMaxSeenDeformations]{};
+    u32 seenCount_ = 0u;
+
     memory::ArenaAllocator streamArena_;
     scene::StreamingWorld streaming_;
     bool streamOk_ = false;
@@ -840,6 +1109,9 @@ private:
 
 int main()
 {
+    if (apex::update::checkAndRelaunch()) {
+        return 0;
+    }
     Config config;
     config.title = "Renderbud | Show";
     config.width = 1280;
