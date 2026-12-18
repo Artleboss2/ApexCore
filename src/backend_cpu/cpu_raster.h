@@ -772,6 +772,14 @@ public:
     // active. Quality is clamped to 0..3; all buffers are allocated in init().
     void setBloomQuality(u32 quality) noexcept;
     void setSsaoQuality(u32 quality) noexcept;
+    // Toggles FXAA at run time when the engine was initialised without MSAA
+    // (the row scratch is allocated in init for the FXAA mode).
+    void setFxaaEnabled(bool enabled) noexcept
+    {
+        if (samples_ == 1u) {
+            aa_ = (enabled && fxaaPix_ != nullptr) ? AntiAliasing::Fxaa : AntiAliasing::Off;
+        }
+    }
     void setBloomSettings(f32 threshold, f32 intensity) noexcept;
     void setSsaoSettings(f32 radius, f32 strength) noexcept;
     [[nodiscard]] PostConfig postConfig() const noexcept;
