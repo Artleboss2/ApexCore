@@ -3,8 +3,13 @@
 // The pistol is a small assembly of textured boxes attached to the camera; the
 // targets are flat square plates on an asphalt range, as in a CS-style aim
 // trainer. Mouse look, click to shoot, 60 second session, score and accuracy in
-// the title bar. Tab opens the settings: sensitivity, performance mode
-// (6/4/2/1 targets), crosshair colour and target colour.
+// the title bar. Tab opens the settings: sensitivity, performance mode (real
+// render cost: shadows, SSAO, bloom, FXAA and occlusion culling; targets stay
+// at six), crosshair colour and target colour.
+//
+// A separate personal test build (APEX_AIMBOT_BUILD) adds a built-in aimbot,
+// toggled with F1, used only to check that no anti-cheat blocks it. The normal
+// game never compiles that code.
 
 #include <cmath>
 #include <cstdio>
@@ -12,6 +17,7 @@
 
 #include "apex/Renderbud.h"
 #include "games/game_logic.h"
+#include "platform/auto_update.h"
 
 namespace {
 
@@ -58,9 +64,12 @@ private:
     void updateWeapon(apex::Engine &engine, const Basis &basis, apex::f32 dt) noexcept;
     void drawCrosshair(apex::Engine &engine) const noexcept;
     void drawSettings(apex::Engine &engine) noexcept;
-    void applyTargetMode(apex::Engine &engine) noexcept;
+    void applyPerformanceMode(apex::Engine &engine) noexcept;
     void restart(apex::Engine &engine) noexcept;
     void updateStatus(apex::Engine &engine) noexcept;
+#ifdef APEX_AIMBOT_BUILD
+    void updateAimbot(apex::f32 dt) noexcept;
+#endif
 
     gamelogic::Look look_;
     // False after Escape: the pointer is free, a click takes it back.
@@ -77,12 +86,17 @@ private:
     apex::u32 best_ = 0;
     gamelogic::AimStats aim_;
     gamelogic::AimSettings settings_;
-    apex::u32 activeTargets_ = kTargetCount;
     apex::u32 spawnCounter_ = 0;
     bool settingsOpen_ = false;
     bool tabWasDown_ = false;
     bool escWasDown_ = false;
     bool modeDirty_ = false;
+#ifdef APEX_AIMBOT_BUILD
+    bool aimbotEnabled_ = false;
+    bool f1WasDown_ = false;
+    apex::f32 aimbotCooldown_ = 0.0f;
+    apex::u32 aimbotShots_ = 0;
+#endif
 
     Target targets_[kTargetCount]{};
     apex::physics::PhysicsWorld physics_;
@@ -102,6 +116,9 @@ private:
     apex::Entity flash_;
 
     char status_[128]{};
+    // Label text kept until the UI draws at the end of the frame (immediate
+    // mode stores the pointer, not the text).
+    char modeLabel_[96]{};
 };
 
 void buildAimPrefabs(apex::scene::PrefabLibrary &lib) noexcept
@@ -328,30 +345,17 @@ void AimTrainer::placeTarget(apex::Engine &engine, apex::u32 index) noexcept
     world.setScale(target.bullseye, apex::Vec3(target.radius, target.radius, 0.05f));
 }
 
-void AimTrainer::applyTargetMode(apex::Engine &engine) noexcept
+// Applies the render profile of the selected mode to the live engine. All six
+// targets stay in play; only real render work changes, so the FPS changes.
+void AimTrainer::applyPerformanceMode(apex::Engine &engine) noexcept
 {
-    activeTargets_ = gamelogic::aimTargetCount(settings_.performanceMode);
-    if (activeTargets_ < 1u) {
-        activeTargets_ = 1u;
-    }
-    if (activeTargets_ > kTargetCount) {
-        activeTargets_ = kTargetCount;
-    }
-    apex::World &world = engine.world();
-    for (apex::u32 i = 0; i < kTargetCount; ++i) {
-        if (i < activeTargets_) {
-            placeTarget(engine, i);
-        } else {
-            if (targetBody_[i] != apex::physics::kInvalidBody) {
-                physics_.removeBody(targetBody_[i]);
-                targetBody_[i] = apex::physics::kInvalidBody;
-            }
-            if (targets_[i].ball.valid()) {
-                world.setScale(targets_[i].ball, apex::Vec3(0.0f));
-                world.setScale(targets_[i].bullseye, apex::Vec3(0.0f));
-            }
-        }
-    }
+    const gamelogic::AimPerfProfile profile = gamelogic::aimPerfProfile(settings_.performanceMode);
+    engine.setShadowQuality(profile.shadowQuality);
+    engine.setShadowResolution(profile.shadowResolution);
+    engine.setBloomQuality(profile.bloomQuality);
+    engine.setSsaoQuality(profile.ssaoQuality);
+    engine.setFxaaEnabled(profile.fxaa);
+    engine.setOcclusionEnabled(profile.occlusion);
 }
 
 void AimTrainer::restart(apex::Engine &engine) noexcept
@@ -363,14 +367,7 @@ void AimTrainer::restart(apex::Engine &engine) noexcept
     aim_.resetSession();
     look_.reset();
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
-        if (i < activeTargets_) {
-            placeTarget(engine, i);
-        } else {
-            if (targetBody_[i] != apex::physics::kInvalidBody) {
-                physics_.removeBody(targetBody_[i]);
-                targetBody_[i] = apex::physics::kInvalidBody;
-            }
-        }
+        placeTarget(engine, i);
     }
 }
 
@@ -412,9 +409,23 @@ void AimTrainer::onFrame(apex::Engine &engine, apex::f32 frameSeconds,
     (void)alpha;
     // Look, camera and weapon run at the render rate, independent of the 60 Hz
     // fixed step. A click is latched for the next fixed step.
+#ifdef APEX_AIMBOT_BUILD
+    const bool f1 = engine.isKeyDown(apex::Key::F1);
+    if (f1 && !f1WasDown_) {
+        aimbotEnabled_ = !aimbotEnabled_;
+    }
+    f1WasDown_ = f1;
+#endif
     const apex::Vec2 delta = engine.mouseDelta();
     if (!settingsOpen_) {
-        look_.move(delta.x, delta.y, settings_.sensitivity);
+#ifdef APEX_AIMBOT_BUILD
+        if (aimbotEnabled_) {
+            updateAimbot(frameSeconds);
+        } else
+#endif
+        {
+            look_.move(delta.x, delta.y, settings_.sensitivity);
+        }
     }
     if (!settingsOpen_ && engine.mouseClicked(apex::MouseButton::Left)) {
         clicked_ = true;
@@ -430,6 +441,18 @@ void AimTrainer::onOverlay(apex::Engine &engine) noexcept
     if (settingsOpen_) {
         drawSettings(engine);
     }
+#ifdef APEX_AIMBOT_BUILD
+    engine.fillRect(8, 8, 300, 38, apex::Vec3(0.07f, 0.03f, 0.03f));
+    char botLine[96];
+    std::snprintf(botLine, sizeof(botLine), "TEST PERSO - AIMBOT %s (F1) - score %u - tirs %u",
+                  aimbotEnabled_ ? "ON" : "OFF", static_cast<unsigned>(score_),
+                  static_cast<unsigned>(aimbotShots_));
+    engine.drawText(14, 14, aimbotEnabled_ ? apex::Vec3(1.0f, 0.35f, 0.30f)
+                                           : apex::Vec3(0.70f, 0.74f, 0.80f),
+                    botLine, 10, true);
+    engine.drawText(14, 30, apex::Vec3(0.70f, 0.74f, 0.80f),
+                    "F1 : activer/couper l'aimbot (test anti-triche local)", 9);
+#endif
 }
 
 void AimTrainer::drawSettings(apex::Engine &engine) noexcept
@@ -480,13 +503,13 @@ void AimTrainer::drawSettings(apex::Engine &engine) noexcept
     apex::ui::LabelOptions section;
     section.fontSize = 12;
     section.bold = true;
-    char modeText[64];
-    std::snprintf(modeText, sizeof(modeText), "Mode performance : %u cible(s) active(s)",
-                  static_cast<unsigned>(gamelogic::aimTargetCount(settings_.performanceMode)));
-    ui.label(modeText, section);
+    const char *modes[gamelogic::kAimPerfModeCount] = {"Qualite", "Equilibre", "Performance",
+                                                      "Turbo"};
+    const apex::u32 currentMode = settings_.performanceMode % gamelogic::kAimPerfModeCount;
+    std::snprintf(modeLabel_, sizeof(modeLabel_), "Mode : %s | FPS %u (effets de rendu, 6 cibles)",
+                  modes[currentMode], static_cast<unsigned>(engine.fps()));
+    ui.label(modeLabel_, section);
     {
-        const char *modes[gamelogic::kAimPerfModeCount] = {"Qualite", "Equilibre", "Performance",
-                                                          "Turbo"};
         apex::ui::PanelOptions row;
         row.direction = apex::ui::Dir::Row;
         row.gap = 4.0f;
@@ -621,13 +644,25 @@ void AimTrainer::onStart(apex::Engine &engine) noexcept
         world.setColor(wall, apex::Vec3(0.55f, 0.57f, 0.60f));
     }
 
-    activeTargets_ = gamelogic::aimTargetCount(settings_.performanceMode);
+    // Capture / bench hook: APEX_AIM_PERF=0..3 selects a performance mode at
+    // start (used to measure the FPS difference of each mode).
+    if (const char *perf = std::getenv("APEX_AIM_PERF")) {
+        const int parsed = std::atoi(perf);
+        if (parsed >= 0 && parsed < static_cast<int>(gamelogic::kAimPerfModeCount)) {
+            settings_.performanceMode = static_cast<apex::u32>(parsed);
+        }
+    }
+#ifdef APEX_AIMBOT_BUILD
+    if (const char *bot = std::getenv("APEX_AIMBOT")) {
+        aimbotEnabled_ = std::atoi(bot) != 0;
+    }
+#endif
+    applyPerformanceMode(engine);
+
     for (apex::u32 i = 0; i < kTargetCount; ++i) {
         targets_[i] = Target{};
         targetBody_[i] = apex::physics::kInvalidBody;
-        if (i < activeTargets_) {
-            placeTarget(engine, i);
-        }
+        placeTarget(engine, i);
     }
 
     spawnWeapon(engine);
@@ -656,7 +691,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     }
     tabWasDown_ = tabDown;
     if (modeDirty_) {
-        applyTargetMode(engine);
+        applyPerformanceMode(engine);
         modeDirty_ = false;
     }
 
@@ -690,7 +725,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         apex::u32 bestIndex = kTargetCount;
         apex::physics::RaycastHit hit;
         if (physics_.raycast(kEye, basis.forward, 100.0f, hit)) {
-            for (apex::u32 i = 0; i < activeTargets_; ++i) {
+            for (apex::u32 i = 0; i < kTargetCount; ++i) {
                 if (targetBody_[i] == hit.body) {
                     bestIndex = i;
                     break;
@@ -705,6 +740,13 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
             ++score_;
             aim_.registerHit(gamelogic::reactionSeconds(time_, targets_[bestIndex].appeared));
             placeTarget(engine, bestIndex);
+#ifdef APEX_AIMBOT_BUILD
+            if (aimbotEnabled_ && std::getenv("APEX_AIMBOT") != nullptr) {
+                std::printf("[aimbot] touch score=%u tirs=%u temps=%.2f\n",
+                            static_cast<unsigned>(score_), static_cast<unsigned>(shots_),
+                            static_cast<double>(time_));
+            }
+#endif
         } else {
             aim_.registerMiss();
         }
@@ -721,7 +763,7 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
         hits_ = 0;
         shots_ = 0;
         aim_.resetSession();
-        for (apex::u32 i = 0; i < activeTargets_; ++i) {
+        for (apex::u32 i = 0; i < kTargetCount; ++i) {
             targets_[i].appeared = 0.0f;
         }
     }
@@ -729,17 +771,91 @@ void AimTrainer::onFixedUpdate(apex::Engine &engine, apex::f32 dt) noexcept
     updateStatus(engine);
 }
 
+#ifdef APEX_AIMBOT_BUILD
+// Personal test aimbot: picks the target closest to the crosshair, turns the
+// view toward its centre and fires when aligned. F1 toggles it; APEX_AIMBOT=1
+// starts with it on (bench and capture tests).
+void AimTrainer::updateAimbot(apex::f32 dt) noexcept
+{
+    if (!grabbed_ || settingsOpen_) {
+        return;
+    }
+    if (aimbotCooldown_ > 0.0f) {
+        aimbotCooldown_ = aimbotCooldown_ > dt ? aimbotCooldown_ - dt : 0.0f;
+    }
+
+    const Basis basis = cameraBasis(look_.yaw, look_.pitch);
+    apex::u32 best = 0u;
+    apex::f32 bestDot = -2.0f;
+    for (apex::u32 i = 0; i < kTargetCount; ++i) {
+        const apex::Vec3 toTarget = targets_[i].position - kEye;
+        const apex::f32 len = apex::length(toTarget);
+        if (len <= 1.0e-4f) {
+            continue;
+        }
+        const apex::f32 d = apex::dot(basis.forward, toTarget * (1.0f / len));
+        if (d > bestDot) {
+            bestDot = d;
+            best = i;
+        }
+    }
+    const apex::Vec3 delta = targets_[best].position - kEye;
+    const apex::f32 len = apex::length(delta);
+    if (len <= 1.0e-4f) {
+        return;
+    }
+    const apex::Vec3 dir = delta * (1.0f / len);
+    const apex::f32 wantPitch = std::asin(apex::clampf(dir.y, -1.0f, 1.0f));
+    const apex::f32 wantYaw = std::atan2(-dir.x, -dir.z);
+    auto wrap = [](apex::f32 angle) noexcept {
+        while (angle > apex::kPi) angle -= 2.0f * apex::kPi;
+        while (angle < -apex::kPi) angle += 2.0f * apex::kPi;
+        return angle;
+    };
+    const apex::f32 maxStep = 18.0f * dt;
+    const apex::f32 yawError = wrap(wantYaw - look_.yaw);
+    const apex::f32 pitchError = wantPitch - look_.pitch;
+    look_.yaw += apex::clampf(yawError, -maxStep, maxStep);
+    look_.pitch = apex::clampf(look_.pitch + apex::clampf(pitchError, -maxStep, maxStep),
+                               -look_.pitchLimit, look_.pitchLimit);
+
+    const Basis aimed = cameraBasis(look_.yaw, look_.pitch);
+    const apex::f32 align = apex::dot(aimed.forward, dir);
+    if (align > 0.9998f && aimbotCooldown_ <= 0.0f) {
+        clicked_ = true;
+        ++aimbotShots_;
+        aimbotCooldown_ = 0.075f;
+    }
+}
+#endif
+
 } // namespace
 
 int main()
 {
+    if (apex::update::checkAndRelaunch()) {
+        return 0;
+    }
     apex::Config config;
+#ifdef APEX_AIMBOT_BUILD
+    config.title = "Renderbud | Aim Trainer TEST (aimbot perso)";
+#else
     config.title = "Renderbud | Aim Trainer";
+#endif
     config.width = 960;
     config.height = 540;
     config.renderWidth = 640;
     config.renderHeight = 360;
     config.entityCapacity = kEntityCapacity;
+    // Allocate for the heaviest mode (Quality): runtime modes only lower the
+    // shadow, post-process and anti-aliasing work, so no reallocation is
+    // needed when the player switches mode.
+    config.shadowQuality = 3;
+    config.shadowResolution = 1024;
+    config.bloomQuality = 3;
+    config.ssaoQuality = 3;
+    config.antiAliasing = 0xFFFFFFFFu;
+    config.arenaBytes = 48u * 1024u * 1024u;
 
     apex::Engine engine;
     if (!engine.init(config)) {
