@@ -85,6 +85,15 @@ public:
     // g*dt) stay below scratchSpeed and do not deform anything.
     void processContacts(const PhysicsWorld &world, const std::vector<Contact> &contacts);
 
+    // Bodies that currently carry at least one mark, in creation order.
+    [[nodiscard]] u32 bodyCount() const noexcept
+    {
+        return static_cast<u32>(bodies_.size());
+    }
+    [[nodiscard]] BodyId bodyAt(u32 index) const noexcept
+    {
+        return index < bodies_.size() ? bodies_[index].body : kInvalidBody;
+    }
     [[nodiscard]] const std::vector<DeformationMark> *marks(BodyId body) const noexcept;
     [[nodiscard]] u32 markCount(BodyId body) const noexcept;
     [[nodiscard]] f32 damage(BodyId body) const noexcept;
