@@ -54,7 +54,7 @@ struct ViewBasis {
 // tests the same clamping and mode table the game uses.
 struct AimSettings {
     apex::f32 sensitivity = 0.0022f;
-    apex::u32 performanceMode = 0; // 0 quality, 1 balanced, 2 performance, 3 turbo
+    apex::u32 performanceMode = 1; // 0 quality, 1 balanced, 2 performance, 3 turbo
     apex::u32 crosshairColor = 0;  // index into aimCrosshairColor
     apex::u32 targetColor = 0;     // index into aimTargetColor
 
@@ -67,8 +67,18 @@ inline constexpr apex::f32 kAimSensitivityMin = 0.0005f;
 inline constexpr apex::f32 kAimSensitivityMax = 0.0060f;
 
 [[nodiscard]] apex::f32 clampAimSensitivity(apex::f32 sensitivity) noexcept;
-// Number of active square targets for a performance mode: 6, 4, 2 or 1.
-[[nodiscard]] apex::u32 aimTargetCount(apex::u32 mode) noexcept;
+// Render profile of a performance mode. The target count never changes: every
+// mode keeps the same six targets, and the mode sets the real render cost
+// (shadow cascades and resolution, SSAO, bloom, FXAA and occlusion culling).
+struct AimPerfProfile {
+    apex::u32 shadowQuality = 2u; // 0 off, 1 low, 2 medium, 3 high
+    apex::u32 shadowResolution = 512u;
+    apex::u32 bloomQuality = 0u;
+    apex::u32 ssaoQuality = 0u;
+    bool fxaa = true;
+    bool occlusion = true;
+};
+[[nodiscard]] AimPerfProfile aimPerfProfile(apex::u32 mode) noexcept;
 [[nodiscard]] apex::Vec3 aimCrosshairColor(apex::u32 index) noexcept;
 [[nodiscard]] apex::Vec3 aimTargetColor(apex::u32 index) noexcept;
 
