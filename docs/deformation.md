@@ -35,8 +35,13 @@ Les caisses de `RenderbudShow` utilisent 10 kg.
   `PhysicsWorld::setDeformation(&system)`. Chaque sous-pas du solveur lui envoie
   les contacts resolus ; les contacts au repos (environ g*dt) restent sous le
   seuil et ne marquent rien.
-- `RenderbudShow` branche un `DeformationSystem` sur son monde physique ; les
-  caisses et le sol recoivent rayures, bosses et chocs.
+- `RenderbudShow` branche un `DeformationSystem` sur son monde physique et
+  rend chaque marque visible : plaque sombre pour une rayure, plaque claire en
+  relief pour une bosse, plaque tres sombre pour un enfoncement. Les marques
+  posees sur une caisse suivent la caisse quand elle roule ou bascule ; celles
+  du sol restent en place. Le demo de depart marque quelques caisses et le sol
+  devant le heros, puis chaque choc physique reel ajoute ses propres marques
+  (96 plaques visibles au maximum).
 
 ## Python
 
