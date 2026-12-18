@@ -2,9 +2,13 @@
 // This is the smallest possible game: create an Engine, run a Game.
 
 #include "demo/DemoGame.h"
+#include "platform/auto_update.h"
 
 int main()
 {
+    if (apex::update::checkAndRelaunch()) {
+        return 0;
+    }
     apex::Config config;
     config.title = "Renderbud | Demo";
     config.width = 960;
