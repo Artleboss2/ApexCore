@@ -58,7 +58,7 @@ Three consequences, which became the rules of the project:
 | Executable | Type | Controls |
 | --- | --- | --- |
 | `Renderbud Platformer` | 2D platformer, orthographic camera, AABB collisions, gravity, jump, coins, finish flag, profile hero, victory animation | A/D or arrows, Space to jump, R to restart |
-| `Renderbud Aim Trainer` | first-person aim trainer: gun in view, square targets on a shooting range, 60 s session, settings panel | mouse to aim, left click to shoot, R to restart, Tab opens settings (sensitivity, performance mode 6/4/2/1 targets, crosshair and target colours), Escape frees the pointer |
+| `Renderbud Aim Trainer` | first-person aim trainer: gun in view, square targets on a shooting range, 60 s session, settings panel | mouse to aim, left click to shoot, R to restart, Tab opens settings (sensitivity, performance mode changing real render cost / FPS: shadows, SSAO, bloom, FXAA and occlusion culling; targets stay at six; crosshair and target colours), Escape frees the pointer |
 | `Renderbud Drive` | 3D driving simulator: bicycle model (wheelbase, steering, engine force, drag), oval track, kerbs, brake lights, lap timer | W/S accelerate and brake, A/D steer, R to restart |
 
 The platformer character is shown in profile and built from textured boxes
@@ -85,9 +85,12 @@ Rigid bodies carry a weight in kilograms (`kMassCrateKg` 10 kg, `kMassCarKg`
 1000 kg, `kMassCharacterKg` 75 kg). The character pushes a light crate away but
 stops at a one-tonne car. `PhysicsWorld` can also feed its contacts to a
 `DeformationSystem` (`physics/deformation.h`): a heavy or fast impact leaves a
-scratch, a bump or a dent depending on the energy and the surface hardness;
-`RenderbudShow` attaches one to its crates and ground. Python scripts can use
-the same model: `from Renderbud import deformation` (see `docs/deformation.md`).
+scratch, a bump or a dent depending on the energy and the surface hardness.
+`RenderbudShow` attaches one to its crates and ground and shows the marks as
+coloured plates in the 3D view: dark scratches and dents, pale bumps on the
+crate faces that follow the crates, plus marks on the terrain in front of the
+hero. Python scripts can use the same model: `from Renderbud import deformation`
+(see `docs/deformation.md`).
 
 ## The editor
 
@@ -273,7 +276,20 @@ Inno Setup or NSIS:
 - it copies the same executable to `Uninstall.exe`: `--uninstall` removes the
   shortcuts, the registry key and the files, then the folder goes away by itself
   (cmd waits for the process to end);
-- `--silent` and `--dir=<path>` serve scripts and tests.
+- `--silent` and `--dir=<path>` serve scripts and tests; `--wait-pid=N`
+  and `--launch=<exe>` let an installed app hand over to the installer during
+  an update and start again afterwards;
+- **automatic updates for everyone**: `.github/workflows/release.yml` builds
+  the Windows installer and publishes it as the rolling `latest` GitHub release
+  on every push to `main`, with a `version.txt` holding the commit SHA. Each
+  installed app reads its own `version.txt` at start, checks the release one,
+  downloads `Renderbud-Setup.exe` when they differ and restarts itself through
+  the installer. Development builds without `version.txt` skip the check;
+  `APEX_NO_UPDATE=1` turns it off and `APEX_UPDATE_BASE=<url>` points it at
+  another server (used for local tests).
+- the shortcuts cover every installed app, including the personal
+  `Renderbud Aim Trainer Test` build when its exe is present in the install
+  folder.
 
 ![Installer](docs/setup.png)
 
