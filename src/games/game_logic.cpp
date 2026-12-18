@@ -232,18 +232,17 @@ void AimSettings::reset() noexcept
     return apex::clampf(sensitivity, kAimSensitivityMin, kAimSensitivityMax);
 }
 
- apex::u32 aimTargetCount(apex::u32 mode) noexcept
+  AimPerfProfile aimPerfProfile(apex::u32 mode) noexcept
 {
-    switch (mode) {
-    case 0u:
-        return 6u;
-    case 1u:
-        return 4u;
-    case 2u:
-        return 2u;
-    default:
-        return 1u;
-    }
+    // Quality, Equilibre, Performance, Turbo: same six targets, less render work
+    // each step down.
+    static constexpr AimPerfProfile kProfiles[kAimPerfModeCount] = {
+        {3u, 1024u, 2u, 2u, true, true},
+        {2u, 512u, 0u, 0u, true, true},
+        {1u, 256u, 0u, 0u, false, false},
+        {0u, 256u, 0u, 0u, false, false},
+    };
+    return kProfiles[mode % kAimPerfModeCount];
 }
 
  apex::Vec3 aimCrosshairColor(apex::u32 index) noexcept
